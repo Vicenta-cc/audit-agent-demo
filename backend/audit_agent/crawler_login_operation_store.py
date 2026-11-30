@@ -332,6 +332,9 @@ class CrawlerLoginOperationStore:
             result = json.dumps({"status":"success", "operation_id":operation_id,"account":account}, ensure_ascii=False)
             now = _now()
             conn.execute("UPDATE crawler_login_operations SET stage='committed', verified_platform_account_id=?,result_json=?,updated_at=?,completed_at=? WHERE id=?", (platform_account_id,result,now,now,operation_id))
+            self.accounts.resolve_account_operations_after_auth(conn, op['account_id'],
+                expected_auth_revision=op['expected_auth_revision'], profile_generation=op['profile_generation'],
+                login_operation_id=operation_id)
             if source:
                 conn.execute("UPDATE crawler_login_operations SET stage='recovered', recovered_by_operation_id=?, result_json=?,updated_at=?,completed_at=? WHERE id=?", (operation_id,result,now,now,source["id"]))
             return self._get(conn, operation_id)

@@ -204,7 +204,9 @@ class CrawlerAccountLoginManager:
             part for part in (root_path, current_python_path) if part
         )
         from backend.task_admission.resources import acquire_account_handle
-        session.resource_handle = acquire_account_handle(session.platform, session.account_id)
+        recover_stopped = session.platform == 'dy'
+        session.resource_handle = acquire_account_handle(session.platform, session.account_id, account_store=self.store,
+            **({'recover_stopped': True} if recover_stopped else {}))
         if session.resource_handle is None:
             raise ValueError("该采集账号正在采集或登录，请等待结束后再打开登录。")
         import fcntl
@@ -224,9 +226,9 @@ class CrawlerAccountLoginManager:
         from .crawler_route import acquire_route_execution, RouteConfigPipe
         try:
             if session.platform == "dy":
+                from .crawler_route import reconcile_stopped_route_admissions
+                reconcile_stopped_route_admissions(self.store,session.account_id,session.resource_handle)
                 if settings.crawler_safety_enabled and account.get("route_state") in {"manual_required","challenge_paused","recovery_check"}:
-                    from .crawler_route import reconcile_stopped_route_admissions
-                    reconcile_stopped_route_admissions(self.store,session.account_id,session.resource_handle)
                     session.manual_recovery_claim = self.store.begin_manual_recovery(session.account_id,session.id,owner_id=session.owner_user_id) or ""
                     if not session.manual_recovery_claim:
                         raise ValueError('ACCOUNT_BUSY')

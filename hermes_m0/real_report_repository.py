@@ -743,6 +743,10 @@ def _load_report_graph(
     )
     if frozen_statistics.get("source_configuration"):
         snapshot_body["source_configuration_hash"] = _stable_hash(frozen_statistics["source_configuration"])
+    if "collection_recovery" in frozen_statistics:
+        from backend.audit_agent.collection_recovery_reporting import validate_recovery_summary
+        recovery = [validate_recovery_summary(item) for item in frozen_statistics["collection_recovery"]]
+        snapshot_body["collection_recovery_hash"] = _stable_hash(recovery)
     if frozen_statistics.get("geographic_coverage"):
         snapshot_body["geographic_coverage_hash"] = _stable_hash(frozen_statistics["geographic_coverage"])
     snapshot_hash = _stable_hash(snapshot_body)

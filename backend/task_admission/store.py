@@ -136,8 +136,26 @@ class AdmissionStore:
                 (row["id"],),
             )
 
-    def collection_launch(self, task_id, token):
-        with self.connect() as db:
+    def collection_launch(self, task_id, token, *, account_id=None, operation_identity=None, account_db=None):
+        typed = account_id is not None or operation_identity is not None or account_db is not None
+        if typed:
+            from backend.audit_agent.account_operation_guard import current_protected_account_binding
+            binding = current_protected_account_binding()
+            if (binding is None or not account_id or not operation_identity
+                    or account_db is None or Path(account_db).resolve() != self.account_db
+                    or binding[0] != self.account_db
+                    or any(binding[1].get(k) != operation_identity.get(k) for k in
+                           ("operation_token", "begin_nonce", "account_id", "job_id", "owner_id"))
+                    or operation_identity.get("account_id") != account_id):
+                raise AdmissionError("采集操作身份不匹配。", code="EXECUTION_FENCED")
+        with self.connect(timeout=.2 if typed else 30) as db:
+            account_schema = None
+            if typed:
+                account_schema = next((str(row[1]) for row in db.execute("PRAGMA database_list")
+                                       if Path(row[2]).resolve() == self.account_db), None)
+                if account_schema is None:
+                    db.execute("ATTACH DATABASE ? AS admission_accounts", (str(self.account_db),))
+                    account_schema = "admission_accounts"
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT * FROM task_admissions WHERE task_id=? AND state='RESERVED'",
@@ -147,11 +165,37 @@ class AdmissionStore:
                 raise AdmissionError(
                     "任务已结束，不能启动采集。", code="EXECUTION_FENCED"
                 )
-            self.validate_user(db, row["owner_id"], row["resource_account_id"])
+            if typed:
+                payload = json.loads(row["payload_json"])
+                if (row["kind"] != "investigation"
+                        or type(payload.get("collection_recovery_protocol")) is not int
+                        or payload["collection_recovery_protocol"] not in {1, 2}
+                        or (payload["collection_recovery_protocol"] == 2) != bool(payload.get("geographic_plan"))
+                        or payload.get("platform") != "dy" or payload.get("crawl_mode") != "search"
+                        or operation_identity["job_id"] != row["job_id"]
+                        or operation_identity["owner_id"] != row["owner_id"] or not token):
+                    raise AdmissionError("任务不允许此采集操作。", code="EXECUTION_FENCED")
+                owned = db.execute("SELECT 1 FROM investigation_runs WHERE id=? AND claim_token=? AND status='RUNNING'",
+                                   (task_id, token)).fetchone()
+                if owned is None:
+                    raise AdmissionError("任务执行租约已失效。", code="EXECUTION_FENCED")
+                pending = db.execute(f"SELECT * FROM {account_schema}.crawler_account_operations WHERE operation_token=?",
+                                     (operation_identity["operation_token"],)).fetchone()
+                account = db.execute(f"SELECT * FROM {account_schema}.crawler_accounts WHERE id=?", (account_id,)).fetchone()
+                if (pending is None or pending["state"] != "pending" or account is None
+                        or account["platform"] != "dy" or account["status"] != "active"
+                        or any(pending[k] != operation_identity.get(k) for k in
+                               ("account_id", "job_id", "owner_id", "begin_nonce", "expected_auth_revision", "profile_generation"))
+                        or pending["expected_auth_revision"] != account["auth_state_revision"]
+                        or pending["profile_generation"] != account["profile_generation"]):
+                    raise AdmissionError("采集操作已失效。", code="EXECUTION_FENCED")
+                self.validate_user(db, row["owner_id"], account_id)
+            else:
+                self.validate_user(db, row["owner_id"], row["resource_account_id"])
             first = row["collection_phase"] == "NOT_STARTED"
             db.execute(
-                "UPDATE task_admissions SET collection_phase='MAY_HAVE_STARTED',updated_at=? WHERE id=?",
-                (self.now(), row["id"]),
+                "UPDATE task_admissions SET collection_phase='MAY_HAVE_STARTED',resource_account_id=?,updated_at=? WHERE id=?",
+                (account_id if typed else row["resource_account_id"], self.now(), row["id"]),
             )
             return first
 
@@ -176,15 +220,15 @@ class AdmissionStore:
                 (reason, self.now(), row["id"]),
             )
 
-    def connect(self, *, attach_account_db=False):
+    def connect(self, *, attach_account_db=False, timeout=30):
         # The crawler-account database is an authorization input, not part of
         # the quota/slot write transaction. Attaching it here makes SQLite's
         # BEGIN IMMEDIATE lock the JobStore database and can deadlock callbacks
         # that project cancellation or recovery state. _crawler_account_scope
         # performs a separate read when the database is not attached.
-        db = sqlite3.connect(self.db_path, timeout=30)
+        db = sqlite3.connect(self.db_path, timeout=timeout)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=30000")
+        db.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
         if self.enabled and self.auth_db != self.db_path:
             db.execute("ATTACH DATABASE ? AS admission_auth", (str(self.auth_db),))
         if (
@@ -454,10 +498,22 @@ class AdmissionStore:
             if not row:
                 raise AdmissionError("任务未通过准入。")
             payload = json.loads(row["payload_json"])
+            protocol = payload.get("collection_recovery_protocol")
+            resumed_command = (type(protocol) is int and protocol in {1, 2}
+                and row['queue_state'] == 'QUEUED' and row['kind'] == 'investigation'
+                and db.execute("SELECT 1 FROM investigation_resume_commands WHERE run_id=? AND state IN ('queued','started')", (task_id,)).fetchone() is not None)
+            recovery = ((row["queue_state"] == "RUNNING" or resumed_command) and row["kind"] == "investigation"
+                and type(protocol) is int and protocol in {1, 2}
+                and (protocol == 2) == bool(payload.get("geographic_plan"))
+                and payload.get("platform") == "dy" and payload.get("crawl_mode") == "search")
+            if recovery and not db.execute(
+                    "SELECT 1 FROM investigation_runs WHERE id=? AND claim_token=? AND status IN ('RUNNING','REPORT_GENERATING')",
+                    (task_id, token)).fetchone():
+                raise AdmissionError("任务执行权失效。", code="EXECUTION_FENCED")
             self.validate_user(
                 db,
                 row["owner_id"],
-                "" if payload.get("resume_action") == "finish_collection" else (
+                "" if recovery or payload.get("resume_action") == "finish_collection" else (
                     row["resource_account_id"] or payload.get("crawler_account_id") or ""
                 ),
             )

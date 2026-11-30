@@ -303,7 +303,8 @@ def test_child_receipt_failure_after_reservation_releases_all_scope_leases(tmp_p
             checked.append(conn.execute('SELECT COUNT(*) FROM request_scheduler_leases').fetchone()[0])
         raise crawler_route.CollectionRouteError('SUPPLEMENT_DEFERRED')
     helper = object.__new__(crawler_route._BorrowedChildSession)
-    helper.bundle = SimpleNamespace(child_receipt_pipe=SimpleNamespace(receipt=expired_receipt))
+    helper.bundle = SimpleNamespace(snapshot=None,
+                                   child_receipt_pipe=SimpleNamespace(receipt=expired_receipt))
     helper.session = SimpleNamespace(slot=gate.slot)
     async def ensured():
         return gate
@@ -591,7 +592,9 @@ class BoundProxySession:
     pidfile=tmp_path/'descendant.pid'
     monkeypatch.setenv('FIXTURE_DESCENDANT_PID',str(pidfile))
     active=resources.ExecutionLeaseBundle('maintenance-fixture','owner','a',snapshot)
-    active.account_store=SimpleNamespace(get=lambda account_id: {'profile_engine':'camoufox','profile_generation':'fixture-generation'})
+    from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+    active.account_store=SimpleNamespace(db_path=CrawlerAccountStore(tmp_path/'accounts.db').db_path,
+        get=lambda account_id: {'profile_engine':'camoufox','profile_generation':'fixture-generation'})
     assert active.acquire()
     try:
         with pytest.raises(crawler_route.CollectionRouteError,match='PROXY_UNAVAILABLE'):

@@ -9,12 +9,108 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import os
 import time
+import threading
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
 from backend.audit_agent.config import settings
+
+# Strong ownership must survive exception traceback cleanup and cyclic GC.
+_failed_drains = {}
+_failed_drains_lock = threading.Lock()
+stopped_recovery_only = ContextVar("stopped_recovery_only", default=False)
+_cleanup_wakeup = threading.Event()
+_cleanup_thread = None
+_CLEANUP_MIN_DELAY = 0.1
+_CLEANUP_MAX_DELAY = 2.0
+_CLEANUP_ROUND_SECONDS = 0.25
+
+
+def _reset_cleanup_after_fork():
+    # A child must never run its parent's callbacks or inherit a locked mutex.
+    # Existing bundle descriptors still protect resources until the child exits.
+    global _failed_drains, _failed_drains_lock, _cleanup_wakeup, _cleanup_thread
+    _failed_drains = {}
+    _failed_drains_lock = threading.Lock()
+    _cleanup_wakeup = threading.Event()
+    _cleanup_thread = None
+
+
+os.register_at_fork(after_in_child=_reset_cleanup_after_fork)
+
+
+def _retain_failed_drain(bundle):
+    global _cleanup_thread
+    if bundle._owner_pid != os.getpid():
+        return
+    with _failed_drains_lock:
+        _failed_drains[id(bundle)] = bundle
+        if _cleanup_thread is None or not _cleanup_thread.is_alive():
+            _cleanup_thread = threading.Thread(
+                target=_retry_owner_drains, name="account-drain-maintenance", daemon=True)
+            _cleanup_thread.start()
+    _cleanup_wakeup.set()
+
+
+def _forget_failed_drain(bundle):
+    with _failed_drains_lock:
+        _failed_drains.pop(id(bundle), None)
+
+
+def _retry_owner_drains():
+    # Retry callbacks are explicitly bounded polls. Ordinary callbacks can wait
+    # for browsers, so they are never run by this shared maintenance thread.
+    while True:
+        _cleanup_wakeup.wait(_CLEANUP_MIN_DELAY)
+        _cleanup_wakeup.clear()
+        with _failed_drains_lock:
+            identifiers = tuple(_failed_drains)
+        deadline = time.monotonic() + _CLEANUP_ROUND_SECONDS
+        for identifier in identifiers:
+            if time.monotonic() >= deadline:
+                break
+            with _failed_drains_lock:
+                bundle = _failed_drains.pop(identifier, None)
+                if bundle is not None:
+                    # Rotate every inspected item, including not-yet-due ones.
+                    # A round ending at its deadline resumes with untouched
+                    # accounts instead of repeatedly servicing the same prefix.
+                    _failed_drains[identifier] = bundle
+            if bundle is None:
+                continue
+            try:
+                if time.monotonic() >= bundle._retry_at:
+                    bundle.poll_close()
+            except BaseException:
+                # The owner retains the original descriptors and durable route
+                # evidence; an unknown cleanup result never releases them.
+                pass
+            finally:
+                # Do not keep a just-completed bundle alive during the wait.
+                del bundle
+
+
+def _check_fresh_account(platform, account_id, *, recover_stopped=False, account_store=None, auth_recovery=False):
+    if platform != 'dy':
+        return True
+    from backend.audit_agent.crawler_route import assert_fresh_account_stopped, CollectionRouteError
+    from backend.audit_agent.account_operation_store import AccountOperationPending
+    try:
+        assert_fresh_account_stopped(account_id, recover_stopped=recover_stopped)
+        if not auth_recovery:
+            from backend.audit_agent.account_operation_guard import guard_account_operation
+            guard_account_operation(account_id, account_store=account_store)
+        return True
+    except AccountOperationPending:
+        return False
+    except CollectionRouteError as error:
+        if error.code != 'PROXY_BUSY':
+            raise
+        return False
+
 
 _assigned = ContextVar("assigned_crawler_account", default="")
 _held = ContextVar("task_resource_handles", default=())
@@ -67,11 +163,19 @@ def account_lock_path(platform, account_id):
 
 
 @contextmanager
-def account_lease(platform, account_id):
-    with file_lease(
-        account_lock_path(platform, account_id), reentrant=True
-    ) as acquired:
-        yield acquired
+def account_lease(platform, account_id, *, account_store=None):
+    path = account_lock_path(platform, account_id).resolve()
+    reentered = any(key == path and not handle.closed for key, handle in _held.get())
+    with file_lease(path, reentrant=True) as acquired:
+        if acquired and reentered and platform == 'dy':
+            from backend.audit_agent.account_operation_guard import guard_account_operation
+            from backend.audit_agent.account_operation_store import AccountOperationPending
+            try:
+                guard_account_operation(account_id, account_store=account_store)
+            except AccountOperationPending:
+                yield False
+                return
+        yield acquired and (reentered or _check_fresh_account(platform, account_id, account_store=account_store))
 
 
 @contextmanager
@@ -109,8 +213,28 @@ def selected_account():
     return _assigned.get()
 
 
-def acquire_account_handle(platform, account_id):
+def _retry_failed_account_drains(account_id):
+    """Poll local owner state once; never run a long callback in API recovery."""
+    with _failed_drains_lock:
+        identifiers = tuple(identifier for identifier, bundle in _failed_drains.items()
+                            if bundle.account_id == account_id)
+    for identifier in identifiers:
+        with _failed_drains_lock:
+            bundle = _failed_drains.get(identifier)
+        if bundle is None:
+            continue
+        try:
+            if not bundle.poll_close():
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def acquire_account_handle(platform, account_id, *, recover_stopped=False, account_store=None, auth_recovery=False):
     """Non-contextual handle for login processes consumed by another thread."""
+    if recover_stopped and platform == 'dy' and not _retry_failed_account_drains(account_id):
+        return None
     path = account_lock_path(platform, account_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+b")
@@ -119,6 +243,13 @@ def acquire_account_handle(platform, account_id):
     except BlockingIOError:
         handle.close()
         return None
+    try:
+        if not _check_fresh_account(platform, account_id, recover_stopped=recover_stopped, account_store=account_store, auth_recovery=auth_recovery):
+            handle.close()
+            return None
+    except BaseException:
+        handle.close()
+        raise
     return handle
 
 
@@ -164,7 +295,7 @@ def proxy_edit_lease(proxy_id):
 def proxy_mutation_guard(operation, proxy_id, account_id=None, *, account_store=None):
     from backend.audit_agent.crawler_route import CollectionRouteError
     with ExitStack() as stack:
-        if account_id and not stack.enter_context(account_lease('dy', account_id)):
+        if account_id and not stack.enter_context(account_lease('dy', account_id, account_store=account_store)):
             raise CollectionRouteError('PROXY_BUSY')
         proxy_ids = {proxy_id} if proxy_id else set()
         if account_id:
@@ -194,6 +325,10 @@ class ExecutionLeaseBundle:
         self._borrowers = 0
         self._closing = False
         self._closers = []
+        self._drain_lock = threading.Lock()
+        self._owner_pid = os.getpid()
+        self._retry_at = 0.0
+        self._retry_delay = _CLEANUP_MIN_DELAY
         self.capacity_wait_reason = ''
 
     @property
@@ -210,7 +345,7 @@ class ExecutionLeaseBundle:
             if account_handle is None:
                 path = account_lock_path('dy', self.account_id).resolve()
                 account_handle = next((h for key, h in _held.get() if key == path and not h.closed), None)
-            handle = os.fdopen(os.dup(account_handle.fileno()), 'a+b') if account_handle is not None else acquire_account_handle('dy', self.account_id)
+            handle = os.fdopen(os.dup(account_handle.fileno()), 'a+b') if account_handle is not None else acquire_account_handle('dy', self.account_id, account_store=getattr(self, 'account_store', None))
             if handle is None:
                 return False
             self._handles.append(handle)
@@ -226,7 +361,10 @@ class ExecutionLeaseBundle:
                     if active is not None:
                         self._handles.append(active)
                         return True
-            self._close_handles()
+            # No closers are registered before acquisition succeeds.
+            for held in reversed(self._handles):
+                held.close()
+            self._handles.clear()
             if shared is not None:
                 self.capacity_wait_reason = 'route_capacity'
             return False
@@ -267,36 +405,117 @@ class ExecutionLeaseBundle:
             self._borrowers += 1
         token = BorrowedRouteContext(self)
         try:
+            from backend.audit_agent.account_operation_guard import register_account_operation_borrower
+            register_account_operation_borrower(token)
             yield token
         finally:
             token._active = False
-            with self._lock:
-                self._borrowers -= 1
-                if self._closing and not self._borrowers:
-                    self._close_handles()
+            self._return_borrower()
 
-    def add_closer(self, callback):
+    def _return_borrower(self):
+        with self._lock:
+            self._borrowers -= 1
+            drain = self._closing and not self._borrowers
+        if drain:
+            self._close_handles()
+
+    def add_closer(self, callback, *, retry=None):
+        """Register LIFO cleanup and, optionally, a bounded owner retry poll.
+
+        retry returns True only after completion, False while pending. Raising
+        also retains ownership. A retry poll must not wait for an async Future.
+        """
         with self._lock:
             if self._closing:
                 raise ResourceBusy("PROXY_BUSY")
-            self._closers.append(callback)
+            self._closers.append((callback, retry))
 
-    def _close_handles(self):
-        # A failed child/context drain retains the remaining callbacks and FDs;
-        # it must not run the admission-release callback or free the Profile.
-        while self._closers:
-            callback=self._closers[-1]
-            callback()
-            self._closers.pop()
-        for handle in reversed(self._handles):
-            handle.close()
-        self._handles.clear()
+    def _owns_account_handle(self):
+        if self._owner_pid != os.getpid() or not self._handles:
+            return False
+        try:
+            owned = os.fstat(self._handles[0].fileno())
+            expected = account_lock_path('dy', self.account_id).stat()
+            return (owned.st_dev, owned.st_ino) == (expected.st_dev, expected.st_ino)
+        except (OSError, ValueError):
+            return False
+
+    def _close_handles(self, *, retry=False):
+        # One real drain owns the callback cursor. Neither concurrent close nor
+        # a timed-out async callback can cause the maintenance lane to replay it.
+        if self._owner_pid != os.getpid():
+            raise ResourceBusy('PROXY_BUSY')
+        if not self._drain_lock.acquire(blocking=False):
+            if retry:
+                return False
+            raise ResourceBusy('PROXY_BUSY')
+        try:
+            while True:
+                if not self._lock.acquire(blocking=not retry):
+                    return False
+                try:
+                    if self._borrowers:
+                        return False
+                    if not self._handles:
+                        _forget_failed_drain(self)
+                        return True
+                    if retry and (not self._closing or not self._owns_account_handle()):
+                        return False
+                    closer = self._closers[-1] if self._closers else None
+                    if closer is None:
+                        for handle in reversed(self._handles):
+                            handle.close()
+                        self._handles.clear()
+                        _forget_failed_drain(self)
+                        return True
+                finally:
+                    self._lock.release()
+                callback, poll = closer
+                if retry and poll is None:
+                    return False
+                # Receipt and helper completion may need the bundle mutex.
+                # No callback, SQL transaction, join or Future wait holds it.
+                marker = stopped_recovery_only.set(True) if retry else None
+                try:
+                    completed = poll() is True if retry else callback() is not False
+                finally:
+                    if marker is not None:
+                        stopped_recovery_only.reset(marker)
+                if not completed:
+                    _retain_failed_drain(self)
+                    return False
+                with self._lock:
+                    self._closers.pop()
+                self._retry_delay = _CLEANUP_MIN_DELAY
+                if retry:
+                    # One callback per turn keeps other failed accounts moving.
+                    # Final FD close needs a subsequent turn as well.
+                    return False
+        except BaseException:
+            _retain_failed_drain(self)
+            raise
+        finally:
+            self._drain_lock.release()
+
+    def poll_close(self):
+        """Bounded original-owner retry; no new close thread is created."""
+        try:
+            return self._close_handles(retry=True)
+        finally:
+            self._retry_at = time.monotonic() + self._retry_delay
+            self._retry_delay = min(_CLEANUP_MAX_DELAY, self._retry_delay * 2)
 
     def close(self):
+        # A raw fork may inherit this mutex while a parent maintenance thread
+        # owns it. Refuse cross-process close before touching any bundle lock.
+        if self._owner_pid != os.getpid():
+            raise ResourceBusy('PROXY_BUSY')
         with self._lock:
             self._closing = True
-            if not self._borrowers:
-                self._close_handles()
+            drain = not self._borrowers
+        if drain:
+            return self._close_handles()
+        return False
 
 
 class BorrowedRouteContext:
@@ -323,16 +542,15 @@ class BorrowedRouteContext:
             bundle._borrowers += 1
         token = BorrowedRouteContext(bundle)
         try:
+            from backend.audit_agent.account_operation_guard import register_account_operation_borrower
+            register_account_operation_borrower(token)
             yield token
         finally:
             token._active = False
-            with bundle._lock:
-                bundle._borrowers -= 1
-                if bundle._closing and not bundle._borrowers:
-                    bundle._close_handles()
+            bundle._return_borrower()
 
-    def add_closer(self, callback):
+    def add_closer(self, callback, *, retry=None):
         with self._bundle._lock:
             if not self._active:
                 raise ResourceBusy('PROXY_BUSY')
-            self._bundle._closers.append(callback)
+            self._bundle._closers.append((callback, retry))

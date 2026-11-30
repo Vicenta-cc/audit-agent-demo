@@ -160,6 +160,9 @@ class CrawlerAccountStore:
                 state TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL);
         """)
 
+        from .account_operation_store import ensure_account_operation_schema
+        ensure_account_operation_schema(conn)
+
         self._migrate_legacy_exit_pauses(conn)
 
         from .crawler_browser_migration import ensure_migration_schema
@@ -513,6 +516,40 @@ class CrawlerAccountStore:
                 """,
                 (now, now, account_id),
             )
+
+    def begin_account_operation(self, account_id, operation_token, *, job_id, owner_id,
+                                expected_auth_revision=None, profile_generation=None, begin_nonce=None, timeout=.05):
+        from .account_operation_store import AccountOperationStore
+        return AccountOperationStore(self).begin(account_id, operation_token,
+            job_id=job_id, owner_id=owner_id, expected_auth_revision=expected_auth_revision,
+            profile_generation=profile_generation, begin_nonce=begin_nonce, timeout=timeout)
+
+    def settle_account_operation(self, operation_token, *, outcome, message='', begin_nonce=None, timeout=.05):
+        from .account_operation_store import AccountOperationStore
+        return AccountOperationStore(self).settle(operation_token, outcome=outcome,
+                                                 message=message, begin_nonce=begin_nonce, timeout=timeout)
+
+    def get_account_operation(self, operation_token, *, connection=None, timeout=.05):
+        from .account_operation_store import AccountOperationStore
+        return AccountOperationStore(self).get(operation_token, connection=connection, timeout=timeout)
+
+    def pending_account_operations(self, account_id, *, connection=None, timeout=.05):
+        from .account_operation_store import AccountOperationStore
+        return AccountOperationStore(self).pending(account_id, connection=connection, timeout=timeout)
+
+    def assert_account_operation_allowed(self, account_id, *, allowed_token=None,
+                                         connection=None, timeout=.05):
+        from .account_operation_store import AccountOperationStore
+        return AccountOperationStore(self).guard(account_id, allowed_token=allowed_token,
+                                                 connection=connection, timeout=timeout)
+
+    def resolve_account_operations_after_auth(self, connection, account_id, *,
+                                              expected_auth_revision, profile_generation,
+                                              login_operation_id):
+        from .account_operation_store import AccountOperationStore
+        return AccountOperationStore(self).resolve_after_auth(connection, account_id,
+            expected_auth_revision=expected_auth_revision, profile_generation=profile_generation,
+            login_operation_id=login_operation_id)
 
     def mark_expired(self, account_id: str, message: str) -> None:
         now = datetime.now().isoformat(timespec="seconds")
@@ -1038,8 +1075,9 @@ class CrawlerAccountStore:
             conn.execute("INSERT INTO crawler_route_events(account_id,event_type,route_mode,operation_id,shared_exit_key,created_at) VALUES(?,'route_admitted',?,?,?,?)",(account_id,account['route_mode'],operation_id,key,time.time()))
             return operation_id
 
-    def release_route_admission(self, operation_id):
-        with self._connect() as conn:
+    def release_route_admission(self, operation_id, *, timeout=5.0):
+        from contextlib import closing
+        with closing(self._connect(timeout=timeout)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             conn.execute("INSERT INTO crawler_route_events(account_id,event_type,operation_id,shared_exit_key,created_at) SELECT account_id,'route_ended',operation_id,exit_key,? FROM crawler_route_admissions WHERE operation_id=? AND state='active'",(time.time(),operation_id))
             conn.execute("UPDATE crawler_route_admissions SET state='ended' WHERE operation_id=?",(operation_id,))

@@ -31,7 +31,8 @@ class Store:
         lock = getattr(self, '_state_lock', None)
         return lock if lock is not None else nullcontext()
 
-    def __init__(self, path):
+    def __init__(self, path, *, recovery_snapshot=None):
+        self.recovery_snapshot = recovery_snapshot
         self.path = Path(path).resolve()
         self._state_lock = None
         temporary = self.path.is_relative_to(Path(tempfile.gettempdir()).resolve())
@@ -374,7 +375,71 @@ class Store:
             return result | {'batch_id': batch_id}
         return self._transaction(execution_id, operation_id, dict(kind='reserve'), action)
 
-    def begin_attempt(self, execution_id, occurrence_id, operation_id, account_id):
+    def _recovery_read(self, execution_id, occurrence_id, account_id, binding, *, recovery_state=None):
+        """Resolve immutable identities from the trusted ledger, never caller proof."""
+        resolver = getattr(self, 'recovery_snapshot', None)
+        if not callable(resolver):
+            raise ValueError('shared recovery snapshot required')
+        state = resolver() if recovery_state is None else recovery_state
+        if not isinstance(state, dict):
+            raise ValueError('shared recovery ledger missing')
+        read = state.get('attempts', {}).get(binding['read_id'])
+        work = state.get('works', {}).get(binding['work_id'], {})
+        work_descriptor = work.get('descriptor', {})
+        descriptor = work_descriptor.get('input', {})
+        if (not isinstance(read, dict) or read.get('phase') != 'detail'
+                or read.get('effect') != 'read' or read.get('account_id') != account_id
+                or read.get('account_operation_token') != binding['operation_token']
+                or read.get('work_id') != binding['work_id']
+                or read.get('payload_hash') != binding['payload_hash']
+                or work.get('payload_hash') != binding['payload_hash']
+                or work_descriptor.get('phase') != 'detail'
+                or descriptor.get('geographic_execution_id') != execution_id
+                or descriptor.get('occurrence_id') != occurrence_id):
+            raise ValueError('shared recovery read binding mismatch')
+        return deepcopy(read)
+
+    def _recovery_capture_account(self, snapshot, reservation):
+        """A resumed batch can contain items captured by several accounts."""
+        candidate = reservation['occurrence']['candidate']
+        provenance = candidate.get('raw_source', {}).get('post', {}).get('collection_route_provenance')
+        if provenance is None and snapshot['plan']['validation_origin'] == 'fixture':
+            return snapshot['queries'][reservation['query_id']]['capture_account']
+        from .ingestion import _validated_collection_source
+        source = _validated_collection_source(provenance)
+        plan = snapshot['plan']
+        if (source['platform'] != plan['platform']
+                or source['source_task_id'] != plan.get('runtime_binding', {}).get('job_id')):
+            raise ValueError('geographic capture source task mismatch')
+        state = self.recovery_snapshot()
+        for read in state.get('attempts', {}).values():
+            work = state.get('works', {}).get(read.get('work_id'), {})
+            descriptor = work.get('descriptor', {})
+            original = descriptor.get('input', {})
+            terminal = read.get('read_result', {}).get('receipt', {})
+            if (read.get('phase') == 'search' and read.get('effect') == 'read'
+                    and read.get('status') == 'settled' and read.get('outcome') == 'committed'
+                    and read.get('account_id') == source['source_account_id']
+                    and read.get('route_id') == source['operation_id']
+                    and descriptor.get('phase') == 'search'
+                    and original.get('geographic_execution_id') == plan['execution_id']
+                    and original.get('query_id') == reservation['query_id']
+                    and terminal.get('status') in {'success', 'failed'}
+                    and terminal.get('effect') == 'read' and terminal.get('cleanup_complete') is True
+                    and read.get('settlement', {}).get('old_operation_ended') is True
+                    and read.get('settlement', {}).get('reconciled') is True):
+                return source['source_account_id']
+        raise ValueError('geographic capture source has no settled shared search READ')
+
+    def begin_attempt(self, execution_id, occurrence_id, operation_id, account_id, *,
+                      recovery_read_id=None, recovery_operation_token=None,
+                      recovery_work_id=None, recovery_payload_hash=None):
+        values = (recovery_read_id, recovery_operation_token, recovery_work_id, recovery_payload_hash)
+        binding = None
+        if any(value is not None for value in values):
+            if not all(isinstance(value, str) and value and len(value) <= 512 for value in values):
+                raise ValueError('complete shared recovery binding required')
+            binding = dict(zip(('read_id', 'operation_token', 'work_id', 'payload_hash'), values))
         def action(s):
             if s.get('fatal_error'):
                 raise ValueError('execution has fatal failure')
@@ -394,19 +459,130 @@ class Store:
                          and not s['reservations'][p['occurrence_id']]['attempt_id']]
             if not remaining or remaining[0] != occurrence_id:
                 raise ValueError('batch order mismatch')
+            if binding is not None:
+                read = self._recovery_read(execution_id, occurrence_id, account_id, binding)
+                if read.get('status') != 'pending' or read.get('read_result') is not None:
+                    raise ValueError('new detail requires pending shared READ')
+            capture_account = (self._recovery_capture_account(s, r) if binding is not None else
+                               s['queries'][r['query_id']]['capture_account'])
             a = {k: r['occurrence'][k] for k in ('query_id', 'platform', 'content_key', 'occurrence_id')}
             a.update(execution_id=execution_id, plan_digest=s['plan']['plan_digest'], attempt_id=uuid4().hex,
-                     account_id=account_id, capture_account=s['queries'][r['query_id']]['capture_account'],
+                     account_id=account_id, capture_account=capture_account,
                      batch_id=r['batch_id'], tier=batch['tier'], status='collecting')
+            if binding is not None:
+                a['recovery_binding'] = deepcopy(binding)
             r['attempt_id'] = a['attempt_id']
             s['attempts'][a['attempt_id']] = a
             return deepcopy(a)
         return self._transaction(execution_id, operation_id,
-                                 dict(kind='begin', occurrence_id=occurrence_id, account_id=account_id), action)
+                                 dict(kind='begin', occurrence_id=occurrence_id, account_id=account_id,
+                                      **({'recovery_binding': binding} if binding is not None else {})), action)
+
+    @staticmethod
+    def _retryable_recovery_read(attempt, read, recovery_state):
+        """Recognize safe detail failures and the exact supported pool resolution."""
+        from .collection_recovery import read_needs_recovery, transport_recovered
+        binding = attempt['recovery_binding']
+        resolution = read.get('disposition_resolution', {})
+        receipt = (read.get('read_result') or {}).get('receipt', {})
+        settlement = read.get('settlement', {})
+        disposition = read.get('disposition', {})
+        expected_identity = dict(operation_token=binding['operation_token'],
+            attempt_id=binding['read_id'], account_id=attempt['account_id'],
+            phase='detail', payload_hash=binding['payload_hash'])
+        shared_key = resolution.get('shared_key')
+        probe = resolution.get('evidence_ref')
+        shared_resolved = (disposition.get('action') == 'wait_and_resume'
+            and disposition.get('reason') == 'shared_resource_cooldown'
+            and resolution.get('reason') == 'shared_condition_recovered'
+            and isinstance(shared_key, str) and bool(shared_key)
+            and isinstance(probe, str) and bool(probe)
+            and not recovery_state.get('shared_cooldowns')
+            and all(recovery_state.get('shared_recoveries', {}).get(shared_key, {}).get(k) == v
+                    for k, v in dict(shared_key=shared_key, probe_receipt=probe, recovered=True).items()))
+        transport_resolved = (disposition.get('action') == 'wait_and_resume'
+            and disposition.get('reason') == 'shared_resource_cooldown'
+            and resolution.get('reason') == 'transport_read_reconciled'
+            and resolution.get('decision', {}).get('attempt_id') == binding['read_id']
+            and resolution.get('decision', {}).get('action') in {'retry_current', 'switch_account'}
+            and resolution.get('output_sha256') == read.get('read_result', {}).get('output_sha256')
+            and transport_recovered(recovery_state, read)
+            and not recovery_state.get('shared_cooldowns'))
+        retry_allowed = (shared_resolved or transport_resolved or disposition.get('action') in {'retry_current', 'switch_account'}
+            or (disposition.get('action') == 'wait_and_resume'
+                and disposition.get('reason') == 'eligible_pool_unavailable'
+                and resolution.get('reason') == 'authorized_pool_available'
+                and resolution.get('attempt_id') == binding['read_id']
+                and isinstance(resolution.get('account_id'), str) and bool(resolution['account_id'])
+                and isinstance(resolution.get('auth_generation'), str) and bool(resolution['auth_generation'])))
+        if (read.get('phase') != 'detail' or read.get('effect') != 'read'
+                or read.get('account_id') != attempt['account_id']
+                or read.get('account_operation_token') != binding['operation_token']
+                or read.get('work_id') != binding['work_id']
+                or read.get('payload_hash') != binding['payload_hash']
+                or read.get('status') != 'settled' or read.get('outcome') != 'committed'
+                or receipt.get('identity') != expected_identity
+                or not read_needs_recovery(read) or receipt.get('effect') != 'read'
+                or receipt.get('cleanup_complete') is not True
+                or receipt.get('kind') in {None, 'unknown', 'unknown_result', 'sqlite_busy',
+                                           'exit_changed', 'cancelled', 'execution_lost'}
+                or settlement.get('attempt_id') != binding['read_id']
+                or settlement.get('old_operation_ended') is not True
+                or settlement.get('reconciled') is not True
+                or disposition.get('attempt_id') != binding['read_id']
+                or not retry_allowed):
+            return False
+        return True
+
+    def fail_recovery_read(self, execution_id, attempt_id, operation_id):
+        """Keep the selected candidate after a proven, safely settled failed READ."""
+        def action(s):
+            attempt = s['attempts'][attempt_id]
+            binding = attempt.get('recovery_binding')
+            if not binding:
+                raise ValueError('attempt has no shared recovery binding')
+            recovery_state = self.recovery_snapshot()
+            read = self._recovery_read(execution_id, attempt['occurrence_id'], attempt['account_id'],
+                                       binding, recovery_state=recovery_state)
+            if not self._retryable_recovery_read(attempt, read, recovery_state):
+                raise ValueError('known failed READ with safe retry disposition required')
+            reservation = s['reservations'][attempt['occurrence_id']]
+            if (attempt['status'] != 'collecting' or reservation['status'] != 'reserved'
+                    or reservation['attempt_id'] != attempt_id
+                    or any(r['attempt_id'] == attempt_id for r in s['receipts'].values())):
+                raise ValueError('cannot replace unresolved or completed geographic attempt')
+            attempt.update(status='recovery_failed', recovery_failure={
+                'receipt': deepcopy(read['read_result']['receipt']),
+                'disposition': deepcopy(read['disposition']),
+                **({'disposition_resolution': deepcopy(read['disposition_resolution'])}
+                   if 'disposition_resolution' in read else {})})
+            reservation['attempt_id'] = None
+            return deepcopy(attempt)
+        return self._transaction(execution_id, operation_id,
+                                 dict(kind='recovery_read_failure', attempt_id=attempt_id), action)
+
+    def _require_successful_recovery_read(self, execution_id, a):
+        from .collection_recovery import read_is_success
+        binding = a.get('recovery_binding')
+        if binding is not None:
+            read = self._recovery_read(execution_id, a['occurrence_id'], a['account_id'], binding)
+            terminal = read.get('read_result', {}).get('receipt', {})
+            expected_identity = dict(operation_token=binding['operation_token'],
+                attempt_id=binding['read_id'], account_id=a['account_id'], phase='detail',
+                payload_hash=binding['payload_hash'])
+            if (read.get('status') != 'settled' or read.get('outcome') != 'committed'
+                    or terminal.get('identity') != expected_identity
+                    or not read_is_success(read) or terminal.get('effect') != 'read'
+                    or terminal.get('cleanup_complete') is not True
+                    or terminal.get('kind') != 'empty' or terminal.get('code') != 'READ_COMPLETE'
+                    or read.get('settlement', {}).get('old_operation_ended') is not True
+                    or read.get('settlement', {}).get('reconciled') is not True):
+                raise ValueError('safely settled successful shared READ required')
 
     def record_receipt(self, execution_id, attempt_id, receipt_id, receipt):
         def action(s):
             a = s['attempts'][attempt_id]
+            self._require_successful_recovery_read(execution_id, a)
             for key in ('execution_id', 'plan_digest', 'query_id', 'platform', 'content_key', 'occurrence_id', 'attempt_id'):
                 if receipt.get(key) != a[key]:
                     raise ValueError('receipt binding mismatch: ' + key)
@@ -452,6 +628,8 @@ class Store:
                 raise ValueError('not a preflight deferral')
             attempt = s['attempts'][attempt_id]
             reservation = s['reservations'][attempt['occurrence_id']]
+            if attempt.get('recovery_binding'):
+                raise ValueError('bound READ requires shared recovery transition')
             if (attempt['status'] != 'collecting' or reservation['attempt_id'] != attempt_id
                     or any(r['attempt_id'] == attempt_id for r in s['receipts'].values())):
                 raise ValueError('cannot defer an attempt with external results')
@@ -468,6 +646,10 @@ class Store:
             a = s['attempts'][attempt_id]
             if a['status'] != 'collecting':
                 raise ValueError('attempt no longer collecting')
+            if a.get('recovery_binding'):
+                if kind != 'empty':
+                    raise ValueError('bound READ requires shared recovery transition')
+                self._require_successful_recovery_read(execution_id, a)
             a['status'] = kind
             q = s['queries'][a['query_id']]
             retry = False

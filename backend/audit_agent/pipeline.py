@@ -9,6 +9,8 @@ import random
 import re
 import shutil
 import shlex
+import sqlite3
+import sys
 import threading
 import tempfile
 import traceback
@@ -23,6 +25,7 @@ import requests
 from .auth_state_cipher import auth_state_cipher
 from .asr_chunks import ASROutOfMemoryError, is_asr_oom
 from .asset_utils import download_url_with_error, safe_filename_from_url, split_csv_urls
+from .collection_recovery_runner import RecoveryDeferred
 from .crawler_route import CollectionRouteError, get_current_route_context, acquire_route_execution, route_execution_context
 from .config import settings
 from .crawler_account_store import account_in_slow_mode, crawler_account_store
@@ -227,6 +230,8 @@ def _severity_rank(severity) -> int:
 
 class AuditPipeline:
     def __init__(self, job_id: str):
+        from backend.investigation_creation.execution_health import current_health
+        self._execution_health = current_health()
         self.job_id = job_id
         self.qwen = QwenClient()
         self.crawler = MediaCrawlerAdapter()
@@ -284,11 +289,24 @@ class AuditPipeline:
         return configuration
 
     def _assert_geographic_lease(self) -> None:
+        self._assert_execution_health()
         fence = getattr(self, "_geographic_lease_fence", None)
         if callable(fence):
             fence()
 
+    def _assert_execution_health(self) -> None:
+        health = getattr(self, "_execution_health", None)
+        if health is not None:
+            health.checkpoint()
+
     def _geographic_commit_guard(self):
+        self._assert_execution_health()
+        health = getattr(self, "_execution_health", None)
+        if health is not None:
+            # Capture authority in background-thread connections. The final
+            # target DB commit takes the claim lock, after target lock waits.
+            from backend.investigation_creation.execution_health import health_context
+            return health_context(health)
         guard = getattr(self, "_geographic_lease_guard", None)
         if callable(guard):
             return guard()
@@ -296,7 +314,8 @@ class AuditPipeline:
         return nullcontext()
 
     def _fenced_job_store(self):
-        if not (getattr(self, "_geographic_entry", False)
+        if not (getattr(self, "_execution_health", None) is not None
+                or getattr(self, "_geographic_entry", False)
                 or callable(getattr(self, "_geographic_lease_fence", None))
                 or callable(getattr(self, "_geographic_lease_guard", None))):
             return job_store
@@ -307,16 +326,51 @@ class AuditPipeline:
             })
         return _GeographicFencedStore(job_store, self, {"update", "update_control", "log"})
 
+    def _assert_collection_execution(self, execution=None):
+        from backend.task_admission.execution import assert_collection_task, assert_execution
+        recovery_enabled = (getattr(self, '_ordinary_recovery_enabled', False)
+                            or getattr(self, '_geographic_recovery_enabled', False))
+        check = assert_collection_task if recovery_enabled else assert_execution
+        identity = execution or getattr(self, '_admission_execution', None)
+        runner = getattr(self, '_collection_recovery_runner', None)
+        if recovery_enabled and runner is not None:
+            # Analysis/control readers share the claim's existing bounded wait.
+            # Retry only this closed read, never analysis or a state mutation.
+            return runner.retry_check(lambda: check(self.job_id, identity))
+        try:
+            return check(self.job_id, identity)
+        except sqlite3.OperationalError as error:
+            # A background read can start before the producer publishes its
+            # Runner, then encounter BUSY during that Runner's resource wait.
+            runner = getattr(self, '_collection_recovery_runner', None)
+            if (not recovery_enabled or runner is None
+                    or getattr(error, 'sqlite_errorcode', None) != sqlite3.SQLITE_BUSY):
+                raise
+            return runner.retry_check(lambda: check(self.job_id, identity))
+
     def run(self, request, crawl_epoch: int | None = None) -> None:
         self._direct_egress_pin = None
+        self._collection_recovery_runner = None
+        self._collection_recovery_geographic = None
+        self._collection_recovery_binding = None
+        self._collection_recovery_summary_committed = False
         self._geographic_entry = bool(getattr(request, "geographic_plan", None))
         job_store = self._fenced_job_store()
-        if settings.app_auth_mode == "required":
-            from backend.task_admission.execution import assert_execution, current_execution
-            assert_execution(self.job_id)
         from backend.task_admission.execution import current_execution
         admission_execution = current_execution()
         self._admission_execution = admission_execution
+        self._ordinary_recovery_enabled = False
+        self._geographic_recovery_enabled = False
+        if (admission_execution and getattr(self, '_execution_health', None) is not None
+                and request.platform == 'dy' and request.crawl_mode == 'search'):
+            from backend.task_admission.execution import assert_collection_task
+            admission = assert_collection_task(self.job_id, admission_execution)
+            recovery_protocol = json.loads(admission['payload_json']).get('collection_recovery_protocol')
+            if type(recovery_protocol) is int:
+                self._ordinary_recovery_enabled = recovery_protocol == 1 and not self._geographic_entry
+                self._geographic_recovery_enabled = recovery_protocol == 2 and self._geographic_entry
+        if settings.app_auth_mode == "required":
+            self._assert_collection_execution()
         crawl_epoch_is_current = lambda: True
         crawler_account_id = ""
         self._stream_route_error = None
@@ -341,7 +395,7 @@ class AuditPipeline:
                     from backend.task_admission.execution import assert_execution
                     from backend.task_admission.store import AdmissionError
                     try:
-                        assert_execution(self.job_id, admission_execution)
+                        self._assert_collection_execution(admission_execution)
                     except AdmissionError:
                         result.update(crawl_stop_requested=True,analysis_stop_requested=True,stop_all_requested=True)
                 return result
@@ -390,7 +444,7 @@ class AuditPipeline:
 
             self._triage_local_media = bool((job_snapshot.get("control") or {}).get("triage_local_media"))
             if (request.run_crawler and request.platform == "dy" and request.crawl_mode == "search"
-                    and not geographic_entry and settings.triage_mode in {"select", "compare"}):
+                    and not geographic_entry and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"})):
                 self._triage_local_media = True
                 job_store.update_control(self.job_id, triage_local_media=True)
             collect_media = bool(getattr(request, "collect_media", True))
@@ -496,7 +550,7 @@ class AuditPipeline:
                 geographic_route_borrows: list[threading.Event] = []
                 ordinary_triage = (not geographic and request.platform == "dy"
                                    and request.crawl_mode == "search"
-                                   and settings.triage_mode in {"select", "compare"})
+                                   and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}))
                 analysis_errors: list[BaseException] = []
                 batch_writer = BatchWriter(
                     job_id=self.job_id,
@@ -580,6 +634,7 @@ class AuditPipeline:
                     log_crawl_progress(len(selected_identities), creator_target)
 
                 def persist_creator_checkpoint(cursor: str, exhausted: bool) -> None:
+                    self._assert_execution_health()
                     nonlocal checkpoint, checkpoint_json
                     page = {"creator": creator_ref, "cursor": cursor, "exhausted": exhausted}
                     updated = json.dumps(page, ensure_ascii=False)
@@ -587,6 +642,7 @@ class AuditPipeline:
                     checkpoint, checkpoint_json = page, updated
 
                 def persist_crawl_checkpoint(keyword: str, page: int) -> None:
+                    self._assert_execution_health()
                     # The crawler reports the page it is about to request. Persisting
                     # that boundary lets the same task resume without changing the
                     # frozen configuration or inheriting another task's cursor.
@@ -675,7 +731,7 @@ class AuditPipeline:
                                     or len(selected_memberships) >= selection_limit))):
                                 continue
                             batch_paths = batch_writer.add([content], comments)
-                            if settings.triage_mode in {"select", "compare"} and request.crawl_mode == "search":
+                            if (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}) and request.crawl_mode == "search":
                                 batch_paths.extend(batch_writer.flush_due(force=True))
                             for batch_path in batch_paths:
                                 ingest_completed_batch(batch_path)
@@ -686,7 +742,7 @@ class AuditPipeline:
                     if use_batch_ingestion:
                         for batch_path in batch_writer.add(contents, comments):
                             ingest_completed_batch(batch_path)
-                        if settings.triage_mode in {"select", "compare"} and request.crawl_mode == "search":
+                        if (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}) and request.crawl_mode == "search":
                             for batch_path in batch_writer.flush_due(force=True):
                                 ingest_completed_batch(batch_path)
                         return
@@ -915,6 +971,10 @@ class AuditPipeline:
                                     self._media_route_context.value = None
                                     if borrowed is not None:
                                         borrowed.__exit__(None, None, None)
+                    except RecoveryDeferred as exc:
+                        # Preserve the recovery reason for the owning thread;
+                        # a bounded authority wait is not a permanent user stop.
+                        analysis_errors.append(exc)
                     except CrawlerVerificationError as exc:
                         analysis_errors.append(exc)
                         job_store.update_control(self.job_id, crawl_stop_requested=True)
@@ -985,6 +1045,131 @@ class AuditPipeline:
                             or getattr(request, "crawler_account_id", "")
                             or ""
                         ).strip()
+                        def run_geographic_collection(accounts, route_operation, recovery_runner=None):
+                            from .geographic_pipeline import GeographicPipeline
+                            from .geographic_status import classify_geographic_status
+                            if request.crawl_mode != 'search' or request.platform != 'dy':
+                                raise ValueError('unsupported geographic runtime path')
+                            lease = getattr(self, '_geographic_lease_fence', None)
+                            if not callable(lease):
+                                raise ValueError('geographic worker lease required')
+
+                            def fence(db):
+                                lease()
+                                row = db.execute('SELECT control FROM jobs WHERE id=?', (self.job_id,)).fetchone()
+                                if row is None or int(json.loads(row[0] or '{}').get('crawl_epoch') or 0) != active_crawl_epoch:
+                                    raise ValueError('geographic crawl lease expired')
+                                if settings.app_auth_mode == 'required':
+                                    self._assert_collection_execution(admission_execution)
+
+                            def publish_geographic_progress(report):
+                                job_store.update_control(self.job_id, geographic_selection=report)
+                                if message := _geographic_progress_message(report):
+                                    job_store.log(self.job_id, message, stage='crawl')
+
+                            options = {'recovery_runner': recovery_runner} if recovery_runner is not None else {}
+                            geographic_runner = GeographicPipeline(plan=request.geographic_plan,
+                                binding=request._verified_geographic_binding,
+                                crawler=self.crawler, ingestion=self.ingestion,
+                                state_path=job_store.db_path, save_root=crawl_dir,
+                                risk_client=self.qwen, geo_client=self.qwen, accounts=accounts,
+                                lease_fence=fence, stop=crawl_stop_requested,
+                                on_delivery=enqueue_geographic_refs, retire=self._retire_rotation_account,
+                                progress_callback=log_crawl_progress,
+                                on_progress=publish_geographic_progress,
+                                route_operation=route_operation, state_lock=job_store._lock,
+                                prepare_delivery=self._prepare_geographic_delivery, **options)
+                            summary = None
+                            try:
+                                summary, result = geographic_runner.run()
+                                return result
+                            finally:
+                                geographic_runner.fence()
+                                if recovery_runner is not None:
+                                    self._collection_recovery_geographic = geographic_runner.execution.snapshot()
+                                summary = summary if summary is not None else geographic_runner.execution.report()
+                                job_store.update_control(self.job_id, geographic_selection=summary,
+                                    geographic_incomplete=classify_geographic_status(summary)['status'] == 'incomplete')
+
+                        def wait_geographic_borrowers():
+                            def check_wait_fence():
+                                self._assert_geographic_lease()
+                                if analysis_errors:
+                                    raise analysis_errors[0]
+
+                            def analysis_suspended_now():
+                                current = control()
+                                return bool(current.get('analysis_paused') or current.get('analysis_stop_requested'))
+
+                            _wait_for_geographic_route_borrows(geographic_route_borrows,
+                                stop=crawl_stop_requested, fence=check_wait_fence,
+                                analysis_suspended=analysis_suspended_now)
+
+                        if (getattr(self, '_ordinary_recovery_enabled', False)
+                                or getattr(self, '_geographic_recovery_enabled', False)):
+                            recovery_accounts = getattr(self.crawler, 'account_store', None) or crawler_account_store
+
+                            def recovery_check():
+                                self._assert_geographic_lease()
+                                self._assert_collection_execution(admission_execution)
+                                if crawl_stop_requested():
+                                    raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+
+                            def recovery_account(claimed):
+                                nonlocal crawler_account_id
+                                crawler_account_id = claimed.account['id']
+                                job_store.update_control(self.job_id, execution_account={
+                                    'id': crawler_account_id,
+                                    'display_name': claimed.account.get('display_name') or crawler_account_id})
+                                recovery_accounts.mark_used(crawler_account_id)
+
+                            def recovery_verification(claimed):
+                                AccountRotationManager(recovery_accounts, auth_state_cipher).cool_down_after_risk(
+                                    claimed.account['id'], require_verification=True)
+                                job_store.log(self.job_id,
+                                    f"实际采集账号 {claimed.account['id']} 触发平台验证，隔离该账号并保留进度申请其他授权账号",
+                                    stage='crawl')
+
+                            if self._geographic_recovery_enabled:
+                                from .geographic_collection_recovery import create_geographic_recovery
+                                runner = create_geographic_recovery(self, request, crawl_dir,
+                                    binding=request._verified_geographic_binding,
+                                    preferred_id=preferred_account_id, check=recovery_check,
+                                    on_account=recovery_account, on_verification=recovery_verification)
+                                self._collection_recovery_runner = runner
+                                self._collection_recovery_binding = dict(request._verified_geographic_binding)
+                                runner.reconcile()
+                                original_route_factory = runner.route_factory
+
+                                @contextmanager
+                                def recovery_geographic_route(selected_id):
+                                    wait_geographic_borrowers()
+                                    with original_route_factory(selected_id) as route:
+                                        yield route
+
+                                runner.route_factory = recovery_geographic_route
+                                return run_geographic_collection([], recovery_geographic_route, runner)
+
+                            from .ordinary_collection_recovery import create_ordinary_recovery
+                            runner, progress, contract = create_ordinary_recovery(
+                                self, request, crawl_dir, start_page=int(getattr(request, 'start_page', 0) or 0),
+                                max_total_notes=crawl_total_notes, crawler_concurrency=crawler_concurrency,
+                                preferred_id=preferred_account_id, check=recovery_check,
+                                on_account=recovery_account, on_verification=recovery_verification)
+                            self._collection_recovery_runner = runner
+                            runner.reconcile()
+                            output = self._run_triaged_search(
+                                request=request, save_root=crawl_dir, start_page=contract['start_page'],
+                                max_total_notes=contract['max_total_notes'],
+                                crawler_concurrency=contract['crawler_concurrency'],
+                                account_auth_state=None, crawler_account_id='',
+                                content_callback=enqueue_stream_batch if stream_callback_enabled else None,
+                                stream_items=stream_callback_enabled, stop_checker=crawl_stop_requested,
+                                started_callback=None, progress_callback=log_crawl_progress,
+                                recovery_runner=runner, recovery_progress=progress, recovery_contract=contract)
+                            job_store.update_control(self.job_id,
+                                no_suspicious_content=bool(getattr(self, 'triage_found_nothing', False)))
+                            return output
                         authorized_account_ids = _authorized_crawler_account_ids(self.job_id)
                         safety_ids = authorized_account_ids if authorized_account_ids is not None else {
                             item['id'] for item in crawler_account_store.list(platform=request.platform)
@@ -1087,67 +1272,18 @@ class AuditPipeline:
                         def run_with_current_account(save_root: Path):
                             self._collection_route_context = get_current_route_context()
                             if geographic:
-                                if request.crawl_mode != "search" or request.platform != "dy":
-                                    raise ValueError("unsupported geographic runtime path")
-                                from .geographic_pipeline import GeographicPipeline
-                                from .geographic_status import classify_geographic_status
-                                lease = getattr(self, "_geographic_lease_fence", None)
-                                if not callable(lease):
-                                    raise ValueError("geographic worker lease required")
-                                def fence(db):
-                                    lease()
-                                    row = db.execute("SELECT control FROM jobs WHERE id=?", (self.job_id,)).fetchone()
-                                    if row is None or int(json.loads(row[0] or '{}').get('crawl_epoch') or 0) != active_crawl_epoch:
-                                        raise ValueError("geographic crawl lease expired")
-                                    if settings.app_auth_mode == "required":
-                                        from backend.task_admission.execution import assert_execution
-                                        assert_execution(self.job_id, admission_execution)
                                 with ExitStack() as rotation_leases:
                                     rotation = self._triage_account_rotation(
                                         request.platform, account, account_auth_state, rotation_leases)
-                                    def publish_geographic_progress(report):
-                                        job_store.update_control(self.job_id, geographic_selection=report)
-                                        if message := _geographic_progress_message(report):
-                                            job_store.log(self.job_id, message, stage="crawl")
 
                                     @contextmanager
                                     def geographic_route_operation(selected_id):
-                                        def check_wait_fence():
-                                            self._assert_geographic_lease()
-                                            if analysis_errors:
-                                                raise analysis_errors[0]
-                                        def analysis_suspended_now():
-                                            current = control()
-                                            return bool(current.get("analysis_paused") or current.get("analysis_stop_requested"))
-                                        _wait_for_geographic_route_borrows(geographic_route_borrows,
-                                            stop=crawl_stop_requested, fence=check_wait_fence,
-                                            analysis_suspended=analysis_suspended_now)
+                                        wait_geographic_borrowers()
                                         with self._geographic_route_operation(request.platform, selected_id,
                                                 {item['id'] for item in rotation}) as route:
                                             yield route
 
-                                    runner = GeographicPipeline(plan=request.geographic_plan,
-                                        binding=request._verified_geographic_binding,
-                                        crawler=self.crawler, ingestion=self.ingestion,
-                                        state_path=job_store.db_path, save_root=crawl_dir,
-                                        risk_client=self.qwen, geo_client=self.qwen, accounts=rotation,
-                                        lease_fence=fence, stop=crawl_stop_requested,
-                                        on_delivery=enqueue_geographic_refs, retire=self._retire_rotation_account,
-                                        progress_callback=log_crawl_progress,
-                                        on_progress=publish_geographic_progress,
-                                        route_operation=geographic_route_operation,
-                                        state_lock=job_store._lock,
-                                        prepare_delivery=self._prepare_geographic_delivery)
-                                    summary = None
-                                    try:
-                                        summary, result = runner.run()
-                                    finally:
-                                        # A stale worker may neither change state nor publish progress.
-                                        runner.fence()
-                                        summary = summary if summary is not None else runner.execution.report()
-                                        job_store.update_control(self.job_id, geographic_selection=summary,
-                                            geographic_incomplete=classify_geographic_status(summary)['status'] == 'incomplete')
-                                    return result
+                                    return run_geographic_collection(rotation, geographic_route_operation)
                             if request.crawl_mode == "creator":
                                 creator_ref = request.creator_url or request.creator_id
                                 job_store.log(self.job_id, f"启动 MediaCrawler 博主主页爬取 {request.platform}: {creator_ref}")
@@ -1713,13 +1849,16 @@ class AuditPipeline:
                 )
                 job_store.log(self.job_id, "任务采集已暂停，已处理当前可分析内容")
             else:
+                recovery_summary = self._collection_recovery_summary(job_store)
                 job_store.update(
                     self.job_id,
                     status="completed",
                     crawl_status="completed" if request.run_crawler else "skipped",
                     analysis_status=completed_analysis_status,
                     items=results,
+                    **({'collection_recovery': recovery_summary} if recovery_summary is not None else {}),
                 )
+                self._collection_recovery_summary_committed = recovery_summary is not None
                 job_store.log(self.job_id, "任务完成")
         except AuditProviderUnavailableError as exc:
             self._assert_geographic_lease()
@@ -1771,6 +1910,16 @@ class AuditPipeline:
                 retryable=True,
                 action="retry_later",
             )
+        except RecoveryDeferred as exc:
+            self._assert_geographic_lease()
+            # The fenced JobStore acquires the target writer first, then holds
+            # health.commit_guard through COMMIT (never invert the lock order).
+            try:
+                job_store.update_control(self.job_id, collection_recovery_reason=exc.reason)
+            except Exception:
+                # A projection error cannot erase the original unknown outcome.
+                raise exc
+            raise
         except CollectionRouteError as exc:
             self._assert_geographic_lease()
             first_error = getattr(self, "_stream_route_error", None) or exc
@@ -1788,7 +1937,8 @@ class AuditPipeline:
                 job_store.log(self.job_id, f"旧采集轮次异常结束，未覆盖当前轮次状态：{exc}")
                 return
             if isinstance(exc, CrawlerVerificationError):
-                if crawler_account_id and not getattr(exc, "account_risk_recorded", False):
+                if (crawler_account_id and not getattr(exc, "account_risk_recorded", False)
+                        and not getattr(exc, "verification_delivery_pending", False)):
                     AccountRotationManager(crawler_account_store, auth_state_cipher).cool_down_after_risk(
                         crawler_account_id)
                 if self._geographic_entry:
@@ -1796,6 +1946,13 @@ class AuditPipeline:
                     message = GEOGRAPHIC_VERIFICATION_MESSAGE
                 else:
                     message = "已收到平台验证信号，请在账号管理中核验后再继续采集。登录态未判定失效。"
+                if (getattr(self, '_ordinary_recovery_enabled', False)
+                        or getattr(self, '_geographic_recovery_enabled', False)):
+                    # Preserve the challenged work; another account is not proof
+                    # that this operation's platform verification was cleared.
+                    deferred = RecoveryDeferred('platform_verification_required')
+                    deferred.recovery_runner = getattr(self, '_collection_recovery_runner', None)
+                    raise deferred from exc
                 exc = RuntimeError("crawler_account_verification_required: " + message)
             elif isinstance(exc, CrawlerAuthenticationError):
                 if crawler_account_id and not getattr(exc, "account_risk_recorded", False):
@@ -1845,6 +2002,44 @@ class AuditPipeline:
             )
         finally:
             self._direct_egress_pin = None
+            recovery_runner = getattr(self, '_collection_recovery_runner', None)
+            if recovery_runner is not None and not self._collection_recovery_summary_committed:
+                original_error = sys.exc_info()[1]
+                try:
+                    summary = self._collection_recovery_summary(job_store)
+                    # _fenced_job_store / FencedConnection holds commit_guard
+                    # after acquiring the target writer, including this projection.
+                    job_store.update(self.job_id, collection_recovery=summary)
+                except Exception:
+                    from backend.investigation_creation.errors import LeaseLostError
+                    if not isinstance(original_error, (RecoveryDeferred, LeaseLostError)):
+                        raise
+                    # Original unknown/lease-loss remains the recovery boundary;
+                    # the next invocation recomputes this deterministic projection.
+
+    def _collection_recovery_summary(self, job_store):
+        reader = getattr(self, '_collection_recovery_summary_reader', None)
+        if reader is not None:
+            return reader()
+        from .collection_recovery_reporting import read_recovery_summary
+        runner = getattr(self, '_collection_recovery_runner', None)
+        if runner is None:
+            # A marked analysis-only recovery must not interpret absent in-memory
+            # collection machinery as proof that no recovery occurred.
+            from backend.task_admission.execution import current_execution
+            execution = current_execution()
+            if execution is not None:
+                row = execution[0].for_task(execution[1])
+                payload = json.loads(row['payload_json']) if row else {}
+                if type(payload.get('collection_recovery_protocol')) is int and payload['collection_recovery_protocol'] in {1, 2}:
+                    raise RecoveryDeferred('recovery_summary_reconciliation_required')
+            return None
+        return read_recovery_summary(runner.recovery, job_store,
+            geographic=getattr(self, '_collection_recovery_geographic', None),
+            binding=getattr(self, '_collection_recovery_binding', None)
+                if getattr(self, '_geographic_recovery_enabled', False) else None,
+            check=self._assert_execution_health, busy_root=runner.root,
+            health=getattr(self, '_execution_health', None))
 
     @contextmanager
     def _geographic_route_operation(self, platform: str, account_id: str, leased_ids: set[str]):
@@ -1875,6 +2070,35 @@ class AuditPipeline:
                 raise CollectionRouteError("SUPPLEMENT_DEFERRED")
             crawler_account_store.mark_used(account_id)
             yield route
+
+    @contextmanager
+    def _recovery_route_operation(self, account_id: str):
+        """One fresh authority per READ; the shared runner owns capacity waiting."""
+        from .collection_recovery_runner import RecoveryDeferred
+        self._assert_geographic_lease()
+        self._assert_collection_execution()
+        if get_current_route_context() is not None:
+            raise RecoveryDeferred('previous_route_still_bound')
+        owner = str((job_store.get(self.job_id) or {}).get('owner_user_id') or 'local-user')
+        pin = getattr(self, '_direct_egress_pin', None)
+        bundle = acquire_route_execution(account_id, self.job_id, owner,
+            account_store=getattr(self.crawler, 'account_store', None) or crawler_account_store,
+            investigation_collection=True,
+            **({'direct_egress_pin': pin} if pin is not None else {}))
+        previous = getattr(self, '_collection_route_context', None)
+        self._collection_route_context = bundle
+        try:
+            with route_execution_context(bundle):
+                yield bundle
+        finally:
+            try:
+                flush = getattr(self, '_route_flush_pending', None)
+                if flush is not None:
+                    flush()
+            finally:
+                self._collection_route_context = previous
+                if bundle.close() is not True:
+                    raise RecoveryDeferred('route_close_unconfirmed')
 
     @contextmanager
     def _route_operation(self, account_id: str, *, retain_direct: bool = False):
@@ -1919,7 +2143,7 @@ class AuditPipeline:
                 execution = getattr(self, '_admission_execution', None)
                 if execution:
                     from backend.task_admission.execution import assert_execution
-                    assert_execution(self.job_id, execution)
+                    self._assert_collection_execution(execution)
                 control = job_store.control(self.job_id)
                 if control.get('crawl_stop_requested') or control.get('stop_all_requested'):
                     raise CollectionRouteError('SUPPLEMENT_DEFERRED')
@@ -2074,8 +2298,7 @@ class AuditPipeline:
         ]
         with self._geographic_commit_guard():
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"{subject.note_id}-{time_ns()}.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._write_execution_json(folder / f"{subject.note_id}-{time_ns()}.json", record)
             job_store.log(
                 self.job_id,
                 f"笔记 {subject.note_id}：{reason}；已记录并跳过",
@@ -2149,11 +2372,20 @@ class AuditPipeline:
 
     def resume_pending_analysis(self, analyze_limit: int = 0, analysis_batch_size: int = 5,
                                 *, preserve_control: bool = False) -> None:
+        from backend.task_admission.execution import current_execution
+        self._admission_execution = current_execution()
+        if self._admission_execution is not None:
+            row = self._admission_execution[0].for_task(self._admission_execution[1])
+            payload = json.loads(row['payload_json']) if row else {}
+            protocol = payload.get('collection_recovery_protocol')
+            marked = (row is not None and row['kind'] == 'investigation'
+                and type(protocol) is int and protocol in {1, 2}
+                and (protocol == 2) == bool(payload.get('geographic_plan'))
+                and payload.get('platform') == 'dy' and payload.get('crawl_mode') == 'search')
+            self._ordinary_recovery_enabled = marked and protocol == 1
+            self._geographic_recovery_enabled = marked and protocol == 2
         if settings.app_auth_mode == "required":
-            from backend.task_admission.execution import assert_execution
-            assert_execution(self.job_id)
-            from backend.task_admission.execution import current_execution
-            self._admission_execution = current_execution()
+            self._assert_collection_execution()
         with _analysis_lock_for(self.job_id):
             self._resume_pending_analysis(analyze_limit, analysis_batch_size, preserve_control=preserve_control)
 
@@ -2216,8 +2448,7 @@ class AuditPipeline:
             batch_size = max(1, analysis_batch_size)
             for batch_start in range(0, len(refs), batch_size):
                 if settings.app_auth_mode == "required":
-                    from backend.task_admission.execution import assert_execution
-                    assert_execution(self.job_id)
+                    self._assert_collection_execution()
                 current_control = job_store.control(self.job_id)
                 if current_control.get("stop_all_requested") or current_control.get("analysis_stop_requested") or current_control.get("analysis_paused"):
                     break
@@ -2312,14 +2543,19 @@ class AuditPipeline:
                     if crawl_status in {"interrupted", "failed"}
                     else "running"
                 )
+                recovery_summary = self._collection_recovery_summary(job_store) if overall_status == 'completed' else None
                 job_store.update(
                     self.job_id,
+                    **({'collection_recovery': recovery_summary} if recovery_summary is not None else {}),
                     status=overall_status,
                     crawl_status=crawl_status,
                     analysis_status=analysis_status,
                     items=results,
                 )
                 job_store.log(self.job_id, "继续分析完成")
+        except RecoveryDeferred:
+            # Retain progress and the caller's command/claim recovery contract.
+            raise
         except CollectionRouteError as exc:
             self._record_route_block(exc)
             raise
@@ -2757,12 +2993,25 @@ class AuditPipeline:
     def _run_triaged_search(self, *, request, save_root: Path, start_page: int, max_total_notes: int,
                             crawler_concurrency: int,
                             account_auth_state, crawler_account_id: str, content_callback, stream_items: bool,
-                            stop_checker, started_callback, progress_callback, rotation: list[dict] | None = None):
+                            stop_checker, started_callback, progress_callback, rotation: list[dict] | None = None,
+                            recovery_runner=None, recovery_progress=None, recovery_contract=None):
         """Per keyword: text-only candidates → score → pick up to max_notes → detail collect into save_root."""
+        from backend.investigation_creation.execution_health import commit_guard
+        if recovery_runner is not None:
+            from types import SimpleNamespace
+            frozen = recovery_contract
+            request = SimpleNamespace(**{**vars(request), **{
+                key: frozen[key] for key in ('collect_comments', 'collect_media', 'get_sub_comment',
+                    'max_items_per_minute', 'search_sort', 'library_ids', 'lexicon_category',
+                    'prompt_profile_snapshot')},
+                'keyword': ','.join(frozen['terms']), 'max_notes': frozen['per_keyword'],
+                'max_comments': frozen['detail_comments'], 'platform': 'dy'})
         platform = str(getattr(request, "platform", "") or "")
         terms = list(dict.fromkeys(t.strip() for t in str(getattr(request, "keyword", "") or "").split(",") if t.strip()))
         if not terms:
             raise ValueError("at least one search keyword is required")
+        if recovery_runner and getattr(self, '_triage_engine', None) is None:
+            self._triage_engine = TriageEngine(LexiconStore(), self.qwen, **recovery_contract['scoring_settings'])
         engine = self._triage_engine_instance()
         library_ids = [str(x).strip() for x in (getattr(request, "library_ids", None) or []) if str(x).strip()]
         category = str(getattr(request, "lexicon_category", "") or "").strip()
@@ -2773,14 +3022,15 @@ class AuditPipeline:
         profile_snapshot = getattr(request, "prompt_profile_snapshot", None)
         rules = dict(profile_snapshot) if isinstance(profile_snapshot, dict) else {}
         job_store.log(self.job_id, f"初筛判定规则：{rules.get('prompt_version') or '未提供'}")
-        mode = str(getattr(settings, "triage_mode", "off") or "off")
+        mode = recovery_contract['mode'] if recovery_runner else str(getattr(settings, "triage_mode", "off") or "off")
         # 每词进精审的条数取冻结快照：新任务固定为 1（每词 10 选 1），旧快照按确认时的值续跑；
         # 候选评论受评论开关与每帖评论上限约束；候选只用于挑选，不入库、不计入条数
         per_keyword = max(1, int(getattr(request, "max_notes", 1) or 1))
-        candidate_count = max(settings.triage_candidates_per_keyword, per_keyword)
+        candidate_count = recovery_contract['candidate_count'] if recovery_runner else max(settings.triage_candidates_per_keyword, per_keyword)
         collect_comments = bool(getattr(request, "collect_comments", True))
         comment_limit = int(getattr(request, "max_comments", 0) or 0)
-        candidate_comments = min(settings.triage_candidate_comments, comment_limit) if collect_comments else 0
+        candidate_comments = (recovery_contract['candidate_comments'] if recovery_runner else
+            min(settings.triage_candidate_comments, comment_limit) if collect_comments else 0)
         detail_comments = getattr(request, "max_comments", 300)
         detail_comments = 300 if detail_comments is None else int(detail_comments)
         # 切换账号后 save_root 是 crawler/rotation-<账号>，证据要从整个任务的采集目录回读
@@ -2790,19 +3040,34 @@ class AuditPipeline:
 
         def persist_keyword_failures() -> None:
             failure_path.parent.mkdir(parents=True, exist_ok=True)
-            pending = failure_path.with_suffix(".tmp")
-            pending.write_text(json.dumps(keyword_failures, ensure_ascii=False), encoding="utf-8")
-            pending.replace(failure_path)
+            self._write_execution_json(failure_path, keyword_failures)
 
         prepared_items: dict[str, dict] = {}
-        selected_by_key: dict[str, str] = load_collected_selections(job_crawl_dir)  # content_key -> 选中它的词
-        legacy_words = legacy_collected_keywords(job_crawl_dir)
+        prepared_comments: dict[str, list[dict]] = {}
+        selected_by_key: dict[str, str] = {} if recovery_runner else load_collected_selections(job_crawl_dir)
+        legacy_words = set() if recovery_runner else legacy_collected_keywords(job_crawl_dir)
+        restored_states = ({word: recovery_progress.load_keyword(index, word)
+                            for index, word in enumerate(terms, start=1)} if recovery_runner else {})
+
+        def restored_details():
+            if recovery_runner:
+                for _work, descriptor, output in recovery_runner.completed_reads('detail'):
+                    if not output.contents:
+                        continue
+                    if (len(output.contents) != 1
+                            or content_identity(output.contents[0], platform) != descriptor['content_key']
+                            or output.contents[0].get('source_keyword') != descriptor['keyword']):
+                        raise CrawlerCollectionIncompleteError('恢复结果与原始精采请求不一致')
+                    yield dict(contents=output.contents, comments=output.comments,
+                               creators=output.creators, attempt_root=str(output.output_dir)), None
+            else:
+                for receipt in sorted(job_crawl_dir.glob(f"**/{PLATFORM_DATA_DIRS[platform]}/detail_completed/*.json")):
+                    yield json.loads(receipt.read_text(encoding='utf-8')), receipt
         # A crash can occur after a complete snapshot is published but before the
         # callback/keyword marker. Recover the complete payload, not the attempt's
         # intermediate files. Existing task rows must agree; never silently bless
         # old zero-comment audits as complete.
-        for receipt in sorted(job_crawl_dir.glob(f"**/{PLATFORM_DATA_DIRS[platform]}/detail_completed/*.json")):
-            payload = json.loads(receipt.read_text(encoding="utf-8"))
+        for payload, receipt in restored_details():
             item = payload["contents"][0]
             word = str(item.get("source_keyword") or "")
             key = content_identity(item, platform)
@@ -2812,10 +3077,13 @@ class AuditPipeline:
             existing = next((ref for ref in refs if str(ref.get("content_key")) == key), None)
             if existing is not None and existing.get("comments", []) != payload["comments"]:
                 raise CrawlerCollectionIncompleteError(f"已入库评论与精采完成快照不一致：{key}；需复核后重新审核")
+            if recovery_runner:
+                prepared_items[key] = item
+                prepared_comments[key] = payload['comments']
             if existing is not None and existing.get("analyze_status") in {"completed", "skipped"}:
                 selected_by_key[key] = word
                 continue
-            if platform == "dy":
+            if platform == "dy" and recovery_runner is None:
                 recovered = CrawlOutput(platform, [item], payload["comments"],
                     Path(payload.get("attempt_root") or receipt.parents[2]), creators=payload.get("creators", []))
                 try:
@@ -2834,7 +3102,8 @@ class AuditPipeline:
             return [key for key, source in selected_by_key.items() if source == word]
 
         # 旧证据文件没有 collected_keys：那时每词只选一条，标记过就算采完
-        done = {word for word in terms if word in legacy_words or len(picked(word)) >= per_keyword}
+        done = {word for word in terms if word in legacy_words or len(picked(word)) >= per_keyword
+                or (restored_states.get(word) or {}).get('completed')}
         if done:
             job_store.log(self.job_id, f"恢复采集：{len(done)} 个词已在之前的采集中选定，跳过")
         crawler_started = False
@@ -2852,9 +3121,42 @@ class AuditPipeline:
         clean_account_ids: set[str] = set()
         # 干净跳过的词：候选采集成功且有打分，没有精采失败的选中，可疑候选要么没有、要么都已被此前任务审核过。
         # 只有全部访问过的词都干净跳过才算「未发现可疑内容」；其中可疑内容此前已审核的词另记
-        clean_skipped: set[str] = set()
-        previously_audited_terms: set[str] = set()
+        clean_skipped: set[str] = {word for word, state in restored_states.items() if state and state.get('clean_skipped')}
+        previously_audited_terms: set[str] = {word for word, state in restored_states.items() if state and state.get('previously_audited')}
         visited_terms: list[str] = []
+
+        def run_search(**kwargs):
+            if recovery_runner is None:
+                return self.crawler.run_search(**kwargs)
+            keyword = kwargs['keyword']
+            descriptor = {'keyword': keyword, 'configuration': recovery_contract}
+            def read(claimed, route, directory):
+                return self.crawler.run_search(**{**kwargs, 'save_root': directory,
+                    'account_id': claimed.account['id'], 'auth_state': claimed.auth_state,
+                    'route_context': route})
+            return recovery_runner.read('ordinary:search:' + hashlib.sha256(keyword.encode()).hexdigest(),
+                'search', descriptor, read)
+
+        def run_detail(*args, **kwargs):
+            if recovery_runner is None:
+                return self.crawler.run_detail(*args, **kwargs)
+            keyword, content_key = kwargs['source_keyword'], args[1]
+            descriptor = {'keyword': keyword, 'content_key': content_key, 'configuration': recovery_contract}
+            def read(claimed, route, directory):
+                output = self.crawler.run_detail(*args, **{**kwargs, 'save_root': directory,
+                    'account_id': claimed.account['id'], 'auth_state': claimed.auth_state,
+                    'route_context': route, 'stream_items': False, 'content_callback': None})
+                if output.contents and (len(output.contents) != 1
+                        or content_identity(output.contents[0], platform) != content_key
+                        or output.contents[0].get('source_keyword') != keyword):
+                    raise CrawlerCollectionIncompleteError('精采结果与请求不一致，需核对原操作')
+                return output
+            def prepare(output, route, directory):
+                if output.contents:
+                    self._prepare_triage_delivery(output, root=job_crawl_dir, save_root=directory,
+                        collect_media=bool(request.collect_media), route=route, stop_checker=stop_checker)
+            work_id = 'ordinary:detail:' + hashlib.sha256(json.dumps([keyword, content_key]).encode()).hexdigest()
+            return recovery_runner.read(work_id, 'detail', descriptor, read, prepare)
 
         def crawl_keyword(index: int, keyword: str, candidate_root: Path, account: dict, state: dict) -> None:
             """``state`` survives a rotation retry of this keyword: the scored candidates, the compare arm
@@ -2867,8 +3169,8 @@ class AuditPipeline:
                 job_store.log(self.job_id, f"词「{keyword}」使用账号 {account['display_name']}")
             if "ranked" not in state:
                 job_store.log(self.job_id, f"初筛候选采集：{keyword}，目标 {candidate_count} 条，选 {wanted} 条")
-                with self._route_operation(account["id"]) if platform == "dy" else nullcontext():
-                    candidates = self.crawler.run_search(
+                with self._route_operation(account["id"]) if platform == "dy" and recovery_runner is None else nullcontext():
+                    candidates = run_search(
                         platform=platform, keyword=keyword, start_page=start_page,
                         max_notes=candidate_count, max_total_notes=candidate_count,
                         max_comments=candidate_comments, max_concurrency=crawler_concurrency,
@@ -2876,7 +3178,7 @@ class AuditPipeline:
                         get_sub_comment=False, collect_comments=collect_comments and candidate_comments > 0,
                         collect_media=False, save_root=candidate_root,
                         fetch_author_profile=True,
-                        skip_profile_verify_regex="|".join(settings.triage_official_verify_patterns),
+                        skip_profile_verify_regex="|".join(recovery_contract['official_verify_patterns'] if recovery_runner else settings.triage_official_verify_patterns),
                         stream_items=False, stop_checker=stop_checker, auth_state=account["auth_state"],
                         account_id=account["id"],
                         route_context=getattr(self, "_collection_route_context", None),
@@ -2899,6 +3201,9 @@ class AuditPipeline:
                 state["ranked"], state["scored"] = rank_candidates(scores), len(scores)
                 # 对照组分组按词固定，换账号重试不重新抽签
                 state["strategy"] = "rank1" if mode == "compare" and random.random() < 0.5 else "triage"
+                if recovery_runner:
+                    state['completed'] = False
+                    recovery_progress.save_keyword(index, keyword, state)
             else:
                 job_store.log(self.job_id, f"词「{keyword}」沿用已打分的候选重新挑选，排除精采触发验证的 "
                                            f"{'、'.join(sorted(state['failed_picks'])) or '无'}")
@@ -2917,12 +3222,13 @@ class AuditPipeline:
                         break
                     picks.append(selected)
                     exclude.add(selected.content_key)
-            write_candidates_file(candidate_root, keyword, ranked, picks, strategy)
-            for key in already:     # 重写的候选文件要保留上次已采的条目，否则再续采会重复补
-                mark_candidates_collected(candidate_root, key)
+            with commit_guard(self._execution_health) if recovery_runner else nullcontext():
+                write_candidates_file(candidate_root, keyword, ranked, picks, strategy)
+                for key in already:     # 重写的候选文件要保留上次已采的条目，否则再续采会重复补
+                    mark_candidates_collected(candidate_root, key)
             if not picks:
                 positive_keys = {s.content_key for s in ranked if s.score > 0}
-                if state["scored"] > 0 and not state["failed_picks"] and positive_keys <= already_audited:
+                if (state["scored"] > 0 or recovery_runner is not None) and not state["failed_picks"] and positive_keys <= already_audited:
                     clean_skipped.add(keyword)
                     if positive_keys:
                         previously_audited_terms.add(keyword)
@@ -2941,8 +3247,8 @@ class AuditPipeline:
                 job_store.log(self.job_id, f"词「{keyword}」选中 {selected.content_key}"
                                            f"（{strategy}，{selected.band}，分 {selected.score}{risk_note}）：{selected.reason}")
                 try:
-                    with self._route_operation(account["id"]) if platform == "dy" else nullcontext():
-                        detail_output = self.crawler.run_detail(
+                    with self._route_operation(account["id"]) if platform == "dy" and recovery_runner is None else nullcontext():
+                        detail_output = run_detail(
                             platform, selected.content_key, source_keyword=keyword,
                             max_comments=detail_comments, max_concurrency=crawler_concurrency,
                             max_items_per_minute=int(getattr(request, "max_items_per_minute", 5) or 5),
@@ -2953,12 +3259,13 @@ class AuditPipeline:
                             route_context=getattr(self, "_collection_route_context", None),
                             collect_media=bool(getattr(request, "collect_media", True)),
                         )
-                        if platform == "dy" and detail_output.contents:
+                        if platform == "dy" and detail_output.contents and recovery_runner is None:
                             self._prepare_triage_delivery(detail_output, root=job_crawl_dir, save_root=save_root,
                                 collect_media=bool(getattr(request, "collect_media", True)),
                                 route=getattr(self, "_collection_route_context", None), stop_checker=stop_checker)
                     if platform == "dy" and detail_output.contents:
                         prepared_items[selected.content_key] = detail_output.contents[0]
+                        prepared_comments[selected.content_key] = detail_output.comments
                         if content_callback:
                             try:
                                 content_callback(detail_output.contents, detail_output.comments)
@@ -2968,7 +3275,8 @@ class AuditPipeline:
                                 ) from exc
                 except (CrawlerVerificationError, CrawlerAuthenticationError):
                     # 换账号重试这个词时不再挑这一条，也不把它记成已选
-                    state["failed_picks"].add(selected.content_key)
+                    if recovery_runner is None:
+                        state["failed_picks"].add(selected.content_key)
                     raise
                 except CrawlerMediaDownloadError:
                     state["media_failed_content_id"] = selected.content_key
@@ -2977,7 +3285,8 @@ class AuditPipeline:
                     last_command = list(detail_output.command)
                 if detail_output.contents:
                     selected_by_key[selected.content_key] = keyword
-                    mark_candidates_collected(candidate_root, selected.content_key)
+                    with commit_guard(self._execution_health) if recovery_runner else nullcontext():
+                        mark_candidates_collected(candidate_root, selected.content_key)
                     job_store.log(self.job_id, f"精采完成并交付：{selected.content_key}，评论 {len(detail_output.comments)} 条")
                 else:
                     job_store.log(self.job_id, f"词「{keyword}」精采未返回内容：{selected.content_key}，本词无产出")
@@ -2988,6 +3297,12 @@ class AuditPipeline:
             # 续采或切换账号后重跑：已经精采够每词上限的词不再搜索，避免一个词超出上限（R2/R3）
             already = picked(keyword)
             if keyword in done:
+                if recovery_runner:
+                    visited_terms.append(keyword)
+                    restored = restored_states.get(keyword)
+                    if restored and not restored['completed'] and len(already) >= per_keyword:
+                        restored['completed'] = True
+                        recovery_progress.save_keyword(index, keyword, restored)
                 if keyword in keyword_failures:
                     del keyword_failures[keyword]
                     persist_keyword_failures()
@@ -3003,6 +3318,20 @@ class AuditPipeline:
             visited += 1
             visited_terms.append(keyword)
             candidate_root = save_root / "candidates" / self._keyword_slug(index, keyword)
+            if recovery_runner:
+                keyword_state = restored_states.get(keyword) or {'failed_picks': set(), 'completed': False}
+                try:
+                    crawl_keyword(index, keyword, candidate_root,
+                        {'id': '', 'display_name': '', 'auth_state': None}, keyword_state)
+                except _TriagePreparationStopped:
+                    break
+                keyword_state.update(completed=True, clean_skipped=keyword in clean_skipped,
+                    previously_audited=keyword in previously_audited_terms)
+                recovery_progress.save_keyword(index, keyword, keyword_state)
+                if keyword in keyword_failures:
+                    del keyword_failures[keyword]
+                    persist_keyword_failures()
+                continue
             retried = False
             keyword_state: dict = {"failed_picks": set()}
             while True:
@@ -3069,7 +3398,9 @@ class AuditPipeline:
                     if stored and stored.get("risk_count"):
                         if platform != 'dy' or not settings.crawler_safety_enabled:
                             crawler_account_store.reset_risk(account["id"])
-        output = self.crawler._load_platform_output(save_root, platform)
+        output = (CrawlOutput(platform, list(prepared_items.values()),
+                    [comment for comments in prepared_comments.values() for comment in comments], save_root)
+                  if recovery_runner else self.crawler._load_platform_output(save_root, platform))
         # 重新读盘拿到的是爬虫原始行：抖音 detail 模式不写 source_keyword，按选中它的词补回（R7）
         output.contents = [prepared_items.get(key, item) | {"source_keyword": selected_by_key[key]} for item in output.contents
                            if (key := content_identity(item, platform)) in selected_by_key]
@@ -3190,14 +3521,22 @@ class AuditPipeline:
             return str(ref.get("content_key") or subject.note_id)
         return subject.note_id or subject.url
 
-    @_geographic_commit
     def _write_result_json(self, note_id: str, result: dict) -> Path:
         result_dir = settings.outputs_dir / self.job_id / "results"
         result_dir.mkdir(parents=True, exist_ok=True)
         safe_note_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in note_id) or "unknown"
         result_path = result_dir / f"{safe_note_id}.result.json"
-        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_execution_json(result_path, result)
         return result_path
+
+    def _write_execution_json(self, path: Path, payload: dict) -> None:
+        from backend.investigation_creation.execution_health import publish_json
+        health = getattr(self, "_execution_health", None)
+        if health is not None:
+            publish_json(path, payload, health=health)
+        else:
+            with self._geographic_commit_guard():
+                publish_json(path, payload)
 
     def _resolve_source_root(self, source_output_id: str | None) -> Path:
         if not source_output_id:
@@ -3269,7 +3608,7 @@ class AuditPipeline:
             self._assert_geographic_lease()
             if settings.app_auth_mode == "required":
                 from backend.task_admission.execution import assert_execution
-                assert_execution(self.job_id, getattr(self, "_admission_execution", None))
+                self._assert_collection_execution()
             if stop_checker and stop_checker():
                 raise _TriagePreparationStopped("triage media preparation stopped")
 
@@ -3303,7 +3642,11 @@ class AuditPipeline:
                 handle.flush()
                 os.fsync(handle.fileno())
             fence()
-            os.replace(pending, receipt)
+            from backend.investigation_creation.execution_health import commit_guard
+            health = getattr(self, "_execution_health", None)
+            guard = commit_guard(health) if health is not None else self._geographic_commit_guard()
+            with guard:
+                os.replace(pending, receipt)
             _fsync_directory(directory)
         finally:
             if pending is not None:
@@ -3334,6 +3677,8 @@ class AuditPipeline:
             current = (job_store.get(self.job_id) or {}).get("control") or {}
             if current.get("stop_all_requested") or current.get("crawl_stop_requested"):
                 raise CollectionRouteError("SUPPLEMENT_DEFERRED")
+        if getattr(self, '_geographic_recovery_enabled', False) and route is None:
+            return GeographicMediaReadiness(root).load(binding, **policy, fence=check_ready_fence)
         job = job_store.get(self.job_id) or {}
         def download(url, target):
             check_ready_fence()
@@ -3587,6 +3932,7 @@ class AuditPipeline:
         return False
 
     def _analyze_subject(self, subject: AuditSubject) -> dict:
+        self._assert_execution_health()
         if getattr(self, "_geographic_entry", False):
             ready = self._geographic_ready_media(subject.platform, subject.note_id,
                 settings.outputs_dir / self.job_id, self._geographic_collect_media)
@@ -3604,10 +3950,11 @@ class AuditPipeline:
             return self._analyze_subject_with_capacity(subject)
 
     def _capacity_stop_requested(self):
+        self._assert_execution_health()
         execution = getattr(self, "_admission_execution", None)
         if execution:
             from backend.task_admission.execution import assert_execution
-            assert_execution(self.job_id, execution)
+            self._assert_collection_execution(execution)
         control = job_store.control(self.job_id)
         return bool(control.get("stop_all_requested") or control.get("analysis_stop_requested") or control.get("analysis_paused"))
 
@@ -6157,7 +6504,7 @@ class AuditPipeline:
     def _write_evidence_index(self, note_id: str, evidence_index: dict) -> Path:
         target = settings.outputs_dir / self.job_id / "assets" / note_id / "evidence_index.json"
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(evidence_index, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_execution_json(target, evidence_index)
         return target
 
     def _format_evidence_index_for_prompt(self, evidence_index: dict) -> str:
@@ -10802,7 +11149,7 @@ class AuditPipeline:
         if not raw_payload:
             return transcript
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(raw_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_execution_json(target, raw_payload)
         transcript["asr_raw_path"] = str(target)
         transcript["asr_raw_rel"] = self._to_job_rel(str(target), job_root)
         return transcript

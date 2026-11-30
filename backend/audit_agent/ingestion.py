@@ -89,7 +89,8 @@ class AuditResultStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        from backend.investigation_creation.execution_health import FencedConnection
+        conn = sqlite3.connect(self.db_path, factory=FencedConnection)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -952,6 +953,8 @@ class BatchWriter:
         batch_size: int | None = None,
         flush_seconds: float | None = None,
     ):
+        from backend.investigation_creation.execution_health import current_health
+        self._execution_health = current_health()
         self.job_id = job_id
         self.platform = platform
         self.keyword = keyword
@@ -1018,7 +1021,6 @@ class BatchWriter:
         self._batch_no += 1
         batch_name = f"batch_{self._batch_no:06d}.json"
         final_path = self.batch_dir / batch_name
-        tmp_path = final_path.with_suffix(".json.tmp")
         payload = {
             "task_id": self.job_id,
             "platform": self.platform,
@@ -1032,8 +1034,8 @@ class BatchWriter:
             "items": self._items,
             "comments": list(self._comments_by_id.values()),
         }
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_path.replace(final_path)
+        from backend.investigation_creation.execution_health import publish_json
+        publish_json(final_path, payload, health=self._execution_health)
         self._items = []
         self._comments_by_id = {}
         self._started_at = monotonic()
@@ -1048,7 +1050,8 @@ class IngestionStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        from backend.investigation_creation.execution_health import FencedConnection
+        conn = sqlite3.connect(self.db_path, factory=FencedConnection)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -1228,6 +1231,7 @@ class IngestionStore:
 
     def ingest_batch(self, batch_path: Path, raw_items_dir: Path, *,
                      media_source_task_id: str | None = None) -> list[dict]:
+        from backend.investigation_creation.execution_health import publish_json
         batch_path = batch_path.resolve()
         raw_items_dir.mkdir(parents=True, exist_ok=True)
         payload = json.loads(batch_path.read_text(encoding="utf-8"))
@@ -1383,12 +1387,10 @@ class IngestionStore:
                             raise ValueError("prepared selection evidence changed for the same media binding")
                         raw_payload = saved
                     else:
-                        pending = raw_path.with_suffix(".tmp")
-                        pending.write_text(json.dumps(raw_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-                        pending.replace(raw_path)
+                        publish_json(raw_path, raw_payload, health=conn.execution_health)
                     task_raw_path = str(raw_path)
                 elif not shared_complete or inserted:
-                    raw_path.write_text(json.dumps(raw_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                    publish_json(raw_path, raw_payload, health=conn.execution_health)
                     task_raw_path = str(raw_path)
                 if not shared_complete or inserted:
                     if prepared_binding is not None:
@@ -1396,9 +1398,7 @@ class IngestionStore:
                         shared_payload = {**raw_payload, "item": {
                             key: value for key, value in raw_payload["item"].items()
                             if key != "triage_media_binding"}}
-                        pending = canonical_raw_path.with_suffix(".tmp")
-                        pending.write_text(json.dumps(shared_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-                        pending.replace(canonical_raw_path)
+                        publish_json(canonical_raw_path, shared_payload, health=conn.execution_health)
                     conn.execute(
                         "UPDATE contents SET raw_item_path = ?, collection_status = 'complete', "
                         "collected_at = COALESCE(collected_at, ?), comments_count = ?, get_sub_comment = ? WHERE id = ?",

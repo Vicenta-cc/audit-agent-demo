@@ -1873,7 +1873,7 @@ def _shared_crawler_pool_summary() -> dict:
         if not usable:
             platform_summary["unavailable"] += 1
             continue
-        handle = acquire_account_handle(platform, str(account["id"]))
+        handle = acquire_account_handle(platform, str(account["id"]), account_store=crawler_account_store)
         if handle is None:
             busy += 1
             platform_summary["busy"] += 1
@@ -1969,7 +1969,7 @@ def update_crawler_account(
         raise HTTPException(400, detail="Use the proxy-binding endpoint for binding changes")
     account = _require_crawler_account(account_id, principal, permission="manage")
     from backend.task_admission.resources import account_lease
-    with account_lease(account["platform"], account_id) as acquired:
+    with account_lease(account["platform"], account_id, account_store=crawler_account_store) as acquired:
         if not acquired:
             raise HTTPException(409, detail="账号正在采集或登录，请等待结束后再修改。")
         result = _update_idle_crawler_account(account_id, request)
@@ -1988,7 +1988,7 @@ def update_crawler_account_proxy_binding(account_id: str, request: CrawlerAccoun
     if request.proxy_id:
         _require_crawler_proxy(request.proxy_id, principal)
     from backend.task_admission.resources import account_lease
-    with account_lease(account["platform"], account_id) as acquired:
+    with account_lease(account["platform"], account_id, account_store=crawler_account_store) as acquired:
         if not acquired:
             raise HTTPException(409, detail="PROXY_BUSY")
         try:
@@ -2022,7 +2022,7 @@ def delete_crawler_account(
 ):
     account = _require_crawler_account(account_id, principal, permission="manage")
     from backend.task_admission.resources import account_lease
-    with account_lease(account["platform"], account_id) as acquired:
+    with account_lease(account["platform"], account_id, account_store=crawler_account_store) as acquired:
         if not acquired:
             raise HTTPException(409, detail="账号正在采集或登录，请等待结束后再删除。")
         try:
@@ -3329,6 +3329,29 @@ def control_job(
             blocker = geographic_resume_blocker(job, job_store.db_path)
             if blocker:
                 raise HTTPException(409, detail={"code": blocker, "message": geographic_resume_message(blocker)})
+
+    if _authz_enabled() and request.action in {'resume_crawl', 'resume_analysis', 'backfill_analysis', 'finish_collection'}:
+        bound_run = investigation_creation_store.get_run_for_job(job_id)
+        row = investigation_creation_store.admission.for_task(bound_run.id) if bound_run else None
+        payload = json.loads(row['payload_json']) if row else {}
+        protocol = payload.get('collection_recovery_protocol')
+        marked = (row is not None and row['kind'] == 'investigation'
+            and type(protocol) is int and protocol in {1, 2}
+            and (protocol == 2) == bool(payload.get('geographic_plan'))
+            and payload.get('platform') == 'dy' and payload.get('crawl_mode') == 'search')
+        if marked:
+            if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+                raise HTTPException(400, detail='恢复任务需要请求标识。')
+            if request.action == 'resume_crawl' and (job.get('control') or {}).get('collection_finalized'):
+                raise HTTPException(409, detail='采集已结束，不能继续采集。')
+            if request.action == 'finish_collection' and int(stats.get('completed_analysis_count') or 0) < 1:
+                raise HTTPException(409, detail='尚无可生成报告的已确认分析成果。')
+            try:
+                investigation_creation_store.enqueue_local_resume(job_id, action=request.action,
+                    request_key=idempotency_key, analyze_limit=request.analyze_limit, owner=principal.id)
+            except ValueError as exc:
+                raise HTTPException(409, detail=str(exc)) from exc
+            return {**enrich_job(job_store.get(job_id)), 'recovery_status': 'queued'}
 
     if _authz_enabled():
         admission = investigation_creation_store.admission

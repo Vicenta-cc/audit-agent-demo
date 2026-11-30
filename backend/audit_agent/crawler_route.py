@@ -15,6 +15,8 @@ import secrets
 import logging
 from dataclasses import dataclass, asdict, replace
 from functools import lru_cache
+from pathlib import Path
+from contextlib import closing, contextmanager
 
 from .config import settings
 
@@ -56,7 +58,7 @@ class CollectionRouteError(RuntimeError):
         allowed = {
             "PROXY_BUSY", "SUPPLEMENT_DEFERRED", "PROXY_REVISION_MISMATCH",
             "PROXY_EXIT_CHANGED", "PROXY_UNAVAILABLE", "PROXY_AUTH_FAILED",
-            "PROXY_CONFIG_INVALID", "PROBE_BUDGET_EXHAUSTED", "SCHEDULER_POLICY_CONFLICT",
+            "PROXY_CONFIG_INVALID", "PROBE_BUDGET_EXHAUSTED", "SCHEDULER_POLICY_CONFLICT", "SCHEDULER_DATABASE_BUSY",
             "PROXY_EXPIRED", "PROXY_CONNECTION_REFUSED", "PROXY_TRANSPORT_FAILED",
         }
         self.code = code if isinstance(code, str) and code in allowed else "PROXY_CONFIG_INVALID"
@@ -134,6 +136,17 @@ class RouteOperation:
         kwargs.setdefault('lease_version', 1)
         kwargs.setdefault('scope_ids', ())
         return cls(**kwargs)
+
+
+@contextmanager
+def _route_store_lock(lock, *, cleanup_retry=False):
+    # Cleanup never queues behind a long-running renewal or another store user.
+    if not lock.acquire(blocking=not cleanup_retry):
+        raise CollectionRouteError('PROXY_BUSY')
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class RouteOperationStore:
@@ -249,39 +262,62 @@ class RouteOperationStore:
             lease_version=lease_version), sort_keys=True)
         if authority_retry:
             from tools.persistent_request_gate import reservation_transaction
-        with self._lock, (reservation_transaction(sqlite3.connect(self.db_path, timeout=.2), None)
-                         if authority_retry else sqlite3.connect(self.db_path)) as conn:
-            if not authority_retry:
-                conn.execute('BEGIN IMMEDIATE')
-            if conn.execute('SELECT 1 FROM route_operations WHERE operation_id=?',(operation_id,)).fetchone():
-                raise ValueError('ROUTE_OPERATION_CONFLICT')
-            prior = conn.execute('SELECT request_json,response_json FROM route_lease_commands WHERE operation_id=?', (operation_id,)).fetchone()
-            if prior:
-                if prior[0] != request:
+        try:
+            with self._lock, (reservation_transaction(sqlite3.connect(self.db_path, timeout=.2), None)
+                             if authority_retry else sqlite3.connect(self.db_path)) as conn:
+                if not authority_retry:
+                    conn.execute('BEGIN IMMEDIATE')
+                if conn.execute('SELECT 1 FROM route_operations WHERE operation_id=?',(operation_id,)).fetchone():
                     raise ValueError('ROUTE_OPERATION_CONFLICT')
-                return json.loads(prior[1])
-            raw = conn.execute('SELECT * FROM route_operations WHERE operation_id=?', (route_operation_id,)).fetchone()
-            row = self._row(raw)
-            now = time.time()
-            if (not row or row['owner_id'] != owner_id or row['lease_version'] != lease_version
-                    or row['state'] != 'acked' or row['expires_at'] <= now):
-                raise ValueError('ROUTE_LEASE_REJECTED')
-            resource_expiry = row['request'].get('proxy_expires_at')
-            if row['request']['route_mode'] not in DIRECT_ROUTE_MODES and not resource_expiry:
-                raise ValueError('ROUTE_LEASE_EXPIRED')
-            expiry = _ticket_expiry(now, resource_expiry)
-            if expiry <= now:
-                raise ValueError('ROUTE_LEASE_EXPIRED')
-            ack = dict(row['ack'], lease_version=lease_version+1, expires_at=expiry, ttl=expiry-now)
-            conn.execute('UPDATE route_operations SET lease_version=?,expires_at=?,ack_json=?,updated_at=? WHERE operation_id=?', (lease_version+1,expiry,json.dumps(ack),now,route_operation_id))
-            conn.execute('INSERT INTO route_lease_commands VALUES(?,?,?)',(operation_id,request,json.dumps(ack)))
-            return ack
+                prior = conn.execute('SELECT request_json,response_json FROM route_lease_commands WHERE operation_id=?', (operation_id,)).fetchone()
+                if prior:
+                    if prior[0] != request:
+                        raise ValueError('ROUTE_OPERATION_CONFLICT')
+                    return json.loads(prior[1])
+                raw = conn.execute('SELECT * FROM route_operations WHERE operation_id=?', (route_operation_id,)).fetchone()
+                row = self._row(raw)
+                now = time.time()
+                if (not row or row['owner_id'] != owner_id or row['lease_version'] != lease_version
+                        or row['state'] != 'acked' or row['expires_at'] <= now):
+                    raise ValueError('ROUTE_LEASE_REJECTED')
+                resource_expiry = row['request'].get('proxy_expires_at')
+                if row['request']['route_mode'] not in DIRECT_ROUTE_MODES and not resource_expiry:
+                    raise ValueError('ROUTE_LEASE_EXPIRED')
+                expiry = _ticket_expiry(now, resource_expiry)
+                if expiry <= now:
+                    raise ValueError('ROUTE_LEASE_EXPIRED')
+                ack = dict(row['ack'], lease_version=lease_version+1, expires_at=expiry, ttl=expiry-now)
+                conn.execute('UPDATE route_operations SET lease_version=?,expires_at=?,ack_json=?,updated_at=? WHERE operation_id=?', (lease_version+1,expiry,json.dumps(ack),now,route_operation_id))
+                conn.execute('INSERT INTO route_lease_commands VALUES(?,?,?)',(operation_id,request,json.dumps(ack)))
+                return ack
+        except sqlite3.Error as exc:
+            if (not authority_retry or getattr(exc, 'reservation_step', None) != 'commit'
+                    or getattr(exc, 'reservation_rolled_back', False)):
+                raise
+            # An ACK is usable only if this exact command committed. No replay
+            # or new command id is permitted when the write result is unknown.
+            try:
+                with closing(sqlite3.connect(Path(self.db_path).resolve().as_uri() + '?mode=ro',
+                                             uri=True, timeout=.2)) as reader:
+                    command = reader.execute('SELECT request_json,response_json FROM route_lease_commands WHERE operation_id=?',
+                                             (operation_id,)).fetchone()
+                    current = reader.execute('SELECT state,lease_version,expires_at FROM route_operations WHERE operation_id=?',
+                                             (route_operation_id,)).fetchone()
+                if command and command[0] == request:
+                    ack = json.loads(command[1])
+                    if (current and current[0] == 'acked' and current[1] == ack['lease_version']
+                            and current[2] == ack['expires_at'] and current[2] > time.time()):
+                        return ack
+            except (sqlite3.Error, ValueError, KeyError, TypeError):
+                pass
+            raise
 
-    def transition(self, operation_id, *, state, owner_id, lease_version):
+    def transition(self, operation_id, *, state, owner_id, lease_version, cleanup_retry=False):
         if state not in OPERATION_STATES:
             raise ValueError('ROUTE_OPERATION_INVALID')
         import sqlite3
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with _route_store_lock(self._lock, cleanup_retry=cleanup_retry), closing(
+                sqlite3.connect(self.db_path, timeout=.05 if cleanup_retry else 5)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             row = self._row(conn.execute('SELECT * FROM route_operations WHERE operation_id=?', (operation_id,)).fetchone())
             if type(lease_version) is not int or row is None or row['owner_id'] != owner_id or row['lease_version'] != lease_version:
@@ -333,7 +369,8 @@ def get_proxy_store(account_store=None):
 
 
 def _safe_error(exc):
-    if isinstance(exc, RouteCapacityBusy):
+    from backend.investigation_creation.errors import LeaseLostError
+    if isinstance(exc, (RouteCapacityBusy, LeaseLostError)):
         return exc
     code = getattr(exc, 'code', str(exc))
     if code in {'PROXY_NOT_FOUND', 'PROXY_BINDING_REQUIRED', 'PROXY_LOGIN_VALIDATION_REQUIRED', 'ACCOUNT_CHALLENGE'}:
@@ -471,6 +508,11 @@ def _pinned_admission(snapshot):
 def acquire_route_execution(account_id, execution_id, owner_id, *, account_store=None,
                             account_handle=None, snapshot=None, allow_probe=False, recovery_claim=None, human_login_operation_id=None,
                             migration_id=None, investigation_collection=False, interactive_intent=False, direct_egress_pin=None):
+    from .account_operation_guard import guard_account_operation, guard_login_recovery
+    if human_login_operation_id:
+        guard_login_recovery(account_id, human_login_operation_id, account_store=account_store)
+    else:
+        guard_account_operation(account_id, account_store=account_store)
     from .crawler_child_runtime import require_browser_available
     if direct_egress_pin is not None:
         require_direct_investigation_policy()
@@ -502,6 +544,8 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
         and not account_store.direct_exit_paused()
     )
     bundle = ExecutionLeaseBundle(execution_id, owner_id, account_id, snapshot, interactive_login=interactive_login)
+    from backend.investigation_creation.execution_health import current_health
+    bundle.execution_health = current_health()
     # The first exit check runs before a managed snapshot exists. All helpers
     # for this collection inherit its accounting policy from the owner.
     bundle.investigation_collection = investigation_collection
@@ -529,6 +573,8 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
             raise RouteCapacityBusy('route_capacity')
         raise CollectionRouteError('PROXY_BUSY')
     try:
+        from .account_operation_guard import register_account_operation_bundle
+        register_account_operation_bundle(bundle)
         fresh = resolve_account_route(account_id, account_store=account_store,
             expected_binding_revision=snapshot.binding_revision if snapshot else None,
             expected_config_revision=snapshot.config_revision if snapshot else None, allow_probe=allow_probe)
@@ -603,9 +649,11 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
             try:
                 token = bundle.account_store.admit_route(account_id, managed.observed_exit_ip, managed.exit_generation, managed.operation_id, recovery_claim=recovery_claim, login_bootstrap=managed.login_bootstrap,
                     require_healthy_exit=interactive_login, **_pinned_admission(managed))
-                bundle.add_closer(lambda: bundle.account_store.release_route_admission(token))
+                bundle.add_closer(lambda: bundle.account_store.release_route_admission(token),
+                    retry=lambda: _poll_release_admission(bundle.account_store, token))
                 bundle.route_operation_store.issue(operation)
-                bundle.add_closer(lambda: end_route_operation(bundle))
+                bundle.add_closer(lambda: end_route_operation(bundle),
+                    retry=lambda: _poll_end_route_operation(bundle))
             except Exception:
                 bundle.close()
                 raise
@@ -650,6 +698,7 @@ def _require_same_route(snapshot, accounts, *, allow_probe=False):
 
 def require_route_renewal(bundle, *, authority_retry=False):
     """Recheck the owner, live admission and frozen route before extending a ticket."""
+    _check_bundle_execution(bundle, authority_retry=authority_retry)
     from .crawler_child_runtime import require_browser_available
     require_browser_available(bundle.account_id, store=getattr(bundle, 'account_store', None),
         owner_id=bundle.owner_id, migration_id=getattr(bundle, 'migration_id', None), operation_id=bundle.execution_id)
@@ -677,31 +726,55 @@ def parent_renew_ticket(bundle, prior):
     while True:
         current = store.ticket(snapshot.operation_id,owner_id=bundle.owner_id,
             snapshot_digest=snapshot.snapshot_digest,context_id=snapshot.context_id)
+        _check_bundle_execution(bundle)
         if current['lease_version'] > prior['lease_version']:
             return current
         pipe = getattr(bundle,'child_receipt_pipe',None)
         child_live = pipe is not None and pipe.process is not None and pipe.process.poll() is None
         if not child_live:
-            return store.renew(secrets.token_hex(16),route_operation_id=snapshot.operation_id,
+            renewed = store.renew(secrets.token_hex(16),route_operation_id=snapshot.operation_id,
                 owner_id=bundle.owner_id,lease_version=prior['lease_version'])
+            _check_bundle_execution(bundle)
+            return renewed
         if time.monotonic() >= deadline:
             raise CollectionRouteError('SUPPLEMENT_DEFERRED')
         time.sleep(.02)
 
 
-def end_route_operation(bundle):
+def _poll_release_admission(accounts, token):
+    # The existing state-conditional transaction is idempotent after unknown commit.
+    accounts.release_route_admission(token, timeout=.05)
+    return True
+
+
+def _route_operation_row(store, snapshot, *, cleanup_retry=False):
+    import sqlite3
+    with closing(sqlite3.connect(store.db_path, timeout=.05 if cleanup_retry else 5)) as conn:
+        row = store._row(conn.execute('SELECT * FROM route_operations WHERE operation_id=?',
+                                     (snapshot.operation_id,)).fetchone())
+    if row is None or row['owner_id'] != snapshot.owner_id:
+        raise CollectionRouteError('PROXY_BUSY')
+    return row
+
+
+def end_route_operation(bundle, *, cleanup_retry=False):
     """End only after later-registered child/browser drain callbacks succeeded."""
     store = getattr(bundle, 'route_operation_store', None)
     if store is None:
         return
     snapshot = bundle.snapshot
-    import sqlite3
-    with sqlite3.connect(store.db_path) as conn:
-        row = store._row(conn.execute('SELECT * FROM route_operations WHERE operation_id=?',(snapshot.operation_id,)).fetchone())
+    row = _route_operation_row(store, snapshot, cleanup_retry=cleanup_retry)
     if row['state'] == 'ended':
         return
-    store.transition(snapshot.operation_id,state='draining',owner_id=snapshot.owner_id,lease_version=row['lease_version'])
-    store.transition(snapshot.operation_id,state='ended',owner_id=snapshot.owner_id,lease_version=row['lease_version'])
+    store.transition(snapshot.operation_id, state='draining', owner_id=snapshot.owner_id,
+                     lease_version=row['lease_version'], cleanup_retry=cleanup_retry)
+    store.transition(snapshot.operation_id, state='ended', owner_id=snapshot.owner_id,
+                     lease_version=row['lease_version'], cleanup_retry=cleanup_retry)
+
+
+def _poll_end_route_operation(bundle):
+    end_route_operation(bundle, cleanup_retry=True)
+    return True
 
 
 class RouteConfigPipe:
@@ -711,6 +784,7 @@ class RouteConfigPipe:
         self.read_fd = self.write_fd = None
         self.thread = None
         self.error = None
+        self._close_requested = threading.Event()
         try:
             self.payload = route_contract().serialize_route(snapshot) if snapshot is not None else None
         except Exception as exc:
@@ -728,6 +802,7 @@ class RouteConfigPipe:
         return {} if self.read_fd is None else {route_contract().PROXY_CONFIG_FD_ENV: str(self.read_fd)}
 
     def start(self, process):
+        self.process = process
         if self.read_fd is None:
             return
         os.close(self.read_fd)
@@ -738,11 +813,11 @@ class RouteConfigPipe:
             poll = selectors.DefaultSelector()
             try:
                 poll.register(self.write_fd, selectors.EVENT_WRITE)
-                while offset < len(self.payload):
+                while offset < len(self.payload) and not self._close_requested.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError()
-                    if poll.select(remaining):
+                    if poll.select(min(.1, remaining)):
                         offset += os.write(self.write_fd, self.payload[offset:])
             except (OSError, TimeoutError, ValueError):
                 self.error = CollectionRouteError('PROXY_CONFIG_INVALID')
@@ -760,7 +835,9 @@ class RouteConfigPipe:
         self.thread = threading.Thread(target=write, daemon=True)
         self.thread.start()
 
-    def close(self):
+    def _finish_close(self):
+        if self.thread is not None and self.thread.is_alive():
+            return False
         for name in ('read_fd', 'write_fd'):
             fd = getattr(self, name)
             if fd is not None:
@@ -769,9 +846,23 @@ class RouteConfigPipe:
                 except OSError:
                     pass
                 setattr(self, name, None)
+        self.payload = None
+        return True
+
+    def close(self):
+        from backend.task_admission.resources import stopped_recovery_only
+        if stopped_recovery_only.get() and getattr(self, 'process', None) is not None:
+            _stop_probe_process_group(self.process)
+        self._close_requested.set()
         if self.thread is not None:
             self.thread.join(timeout=5)
-        self.payload = None
+        if not self._finish_close():
+            raise CollectionRouteError('PROXY_BUSY')
+
+    def poll_close(self):
+        self._close_requested.set()
+        # Do not wait for, or close a descriptor still owned by, the writer.
+        return self._finish_close()
 
 
 def load_child_route(account_id):
@@ -953,6 +1044,10 @@ class _AssetLoopSession:
         self.context = self.session = None
         self._opened = False
         self._opening_lock = asyncio.Lock()
+        self._close_lock = threading.Lock()
+        self._close_future = None
+        self._loop_stop_requested = False
+        self._closed = False
         if lazy:
             return
         try:
@@ -981,23 +1076,79 @@ class _AssetLoopSession:
                 self.session = None
                 raise
 
-    def close(self):
-        if self.loop.is_closed():
-            return
-        error = None
+    async def _close_resources(self):
+        # A timed-out opening coroutine may still be running on this loop.
+        # Wait for its completion before proving that no context remains.
+        async with self._opening_lock:
+            await self._close_resources_unlocked()
+
+    async def _close_resources_unlocked(self):
+        if self.context is not None:
+            await self.context.close()
+            self.context = None
+
+    def _start_close(self):
+        # Caller owns _close_lock. A timed-out Future remains the sole operation.
+        if self._close_future is None:
+            if self.loop.is_closed() or not self.thread.is_alive():
+                raise CollectionRouteError('PROXY_BUSY')
+            import asyncio
+            self._close_future = asyncio.run_coroutine_threadsafe(self._close_resources(), self.loop)
+        return self._close_future
+
+    def _close_completed(self, *, wait=False):
+        future = self._close_future
+        if not future.done():
+            return False
+        if future.cancelled():
+            # Cancellation does not prove the underlying coroutine has stopped.
+            raise CollectionRouteError('PROXY_BUSY')
         try:
-            if self.context is not None:
-                self.call(self.context.close())
-                self.context = None
-        except Exception as exc:
-            error = _safe_error(exc)
-        finally:
+            future.result()
+        except BaseException:
+            # Only a completed operation may be retried; never replace an in-flight one.
+            self._close_future = None
+            raise
+        if not self._loop_stop_requested:
             self.loop.call_soon_threadsafe(self.loop.stop)
+            self._loop_stop_requested = True
+        if wait:
             self.thread.join(timeout=5)
-            if not self.thread.is_alive():
-                self.loop.close()
-        if error is not None:
-            raise error
+        if self.thread.is_alive():
+            return False
+        if not self.loop.is_closed():
+            self.loop.close()
+        self._closed = True
+        return True
+
+    def close(self):
+        if not self._close_lock.acquire(blocking=False):
+            raise CollectionRouteError('PROXY_BUSY')
+        try:
+            if self._closed:
+                return
+            future = self._start_close()
+            try:
+                future.result(timeout=310)
+            except BaseException:
+                if future.done() and not future.cancelled():
+                    self._close_future = None
+                raise
+            if not self._close_completed(wait=True):
+                raise CollectionRouteError('PROXY_BUSY')
+        finally:
+            self._close_lock.release()
+
+    def poll_close(self):
+        if not self._close_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._closed:
+                return True
+            self._start_close()
+            return self._close_completed()
+        finally:
+            self._close_lock.release()
 
 
 def parent_account_policy(bundle):
@@ -1007,6 +1158,29 @@ def parent_account_policy(bundle):
     factor = settings.crawler_slow_factor if account and account_in_slow_mode(account) else 1
     return dict(min_interval=settings.crawler_account_min_interval * factor,
                 per_minute=max(1, settings.crawler_account_requests_per_minute // factor))
+
+
+def _check_bundle_execution(bundle, *, authority_retry=False):
+    """Use the captured owner even on an App media loop without ContextVars.
+
+    The serial child RPC owner performs only one bounded read; its existing
+    protocol owns BUSY retries. App media callers use the confirmed lease bound.
+    Cleanup deliberately does not call this new-work fence.
+    """
+    health = getattr(bundle, 'execution_health', None)
+    if health is None:
+        return
+    if not authority_retry:
+        health.checkpoint()
+        return
+    import sqlite3
+    try:
+        health.checkpoint_once(timeout=.2)
+    except sqlite3.Error as exc:
+        if getattr(exc, 'execution_claim_read_closed', False):
+            exc.reservation_step = 'claim_read'
+            exc.reservation_rolled_back = True
+        raise
 
 
 def _asset_helper(bundle, *, lazy=False):
@@ -1023,7 +1197,7 @@ def _asset_helper(bundle, *, lazy=False):
             helper=None
         if helper is None:
             helper = _BorrowedChildSession(bundle, lazy=lazy)
-            bundle.add_closer(helper.close)
+            bundle.add_closer(helper.close, retry=helper.poll_close)
             setattr(bundle, key, helper)
     return helper
 
@@ -1031,6 +1205,7 @@ def _asset_helper(bundle, *, lazy=False):
 @contextmanager
 def asset_request_slot(bundle, timeout=60):
     """Reauthorize every hop; proxy route must have real paired browser receipt."""
+    _check_bundle_execution(bundle)
     snapshot = bundle.snapshot
     authorize_route_owner(bundle.account_id, snapshot.proxy_id if snapshot and snapshot.route_mode not in {'direct_degraded', 'legacy_direct'} else None, bundle.owner_id, account_store=getattr(bundle, "account_store", None))
     fresh = resolve_account_route(bundle.account_id, account_store=getattr(bundle, "account_store", None),
@@ -1050,6 +1225,7 @@ def asset_request_slot(bundle, timeout=60):
         else:
             context = helper.session.slot("media", timeout=timeout)
             helper.call(context.__aenter__())
+        _check_bundle_execution(bundle)
         yield
     except CollectionRouteError:
         raise
@@ -1119,7 +1295,7 @@ class RouteReceiptPipe:
         self.ack_read_fd = None
         self.bundle.child_receipt_pipe = self
         if self.snapshot.managed and callable(getattr(self.bundle, 'add_closer', None)):
-            self.bundle.add_closer(self.drain)
+            self.bundle.add_closer(self.drain, retry=self.poll_drain)
         def read():
             buffer = bytearray()
             poll = selectors.DefaultSelector()
@@ -1252,24 +1428,31 @@ class RouteReceiptPipe:
         self.thread = threading.Thread(target=read, daemon=True)
         self.thread.start()
 
-    def drain(self):
+    def _drain(self, *, cleanup_retry=False):
         snapshot = self.snapshot
         store = getattr(self.bundle, 'route_operation_store', None)
-        version = snapshot.lease_version
-        if store:
-            import sqlite3
-            with sqlite3.connect(store.db_path) as conn:
-                row = store._row(conn.execute('SELECT * FROM route_operations WHERE operation_id=?',(snapshot.operation_id,)).fetchone())
-            if row['state'] == 'ended':
-                return
-            version = row['lease_version']
-            store.transition(snapshot.operation_id, state='draining', owner_id=snapshot.owner_id, lease_version=version)
+        row = _route_operation_row(store, snapshot, cleanup_retry=cleanup_retry) if store else None
+        if row and row['state'] != 'ended':
+            store.transition(snapshot.operation_id, state='draining', owner_id=snapshot.owner_id,
+                             lease_version=row['lease_version'], cleanup_retry=cleanup_retry)
         if self.process is not None:
             _stop_probe_process_group(self.process)
         assert_profile_browser_stopped(snapshot.account_id)
-        self.close()
-        if store:
-            store.transition(snapshot.operation_id, state='ended', owner_id=snapshot.owner_id, lease_version=version)
+        if cleanup_retry:
+            if not self.poll_close():
+                return False
+        else:
+            self.close()
+        if row and row['state'] != 'ended':
+            store.transition(snapshot.operation_id, state='ended', owner_id=snapshot.owner_id,
+                             lease_version=row['lease_version'], cleanup_retry=cleanup_retry)
+        return True
+
+    def drain(self):
+        self._drain()
+
+    def poll_drain(self):
+        return self._drain(cleanup_retry=True)
 
     def live_pinned_context(self):
         with self.bundle._lock:
@@ -1294,10 +1477,9 @@ class RouteReceiptPipe:
                 raise CollectionRouteError('SUPPLEMENT_DEFERRED') from None
             return receipt
 
-    def close(self):
-        self.stopped.set()
-        if self.thread:
-            self.thread.join(timeout=1)
+    def _finish_close(self):
+        if self.thread is not None and self.thread.is_alive():
+            return False
         for name in ('read_fd', 'write_fd', 'ack_read_fd', 'ack_write_fd'):
             fd = getattr(self, name)
             if fd is not None:
@@ -1306,8 +1488,20 @@ class RouteReceiptPipe:
                 except OSError:
                     pass
                 setattr(self, name, None)
-        if getattr(self.bundle,'child_receipt_pipe',None) is self:
+        if getattr(self.bundle, 'child_receipt_pipe', None) is self:
             self.bundle.child_receipt = None
+        return True
+
+    def close(self):
+        self.stopped.set()
+        if self.thread:
+            self.thread.join(timeout=1)
+        if not self._finish_close():
+            raise CollectionRouteError('PROXY_BUSY')
+
+    def poll_close(self):
+        self.stopped.set()
+        return self._finish_close()
 
 
 def renew_same_route_phase(bundle, *, allowed_borrowers=1):
@@ -1338,7 +1532,8 @@ def renew_same_route_phase(bundle, *, allowed_borrowers=1):
         expires_at=expiry,context_id=new.context_id,scope_ids=new.scope_ids,snapshot_digest=new.snapshot_digest,proxy_expires_at=new.expires_at or 0)
     token=bundle.account_store.admit_route(new.account_id,new.observed_exit_ip,new.exit_generation,new.operation_id,
         **_pinned_admission(new))
-    bundle.add_closer(lambda:bundle.account_store.release_route_admission(token))
+    bundle.add_closer(lambda:bundle.account_store.release_route_admission(token),
+        retry=lambda: _poll_release_admission(bundle.account_store, token))
     bundle.route_operation_store.issue(operation)
     bundle.snapshot=new
     bundle.route_error=None
@@ -1369,6 +1564,9 @@ def prepare_collection_child(bundle, *, allowed_borrowers=0, timeout=15):
 def close_asset_browser_child(process, pipe):
     """Graceful close first; cleanup proof still fences every held source lock."""
     import subprocess
+    from backend.task_admission.resources import stopped_recovery_only
+    if stopped_recovery_only.get():
+        _stop_probe_process_group(process)
     if process.poll() is None:
         try:
             process.stdin.write('close\n');process.stdin.flush();process.stdin.close()
@@ -1381,8 +1579,35 @@ def close_asset_browser_child(process, pipe):
         if stream is not None and not stream.closed:stream.close()
 
 
+def _poll_asset_browser_child(process, pipe):
+    # Owner recovery validates stop; it never repeats graceful close or signals.
+    _stop_probe_process_group(process)
+    if not pipe.poll_drain():
+        return False
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+    return True
+
+
+def _poll_authority_close(authority):
+    authority.close()
+    thread = getattr(authority, 'thread', None)
+    return thread is None or not thread.is_alive()
+
+
+def _close_authority(authority):
+    authority.close()
+    thread = getattr(authority, 'thread', None)
+    if thread is not None:
+        thread.join(timeout=1)
+        if thread.is_alive():
+            raise CollectionRouteError('PROXY_BUSY')
+
+
 def start_asset_browser_child(bundle):
     """Use the configured crawler interpreter, never import browser deps in App."""
+    _check_bundle_execution(bundle)
     import subprocess
     from pathlib import Path
     from .crawler_browser import account_browser_env,scheduler_env
@@ -1413,14 +1638,17 @@ def start_asset_browser_child(bundle):
     authority=authority_for(bundle)
     env.update(authority.env)
     try:
+        _check_bundle_execution(bundle)
         process=subprocess.Popen([str(settings.crawler_login_python),str(helper),'--account-id',bundle.account_id,'--hold-context'],
             cwd=settings.media_crawler_dir,env=env,pass_fds=(*bundle.pass_fds,*config.pass_fds,*receipt.pass_fds,*authority.pass_fds),
             stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True,start_new_session=True,**child_process_options())
         authority.bind_child(process.pid)
         config.start(process);receipt.start(process)
-        bundle.add_closer(authority.close)
-        bundle.add_closer(lambda:close_asset_browser_child(process,receipt))
-        bundle.add_closer(config.close)
+        bundle.add_closer(lambda: _close_authority(authority),
+                          retry=lambda: _poll_authority_close(authority))
+        bundle.add_closer(lambda:close_asset_browser_child(process,receipt),
+                          retry=lambda: _poll_asset_browser_child(process, receipt))
+        bundle.add_closer(config.close, retry=config.poll_close)
         bundle.asset_browser_process=process
         bundle.child_active=True
     except Exception:
@@ -1442,12 +1670,14 @@ def _require_live_child(bundle):
 class _BorrowedChildSession(_AssetLoopSession):
     """Borrow the live child context under the owning operation's exit policy."""
     async def open(self):
+        _check_bundle_execution(self.bundle)
         pipe=getattr(self.bundle,'child_receipt_pipe',None)
         live=pipe is not None and pipe.process is not None and pipe.process.poll() is None and not pipe.stopped.is_set()
         if not live:
             start_asset_browser_child(self.bundle)
             deadline=time.monotonic()+45
             while time.monotonic()<deadline:
+                _check_bundle_execution(self.bundle)
                 try:
                     _require_live_child(self.bundle)
                     break
@@ -1463,6 +1693,7 @@ class _BorrowedChildSession(_AssetLoopSession):
         route_contract()
         from tools.bound_proxy import BoundProxySession
         self.session = BoundProxySession(self.bundle.snapshot,
+            stop_checker=lambda: _check_bundle_execution(self.bundle),
             echo_url=getattr(settings, 'crawler_proxy_echo_url', ''),
             budget_id=probe_env(self.bundle)['MEDIACRAWLER_PROXY_PROBE_BUDGET_ID'],
             ttl=getattr(settings, 'crawler_proxy_probe_ttl', 300),
@@ -1480,6 +1711,7 @@ class _BorrowedChildSession(_AssetLoopSession):
         await self.ensure()
 
     async def ensure(self):
+        _check_bundle_execution(self.bundle)
         pipe = getattr(self.bundle, 'child_receipt_pipe', None)
         if pipe is None:
             raise CollectionRouteError('SUPPLEMENT_DEFERRED')
@@ -1494,7 +1726,9 @@ class _BorrowedChildSession(_AssetLoopSession):
             return self.session._gate
         receipt = pipe.receipt()
         self.session.budget.reserve('boundary')
+        _check_bundle_execution(self.bundle)
         ip = await self.session._http_sample()
+        _check_bundle_execution(self.bundle)
         if ip != receipt.ip:
             raise CollectionRouteError('PROXY_EXIT_CHANGED')
         self.session.budget.confirm_baseline(self.bundle.snapshot, ip)
@@ -1509,6 +1743,7 @@ class _BorrowedChildSession(_AssetLoopSession):
         slot = self.session.slot('media', timeout=timeout, max_wait=timeout)
         await slot.__aenter__()
         try:
+            _check_bundle_execution(self.bundle)
             _require_live_child(self.bundle)
         except BaseException:
             # Reservation succeeded: release capacity even when the live browser
@@ -1517,12 +1752,11 @@ class _BorrowedChildSession(_AssetLoopSession):
             raise
         return slot
 
-    def close(self):
-        try:
-            if self.session:
-                self.call(self.session.close())
-        finally:
-            super().close()
+    async def _close_resources_unlocked(self):
+        if self.session is not None:
+            await self.session.close()
+            self.session = None
+        await super()._close_resources_unlocked()
 
 
 def clear_route_stop(proxy_id, expected_revision):
@@ -1672,7 +1906,7 @@ def _consume_probe_diagnostic(line,bundle):
     return True
 
 
-def _run_maintenance_probe(bundle, *, timeout=None, check_login=False, expected_identity='', verified_result=False):
+def _run_maintenance_probe(bundle, *, timeout=None, check_login=False, expected_identity='', verified_result=False, checkpoint=None):
     """Bounded subprocess protocol; dependency imports stay in crawler Python."""
     import json
     import subprocess
@@ -1706,6 +1940,7 @@ def _run_maintenance_probe(bundle, *, timeout=None, check_login=False, expected_
         command = [str(settings.crawler_login_python), str(helper), '--account-id', bundle.account_id]
         if check_login:
             command += ['--check-login', '--expected-identity', expected_identity]
+        if checkpoint is not None: checkpoint()
         authority = authority_for(bundle, maintenance_only=not check_login)
         env.update(authority.env)
         process = subprocess.Popen(command, cwd=settings.media_crawler_dir,
@@ -1719,6 +1954,7 @@ def _run_maintenance_probe(bundle, *, timeout=None, check_login=False, expected_
         deadline = time.monotonic() + timeout
         data = bytearray()
         while True:
+            if checkpoint is not None: checkpoint()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise CollectionRouteError('PROXY_UNAVAILABLE')
@@ -1845,7 +2081,8 @@ def _bootstrap_transport_baseline(db, bundle, snapshot):
     return None
 
 
-def _watch_bootstrap_transport(bundle, snapshot):
+def _watch_bootstrap_transport(bundle, snapshot, *, verify_absent=False,
+                               recoverable_codes=('PROXY_TRANSPORT_FAILED',)):
     from pathlib import Path
     if not Path(snapshot.scheduler_db_path).is_file():
         return None
@@ -1856,9 +2093,17 @@ def _watch_bootstrap_transport(bundle, snapshot):
         if candidate is None:
             return None
         baseline, account_revisions = candidate
-        key = _direct_transport_key(db, baseline)
-        if not key:
+        from tools.bound_proxy import route_health_key
+        key = route_health_key(baseline)
+        exists = db.execute("SELECT 1 FROM probe_health.sqlite_master WHERE type='table' AND name='collection_route_health'").fetchone()
+        if not exists:
             return None
+        row = db.execute(
+            'SELECT stop_code FROM probe_health.collection_route_health WHERE proxy_id=? AND config_revision=?',
+            (key, baseline.config_revision)).fetchone()
+        if row is None and not verify_absent or row is not None and row[0] not in recoverable_codes:
+            return None
+        stop_code = row[0] if row is not None else None
         # Keep the existing three-column health table compatible with every writer.
         # A new write to the key invalidates this watch even when the stop code is identical.
         db.execute("""CREATE TABLE IF NOT EXISTS probe_health.bootstrap_transport_watch (
@@ -1868,8 +2113,8 @@ def _watch_bootstrap_transport(bundle, snapshot):
             db.execute(f"""CREATE TRIGGER IF NOT EXISTS probe_health.invalidate_bootstrap_watch_{event}
                 AFTER {event} ON collection_route_health BEGIN DELETE FROM bootstrap_transport_watch WHERE {matches}; END""")
         db.execute('INSERT OR REPLACE INTO probe_health.bootstrap_transport_watch VALUES(?,?,?)',
-                   (key, snapshot.config_revision, bundle.bootstrap_probe_id))
-        return baseline, account_revisions, key
+                   (key, snapshot.config_revision, getattr(bundle, 'transport_watch_token', bundle.bootstrap_probe_id)))
+        return baseline, account_revisions, key, stop_code
 
 
 def _probe_pinned_exit(bundle, snapshot):
@@ -1889,19 +2134,21 @@ def _probe_pinned_exit(bundle, snapshot):
 
 
 def _finish_bootstrap_transport(bundle, watch, receipt):
-    baseline, account_revisions, key = watch
+    baseline, account_revisions, key, stop_code = watch
     with bundle.account_store._connect() as db:
         db.execute('ATTACH DATABASE ? AS probe_health', (baseline.scheduler_db_path,))
         db.execute('BEGIN IMMEDIATE')
         watched = db.execute("""DELETE FROM probe_health.bootstrap_transport_watch
             WHERE proxy_id=? AND config_revision=? AND token=?""",
-            (key, baseline.config_revision, bundle.bootstrap_probe_id)).rowcount
+            (key, baseline.config_revision, getattr(bundle, 'transport_watch_token', bundle.bootstrap_probe_id))).rowcount
         if (watched and receipt and receipt.ip == baseline.observed_exit_ip
                 and 0 <= time.time() - receipt.observed_at <= settings.crawler_proxy_probe_ttl
                 and _bootstrap_transport_baseline(db, bundle, baseline) == (baseline, account_revisions)):
             db.execute("""DELETE FROM probe_health.collection_route_health
-                WHERE proxy_id=? AND config_revision=? AND stop_code='PROXY_TRANSPORT_FAILED'""",
-                (key, baseline.config_revision))
+                WHERE proxy_id=? AND config_revision=? AND stop_code=?""",
+                (key, baseline.config_revision, stop_code))
+            return True
+        return False
 
 
 def _direct_login_transport_marker(db, bundle):
@@ -1963,6 +2210,104 @@ def _direct_login_transport_marker(db, bundle):
     elif account['route_state'] != 'transport_blocked' or account['pause_reason']:
         return None
     return _direct_transport_key(db, snapshot)
+
+
+def recover_collection_transport(account_id, *, account_store, execution, job_id,
+                                 checkpoint, expected_exit_id, expected_exit_generation,
+                                 expected_binding_revision=None):
+    """Verify a settled task's pinned direct transport before releasing shared recovery.
+
+    The existing maintenance authority can only probe the configured echo endpoint.
+    It grants no collection authority. A fresh collection Route must still be issued
+    by the caller after this receipt. Missing health markers alone prove nothing.
+    """
+    from backend.task_admission.execution import assert_collection_task
+    from backend.task_admission.resources import ExecutionLeaseBundle, account_lease
+    from contextlib import ExitStack
+    from backend.investigation_creation.execution_health import current_health
+    from .account_operation_store import guard_account_operations
+    from .crawler_child_runtime import require_browser_available
+
+    require_direct_investigation_policy()
+    if (not expected_exit_id or execution is None or type(expected_exit_generation) is not int
+            or expected_exit_generation < 1):
+        raise CollectionRouteError('PROXY_CONFIG_INVALID')
+
+    def check():
+        checkpoint()
+        row = assert_collection_task(job_id, execution)
+        # No ContextVar-based exemption: even our former operation must be settled.
+        guard_account_operations(account_store.db_path, account_id)
+        authorize_route_owner(account_id, None, row['owner_id'], account_store=account_store)
+        return row
+
+    row = check()
+    leases = ExitStack()
+    if not leases.enter_context(account_lease('dy', account_id, account_store=account_store)):
+        leases.close()
+        raise CollectionRouteError('PROXY_BUSY')
+    bundle = None
+    watch = None
+    closed = False
+    try:
+        check()
+        require_browser_available(account_id, store=account_store, owner_id=row['owner_id'])
+        assert_profile_browser_stopped(account_id)
+        snapshot = resolve_account_route(account_id, account_store=account_store, allow_probe=True)
+        if (snapshot is None or snapshot.route_mode != 'legacy_direct'
+                or expected_binding_revision is not None and snapshot.binding_revision != expected_binding_revision):
+            raise CollectionRouteError('PROXY_REVISION_MISMATCH')
+        bundle = ExecutionLeaseBundle(str(execution[1]), row['owner_id'], account_id, snapshot)
+        bundle.account_store = account_store
+        bundle.execution_health = current_health()
+        # Stable across probe retries and Worker claims; use the existing probe limit.
+        bundle.bootstrap_probe_id = 'collection-transport:' + str(execution[1])
+        bundle.transport_watch_token = secrets.token_hex(16)
+        if not bundle.acquire(max_active_accounts=1):
+            raise CollectionRouteError('PROXY_BUSY')
+        watch = _watch_bootstrap_transport(bundle, snapshot, verify_absent=True,
+            recoverable_codes=('PROXY_TRANSPORT_FAILED', 'PROXY_CONNECTION_REFUSED'))
+        if watch is None:
+            raise CollectionRouteError('PROXY_TRANSPORT_FAILED')
+        baseline = watch[0]
+        if (baseline.observed_exit_ip != expected_exit_id
+                or baseline.exit_generation != expected_exit_generation):
+            raise CollectionRouteError('PROXY_EXIT_CHANGED')
+        bundle.snapshot = baseline
+        if not bundle.acquire_exit_capacity(expected_exit_id):
+            raise CollectionRouteError('PROXY_BUSY')
+        receipt = _run_maintenance_probe(bundle, checkpoint=check)
+        check()
+        if receipt.ip != expected_exit_id:
+            raise CollectionRouteError('PROXY_EXIT_CHANGED')
+        # Keep our outer account descriptor through drain, final fences and CAS.
+        if bundle.close() is not True:
+            raise CollectionRouteError('PROXY_BUSY')
+        closed = True
+        check()
+        assert_profile_browser_stopped(account_id)
+        accepted = _finish_bootstrap_transport(bundle, watch, receipt)
+        watch = None
+        if not accepted:
+            raise CollectionRouteError('PROXY_TRANSPORT_FAILED')
+        return json.dumps(dict(kind='collection_transport_probe', account_id=account_id,
+                              task_id=str(execution[1]), exit_id=receipt.ip,
+                              claim_digest=hashlib.sha256(str(execution[2]).encode()).hexdigest(),
+                              probe_id=bundle.transport_watch_token,
+                              exit_generation=baseline.exit_generation,
+                              binding_revision=baseline.binding_revision,
+                              config_revision=baseline.config_revision,
+                              observed_at=receipt.observed_at), sort_keys=True)
+    finally:
+        try:
+            if bundle is not None and not closed:
+                bundle.close()
+        finally:
+            try:
+                if watch is not None:
+                    _finish_bootstrap_transport(bundle, watch, None)
+            finally:
+                leases.close()
 
 
 def verify_direct_login_transport(account_id, operation_id, owner_id, account_handle, accounts):
@@ -2070,6 +2415,9 @@ def _stop_probe_process_group(process):
     """Close the exact session created for this child, even after leader exit."""
     import signal
     import subprocess
+    from backend.task_admission.resources import stopped_recovery_only
+    if getattr(process, '_audit_group_drained', False):
+        return
     pgid = process.pid  # Popen(start_new_session=True) guarantees this identity.
     def alive():
         # Zombies cannot retain lease FDs. Do not confuse an exited group leader
@@ -2081,6 +2429,11 @@ def _stop_probe_process_group(process):
             if len(fields) == 2 and fields[0] == str(pgid) and not fields[1].startswith('Z'):
                 return True
         return False
+    if stopped_recovery_only.get():
+        if process.poll() is None or alive():
+            raise CollectionRouteError('PROXY_BUSY')
+        process._audit_group_drained = True
+        return
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -2102,10 +2455,12 @@ def _stop_probe_process_group(process):
         time.sleep(.02)
     if alive():
         raise CollectionRouteError('PROXY_UNAVAILABLE')
+    process._audit_group_drained = True
 
 
 def download_asset_hop(bundle, url, headers, timeout, verify, on_chunk, *, media_limits=None, media_token=None):
     """Run setup, gate and one HTTP hop/body against one absolute deadline."""
+    _check_bundle_execution(bundle)
     started_at = time.monotonic()
     import asyncio
     import httpx
@@ -2152,6 +2507,7 @@ def download_asset_hop(bundle, url, headers, timeout, verify, on_chunk, *, media
                     await slot.__aenter__()
                 duration = remaining()
                 timer.reschedule(asyncio.get_running_loop().time() + duration)
+                _check_bundle_execution(bundle)
                 async with httpx.AsyncClient(proxy=snapshot.httpx_proxy(), trust_env=False,
                         verify=verify, follow_redirects=False, timeout=duration) as client:
                     async with client.stream('GET', url, headers=headers) as response:
@@ -2161,6 +2517,7 @@ def download_asset_hop(bundle, url, headers, timeout, verify, on_chunk, *, media
                             if key.lower() in {'location', 'content-length', 'content-type'}}
                         if 200 <= response.status_code < 300:
                             async for chunk in response.aiter_bytes():
+                                _check_bundle_execution(bundle)
                                 helper.session.check_stop()
                                 if getattr(bundle, 'child_active', False):
                                     _require_live_child(bundle)
@@ -2363,10 +2720,11 @@ def prepare_direct_degraded(account_id, transport_error, health_pool_exhausted, 
             bundle.close()
 
 
-def refresh_existing_route(account_id, *, account_store=None, owner_id='local-user'):
+def refresh_existing_route(account_id, *, account_store=None, owner_id='local-user', checkpoint=None):
     """Refresh a stale known route by echo only; TTL never triggers fallback."""
     from .crawler_account_store import crawler_account_store
     from backend.task_admission.resources import ExecutionLeaseBundle
+    if checkpoint is not None: checkpoint()
     accounts=account_store or crawler_account_store
     account=accounts.get(account_id)
     if not account or account['status']!='active' or account.get('route_state')!='active' or account.get('pause_reason'):
@@ -2401,7 +2759,12 @@ def refresh_existing_route(account_id, *, account_store=None, owner_id='local-us
     if not bundle.acquire(max_active_accounts=1):
         return False
     try:
-        receipt=_run_maintenance_probe(bundle)
+        if checkpoint is not None and snapshot.observed_exit_ip and not bundle.acquire_exit_capacity(snapshot.observed_exit_ip):
+            return False
+        options = {} if checkpoint is None else {'checkpoint': checkpoint}
+        receipt=_run_maintenance_probe(bundle, **options)
+        if checkpoint is not None: checkpoint()
+        authorize_route_owner(account_id,None if store is None else snapshot.proxy_id,owner_id,account_store=accounts)
         if snapshot.observed_exit_ip is not None and receipt.ip!=snapshot.observed_exit_ip:
             if store is not None:store.set_health(snapshot.proxy_id,status='exit_changed',stop_reason='PROXY_EXIT_CHANGED')
             raise CollectionRouteError('PROXY_EXIT_CHANGED')
@@ -2411,7 +2774,59 @@ def refresh_existing_route(account_id, *, account_store=None, owner_id='local-us
             accounts.observe_shared_exit(receipt.ip,observed_at=receipt.observed_at,service_exit=True)
         return True
     finally:
-        bundle.close()
+        closed = bundle.close()
+        if checkpoint is not None and closed is not True:
+            raise CollectionRouteError('PROXY_BUSY')
+
+
+def assert_fresh_account_stopped(account_id, *, recover_stopped=False, timeout=1):
+    """Read-only fresh-claim fence; uncertainty never grants a new owner.
+
+    An unfinished operation may be between spawn and child registration. Even
+    a free Profile and absent PGID cannot prove that window safe. Existing
+    explicit recovery must resolve it, never an age/TTL heuristic here.
+    """
+    import sqlite3
+    from pathlib import Path
+    try:
+        path = Path(settings.request_scheduler_db).expanduser().resolve()
+        if path.exists():
+            with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout) as db:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='route_operations'").fetchone()
+                columns = {row[1] for row in db.execute('PRAGMA table_info(route_operations)')} if exists else set()
+                pending = bool(exists and db.execute(
+                    "SELECT 1 FROM route_operations WHERE account_id=? AND state<>'ended' LIMIT 1",
+                    (account_id,),
+                ).fetchone())
+                if pending:
+                    if not recover_stopped or 'child_pgid' not in columns:
+                        raise CollectionRouteError('PROXY_BUSY')
+                    # Only explicit recovery can pass unfinished records, and
+                    # only when every old launch has a registered process group.
+                    if db.execute(
+                        "SELECT 1 FROM route_operations WHERE account_id=? AND state<>'ended' "
+                        "AND (child_pgid IS NULL OR child_pgid<=0) LIMIT 1", (account_id,),
+                    ).fetchone():
+                        raise CollectionRouteError('PROXY_BUSY')
+                groups = {row[0] for row in db.execute(
+                    "SELECT child_pgid FROM route_operations WHERE account_id=? AND state<>'ended' AND child_pgid IS NOT NULL",
+                    (account_id,),
+                )} if 'child_pgid' in columns else set()
+            if groups:
+                import subprocess
+                listing = subprocess.run(['ps', '-axo', 'pgid=,stat='], capture_output=True,
+                                         text=True, timeout=2, check=True).stdout
+                for line in listing.splitlines():
+                    fields = line.split()
+                    if len(fields) == 2 and fields[0].isdigit() and int(fields[0]) in groups and not fields[1].startswith('Z'):
+                        raise CollectionRouteError('PROXY_BUSY')
+        assert_profile_browser_stopped(account_id)
+    except CollectionRouteError:
+        raise
+    except sqlite3.Error:
+        raise
+    except Exception:
+        raise CollectionRouteError('PROXY_BUSY') from None
 
 
 def assert_profile_browser_stopped(account_id):
@@ -2419,7 +2834,10 @@ def assert_profile_browser_stopped(account_id):
     import fcntl
     import re
     import socket
-    key = route_contract().derive_profile_key(account_id)
+    # This is the stable Profile identity, also used by the account lock. A
+    # safety check must not depend on importing a configured crawler checkout.
+    from backend.task_admission.resources import digest
+    key = digest('dy:' + account_id)
     directories = {settings.crawler_browser_profile_root.expanduser().resolve() / key,
                    (settings.crawler_camoufox_state_root / 'profiles').expanduser().resolve() / key}
     for directory in directories:
@@ -2465,6 +2883,7 @@ def reconcile_stopped_route_admissions(accounts, account_id, fresh_account_handl
     actual=os.fstat(fresh_account_handle.fileno());wanted=expected.stat()
     if (actual.st_dev,actual.st_ino)!=(wanted.st_dev,wanted.st_ino):
         raise CollectionRouteError('PROXY_BUSY')
+    assert_fresh_account_stopped(account_id, recover_stopped=True)
     directory=settings.crawler_browser_profile_root.expanduser().resolve()/route_contract().derive_profile_key(account_id)
     profile_handle=None
     try:
@@ -2485,6 +2904,15 @@ def reconcile_stopped_route_admissions(accounts, account_id, fresh_account_handl
             profile_handle=(directory/'adapter.lock').open('a+b')
             try:fcntl.flock(profile_handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:raise CollectionRouteError('PROXY_BUSY') from None
-        return accounts.release_admissions_for_stopped_account(account_id)
+        released = accounts.release_admissions_for_stopped_account(account_id)
+        # Explicit recovery owns a fresh account FD and has proved every old
+        # group/Profile stopped. Seal that evidence so later ordinary claims
+        # do not remain blocked by the historical operation ledger.
+        if path.exists():
+            with sqlite3.connect(path) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='route_operations'").fetchone():
+                    db.execute("UPDATE route_operations SET state='ended' WHERE account_id=? AND state<>'ended'",
+                               (account_id,))
+        return released
     finally:
         if profile_handle is not None:profile_handle.close()

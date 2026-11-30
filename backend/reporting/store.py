@@ -25,7 +25,8 @@ class ReportStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        from backend.investigation_creation.execution_health import FencedConnection
+        connection = sqlite3.connect(self.db_path, factory=FencedConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
@@ -986,6 +987,10 @@ class ReportStore:
             snapshot_body["source_task_identity_hash"] = stable_hash(statistics["source_task_identity"])
         if statistics.get("source_configuration"):
             snapshot_body["source_configuration_hash"] = stable_hash(statistics["source_configuration"])
+        if "collection_recovery" in statistics:
+            from backend.audit_agent.collection_recovery_reporting import validate_recovery_summary
+            recovery = [validate_recovery_summary(item) for item in statistics["collection_recovery"]]
+            snapshot_body["collection_recovery_hash"] = stable_hash(recovery)
         if statistics.get("geographic_coverage"):
             snapshot_body["geographic_coverage_hash"] = stable_hash(statistics["geographic_coverage"])
         snapshot_hash = stable_hash(snapshot_body)
@@ -1536,6 +1541,8 @@ class ReportStore:
             )
 
     def publish_version(self, **kwargs) -> dict[str, Any]:
+        from backend.investigation_creation.execution_health import check_current
+        check_current()
         if settings.app_auth_mode != "required":
             return self._publish_version(**kwargs)
         from backend.task_admission.execution import current_execution

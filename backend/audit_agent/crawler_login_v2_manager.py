@@ -246,7 +246,7 @@ class CrawlerLoginV2Manager:
         self.sessions = {}
         self.tickets = {}
 
-    def _leases(self, account_id):
+    def _leases(self, account_id, *, recover_stopped=False):
         if self.lease_factory:
             return self.lease_factory(account_id)
         import fcntl
@@ -264,7 +264,12 @@ class CrawlerLoginV2Manager:
         except BlockingIOError:
             global_handle.close()
             raise LoginV2Error("ACCOUNT_BUSY")
-        handle = acquire_account_handle("dy", account_id)
+        try:
+            handle = acquire_account_handle("dy", account_id, account_store=self.store, auth_recovery=True,
+                **({'recover_stopped': True} if recover_stopped else {}))
+        except BaseException:
+            global_handle.close()
+            raise
         if handle is None:
             global_handle.close()
             raise LoginV2Error("ACCOUNT_BUSY")
@@ -438,15 +443,20 @@ class CrawlerLoginV2Manager:
             if op["stage"] != "created":
                 raise LoginV2Error("RECOVERY_REQUIRED")
             try:
-                handles = self._leases(account["id"])
-            except Exception:
-                self.operations.mark_stage(
-                    op["id"], "failed", error_code="ACCOUNT_BUSY"
-                )
+                recover_stopped = not migration_id
+                handles = self._leases(account["id"], **({'recover_stopped': True} if recover_stopped else {}))
+            except Exception as error:
+                code = "ACCOUNT_BUSY" if isinstance(error, LoginV2Error) and error.code == "ACCOUNT_BUSY" else "LOGIN_FAILED"
+                self.operations.mark_stage(op["id"], "failed", error_code=code)
                 raise
             manual_claim = None
             from .crawler_route import acquire_route_execution, RouteConfigPipe
             try:
+                if not migration_id and not self.lease_factory:
+                    from .crawler_route import reconcile_stopped_route_admissions
+                    reconcile_stopped_route_admissions(self.store,account['id'],handles[-1])
+                    from .account_operation_store import AccountOperationStore
+                    AccountOperationStore(self.store).record_stopped(account['id'], op['id'], handles[-1])
                 if (not migration_id and intent == "check_or_login" and settings.crawler_safety_enabled
                         and (account.get("route_state") == "transport_blocked" or
                              account.get("pause_reason") == "MANUAL_RECOVERY_FAILED"
@@ -456,9 +466,6 @@ class CrawlerLoginV2Manager:
                     from .crawler_route import verify_direct_login_transport
                     verify_direct_login_transport(account["id"], op["id"], user_id, handles[-1], self.store)
                 if not migration_id and settings.crawler_safety_enabled and account.get('route_state') in {'manual_required','challenge_paused','recovery_check'}:
-                    if not self.lease_factory:
-                        from .crawler_route import reconcile_stopped_route_admissions
-                        reconcile_stopped_route_admissions(self.store,account['id'],handles[-1])
                     manual_claim = self.store.begin_manual_recovery(account['id'],op['id'],owner_id=user_id)
                     if not manual_claim:
                         raise LoginV2Error('ACCOUNT_BUSY')

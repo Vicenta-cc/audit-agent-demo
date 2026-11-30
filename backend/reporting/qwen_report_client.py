@@ -37,6 +37,14 @@ class QwenReportClient:
         self.max_tokens = max_tokens or settings.report_max_tokens
         self.exchange_recorder = exchange_recorder
         self.exchange_context: dict[str, Any] = {}
+        from backend.investigation_creation.execution_health import current_health
+        self._execution_health = current_health()
+
+    def _check_execution_health(self):
+        from backend.investigation_creation.execution_health import current_health
+        health = current_health() or getattr(self, "_execution_health", None)
+        if health is not None:
+            health.checkpoint()
 
     @property
     def enabled(self) -> bool:
@@ -70,10 +78,12 @@ class QwenReportClient:
         attempts = 2 if (allow_repair or allow_truncation_repair) else 1
         last_error: Exception | None = None
         for attempt in range(attempts):
+            self._check_execution_health()
             request_limit = max_tokens or self.max_tokens
             if attempt and allow_truncation_repair and not allow_repair:
                 request_limit = max(512, int(request_limit * 0.75))
             raw, metadata = self._request(request_messages, max_tokens=request_limit)
+            self._check_execution_health()
             if metadata.get("finish_reason") == "length":
                 last_error = ReportModelError(
                     "truncated_model_response",
@@ -129,6 +139,7 @@ class QwenReportClient:
         *,
         max_tokens: int | None,
     ) -> tuple[str, dict[str, Any]]:
+        self._check_execution_health()
         payload = {
             "model": self.model,
             "messages": messages,

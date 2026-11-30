@@ -67,9 +67,12 @@ def test_pending_commit_recovers_without_closing_channel(pinned, count):
     assert not client.closed
 
 
-def test_concurrent_persistent_busy_preserves_cause_and_channel(pinned):
+def test_concurrent_persistent_busy_preserves_cause_and_channel(pinned, monkeypatch):
     from tools.collection_route import CollectionRouteError
-    route, client, _ = pinned
+    route, client, owner = pinned
+    # A confirmed short safety window, rather than the legacy client fallback.
+    retry_until = time.time() + 7
+    monkeypatch.setattr(owner, '_recovery_deadline', lambda request, **kwargs: retry_until)
     def validate(_):
         try:
             client.call('browser_validate')
@@ -138,7 +141,9 @@ def test_renewal_then_pending_read_preserves_one_new_ticket(pinned, monkeypatch)
 def test_persistent_pending_read_respects_recovery_budget(pinned, monkeypatch):
     from tools import request_authority
     from tools.collection_route import CollectionRouteError
-    route, client, _ = pinned
+    route, client, owner = pinned
+    retry_until = time.time() + .65
+    monkeypatch.setattr(owner, '_recovery_deadline', lambda request, **kwargs: retry_until)
     monkeypatch.setattr(request_authority, 'DATABASE_RECOVERY_SECONDS', .65)
     with pending_commit(route.scheduler_db_path, hold=1.4):
         start = time.monotonic()

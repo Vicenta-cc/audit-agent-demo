@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import json
 import socket
+import sqlite3
+from datetime import datetime, timedelta
 import threading
 import time
 from contextlib import AbstractContextManager
@@ -16,6 +19,7 @@ from backend.audit_agent.ingestion import (
     SELECTED_CONTENT_PAYLOAD_UNAVAILABLE,
     SelectedContentPayloadUnavailableError,
 )
+from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
 from backend.audit_agent.geographic_recovery import GeographicCaptureDeferred
 from backend.audit_agent.job_state import RECOVERABLE_CRAWL_FAILURE_CODES, failure_from_job
 from backend.hermes_runtime.service import HermesInvestigationAgentService
@@ -94,6 +98,12 @@ class InvestigationWorker:
                 try:
                     admission.start(run.id, run.claim_token)
                 except AdmissionError as exc:
+                    if exc.code == 'CRAWLER_ACCOUNT_FORBIDDEN':
+                        try:
+                            if self.store.defer_unstarted_account_selection(run.id, run.claim_token):
+                                return self.store.get_run_for_worker(run.id)
+                        except AdmissionError as changed:
+                            exc = changed  # User/task authority is not an account-selection retry.
                     return self.store.mark_failed(run.id,run.claim_token,error_code=exc.code,error_message=str(exc))
             with execution_context(admission,run.id,run.claim_token) if admission.enabled else nullcontext():
                 if run.status == RunStatus.REPORT_GENERATING:
@@ -145,11 +155,13 @@ class InvestigationWorker:
                     "investigation-run-config-v5",
                 }:
                     pipeline_configuration["_authoritative_m3_contract"] = True
-                self.execution_adapter.run_pipeline(job_id, pipeline_configuration)
+                self._run_pipeline_with_recovery(run, job_id, pipeline_configuration, lease)
                 lease.assert_owned()
                 run = self.store.mark_pipeline_returned(run.id, run.claim_token)
         except LeaseLostError:
             raise
+        except RecoveryDeferred as exc:
+            return self._interrupt_collection_recovery(run, exc)
         except GeographicCaptureDeferred as exc:
             return self.store.mark_interrupted(run.id, run.claim_token,
                 error_code="geographic_preflight_deferred", error_message=str(exc))
@@ -193,7 +205,8 @@ class InvestigationWorker:
         return self._classify_job_result(run, job_id)
 
     def _recover_execution(self, run: InvestigationRun) -> InvestigationRun:
-        command = self.store.take_local_resume(run.id, run.claim_token)
+        recovery = self._collection_recovery_enabled(run)
+        command = self.store.take_local_resume(run.id, run.claim_token, include_started=True) if recovery else self.store.take_local_resume(run.id, run.claim_token)
         if command:
             if command["state"] == "cancelled":
                 return self._finish_cancelled_resume(run)
@@ -223,6 +236,9 @@ class InvestigationWorker:
         if not run.job_id:
             run = self.store.bind_job(run.id, run.claim_token, deterministic_job_id)
         status = str(job_state.get("status") or "")
+        if recovery and status not in {"completed", "failed", "stopped", "interrupted",
+                                       "crawl_paused", "analysis_stopped", "analysis_paused"}:
+            return self._continue_collection(run, configuration)
         if status == "queued":
             if run.pipeline_started_at:
                 return self.store.mark_interrupted(
@@ -236,13 +252,97 @@ class InvestigationWorker:
             return self._execute_claimed_run(run)
         return self._classify_job_result(run, deterministic_job_id, job_state=job_state)
 
+    def _interrupt_collection_recovery(self, run, exc):
+        if self._collection_recovery_enabled(run) and exc.reason in {
+                'wait_budget_exhausted', 'execution_budget_exhausted', 'platform_verification_required',
+                'launch_budget_exhausted', 'request_budget_exhausted',
+                'recovery_summary_reconciliation_required',
+                'geographic_summary_reconciliation_required',
+                'recovery_summary_publication_unknown'}:
+            with self._lease(run) as lease:
+                lease.assert_owned()
+                jobs = self.execution_adapter.job_store
+                current = jobs.get(run.job_id) or {}
+                changes = {}
+                if current.get('status') in {'queued', 'running', 'analysis_running'}:
+                    changes['status'] = 'interrupted'
+                if current.get('crawl_status') in {'queued', 'running'}:
+                    changes['crawl_status'] = 'interrupted'
+                if changes:
+                    jobs.update(run.job_id, **changes)
+        return self.store.mark_interrupted(run.id, run.claim_token,
+            error_code='collection_recovery_' + exc.reason, error_message=exc.reason)
+
+    def _collection_recovery_enabled(self, run):
+        if not self.store.admission.enabled:
+            return False
+        row = self.store.admission.for_task(run.id)
+        if not row or row["kind"] != "investigation":
+            return False
+        payload = json.loads(row["payload_json"])
+        protocol = payload.get("collection_recovery_protocol")
+        return (type(protocol) is int and protocol in {1, 2}
+            and (protocol == 2) == bool(payload.get("geographic_plan"))
+            and payload.get("platform") == "dy" and payload.get("crawl_mode") == "search")
+
+    def _run_pipeline_with_recovery(self, run, job_id, configuration, lease):
+        recovery = self._collection_recovery_enabled(run)
+        if not recovery:
+            self.execution_adapter.run_pipeline(job_id, configuration)
+            return
+        while True:
+            lease.assert_owned()
+            state = self.execution_adapter.get_job_state(job_id) or {}
+            control = state.get("control") or {}
+            analysis_only = configuration.get('_resume_action') in {'resume_analysis', 'backfill_analysis', 'finish_collection'}
+            if control.get('stop_all_requested') or (not analysis_only and (
+                    control.get('crawl_stop_requested') or state.get('status') in {'stopped', 'crawl_paused'})):
+                raise RecoveryDeferred("user_stopped")
+            if not analysis_only and state.get("status") == "failed":
+                raise RecoveryDeferred("existing_failure_requires_review")
+            try:
+                self.execution_adapter.run_pipeline(job_id, configuration)
+                return
+            except RecoveryDeferred as exc:
+                runner = getattr(exc, "recovery_runner", None)
+                if not recovery or runner is None:
+                    raise
+                # This call owns the durable cumulative wait ledger. It only
+                # returns after reconciliation permits replacement work; final
+                # budget/hard-stop defers propagate, never reset a new timer.
+                runner.wait_for_resume(exc.reason)
+                configuration = {**configuration, "_resume_action": "resume_crawl"}
+
+    def _continue_collection(self, run, configuration):
+        failure = self._verify_job_or_fail(run)
+        if failure is not None:
+            return failure
+        snapshot = parse_confirmed_configuration_snapshot(run.confirmed_configuration)
+        configuration = {**configuration, "_resume_action": "resume_crawl",
+            "_confirmed_analyze_limit": int(snapshot.execution.analyze_limit),
+            "_authoritative_m3_contract": True}
+        try:
+            with self._lease(run) as lease:
+                self._run_pipeline_with_recovery(run, run.job_id, configuration, lease)
+                lease.assert_owned()
+                run = self.store.mark_pipeline_returned(run.id, run.claim_token)
+        except LeaseLostError:
+            raise
+        except RecoveryDeferred as exc:
+            return self._interrupt_collection_recovery(run, exc)
+        except Exception as exc:
+            return self.store.mark_interrupted(run.id, run.claim_token,
+                error_code="collection_result_unknown", error_message=str(exc))
+        return self._classify_job_result(run, run.job_id)
+
     def _finish_cancelled_resume(self, run):
         jobs = self.execution_adapter.job_store
 
         def project(action):
             if action == "stop_all":
                 jobs.update(run.job_id, status="stopped", crawl_status="stopped", analysis_status="stopped")
-                jobs.update_control(run.job_id, stop_all_requested=False)
+                if not self._collection_recovery_enabled(run):
+                    jobs.update_control(run.job_id, stop_all_requested=False)
             elif action == "pause_crawl":
                 jobs.update(run.job_id, status="crawl_paused", crawl_status="stopped")
             elif action == "pause_analysis":
@@ -259,7 +359,13 @@ class InvestigationWorker:
             error_code="audit_job_stopped", error_message="恢复排队后收到暂停或停止指令。")
 
     def _execute_local_resume(self, run, command):
-        if command["action"] == "resume_crawl":
+        recovery = self._collection_recovery_enabled(run)
+        if recovery and command["state"] == "started":
+            current = self.execution_adapter.get_job_state(run.job_id) or {}
+            if current.get("status") in {"completed", "failed"}:
+                self.store.finish_local_resume(run.id, run.claim_token, command["request_key"])
+                return self._classify_job_result(run, run.job_id, job_state=current)
+        if command["action"] == "resume_crawl" and not recovery:
             from backend.audit_agent.geographic_recovery import geographic_resume_message
             from backend.audit_agent.geographic_status import geographic_resume_blocker
             jobs = self.execution_adapter.job_store
@@ -288,15 +394,25 @@ class InvestigationWorker:
                     jobs = self.execution_adapter.job_store
                     if command["action"] == "resume_crawl":
                         current = jobs.get(run.job_id) or {}
+                        if (current.get('control') or {}).get('collection_finalized'):
+                            raise ValueError('Collection already finalized')
                         epoch = int((current.get("control") or {}).get("crawl_epoch") or 0) + 1
                         jobs.update_control(run.job_id, crawl_stop_requested=False,
                             stop_all_requested=False, failure={}, crawl_epoch=epoch)
+                        if recovery:
+                            # Only a newly authorized queued command may reopen
+                            # the Job. A started command never repeats prepare.
+                            jobs.update(run.job_id, status="running")
                     else:
                         jobs.update_control(run.job_id, analysis_paused=False,
                             analysis_stop_requested=False, stop_all_requested=False)
-                started = self.store.take_local_resume(run.id, run.claim_token, start=True, prepare=prepare)
+                        if command['action'] == 'finish_collection':
+                            jobs.update_control(run.job_id, collection_finalized=True)
+                            jobs.update(run.job_id, crawl_status='stopped', error='')
+                started = self.store.take_local_resume(run.id, run.claim_token, start=True, prepare=prepare,
+                    include_started=recovery, request_key=command["request_key"])
                 if started is not None:
-                    self.execution_adapter.run_pipeline(run.job_id, configuration)
+                    self._run_pipeline_with_recovery(run, run.job_id, configuration, lease)
                 lease.assert_owned()
                 if started is not None:
                     self.store.finish_local_resume(run.id, run.claim_token, command["request_key"])
@@ -305,6 +421,12 @@ class InvestigationWorker:
             return self._classify_job_result(run, run.job_id)
         except LeaseLostError:
             raise
+        except RecoveryDeferred as exc:
+            # The typed command outcome is now known (deferred, not success).
+            # Finish only its original token; pending READs/budgets stay intact.
+            if started is not None:
+                self.store.finish_local_resume(run.id, run.claim_token, command["request_key"])
+            return self._interrupt_collection_recovery(run, exc)
         except GeographicCaptureDeferred as exc:
             self.store.finish_local_resume(run.id, run.claim_token, command["request_key"])
             return self.store.mark_interrupted(run.id, run.claim_token,
@@ -392,6 +514,19 @@ class InvestigationWorker:
                 error_code="collection_result_unknown",
                 error_message=f"Job has non-final status: {status or 'unknown'}",
             )
+        if self._collection_recovery_enabled(run):
+            binding = self.store.get_report_binding(run.id)
+            # A started/published report already froze its evidence. Preserve its
+            # existing receipt reconciliation and never replay its Provider.
+            if binding is None or binding.state == 'RESERVED':
+                try:
+                    with self._lease(run) as lease:
+                        lease.assert_owned()
+                        self.execution_adapter.refresh_collection_recovery_summary(run)
+                        lease.assert_owned()
+                except RecoveryDeferred as exc:
+                    return self.store.mark_interrupted(run.id, run.claim_token,
+                        error_code='collection_recovery_' + exc.reason, error_message=str(exc))
         failed_posts = int((state.get("task_stats") or {}).get("failed_analysis_count") or 0)
         completed_posts = int((state.get("task_stats") or {}).get("completed_analysis_count") or 0)
         snapshot = parse_confirmed_configuration_snapshot(run.confirmed_configuration)
@@ -826,6 +961,7 @@ class InvestigationWorker:
             run.id,
             run.claim_token,
             interval_seconds=self.heartbeat_interval_seconds,
+            lease_timeout_seconds=self.lease_timeout_seconds,
         )
 
     def _notify(
@@ -836,6 +972,12 @@ class InvestigationWorker:
 
 
 class _LeaseHeartbeat(AbstractContextManager["_LeaseHeartbeat"]):
+    """Keep the same execution through contention, within confirmed authority.
+
+    The exact persisted heartbeat stamp identifies an attempt. A successful
+    readback may confirm a lost COMMIT acknowledgement; an unconfirmed write
+    never buys more time. Consumers retain this object across thread boundaries.
+    """
     def __init__(
         self,
         store: InvestigationCreationStore,
@@ -843,46 +985,183 @@ class _LeaseHeartbeat(AbstractContextManager["_LeaseHeartbeat"]):
         claim_token: str,
         *,
         interval_seconds: float,
+        lease_timeout_seconds: float = 300,
     ) -> None:
         self.store = store
         self.run_id = run_id
         self.claim_token = claim_token
         self.interval_seconds = interval_seconds
+        self.lease_timeout_seconds = lease_timeout_seconds
         self._stop = threading.Event()
         self._lost = threading.Event()
         self._thread: threading.Thread | None = None
+        self._deadline = time.monotonic() + lease_timeout_seconds
+        self._last_stamp = ""
+        self._context = None
 
-    def __enter__(self) -> "_LeaseHeartbeat":
-        if not self.store.heartbeat(self.run_id, self.claim_token):
+    @property
+    def deadline(self):
+        return self._deadline
+
+    def check(self):
+        if (self._stop.is_set() or self._lost.is_set() or time.monotonic() >= self._deadline
+                or (self._thread is not None and not self._thread.is_alive()
+                    and not self._stop.is_set())):
             self._lost.set()
-            raise LeaseLostError("Run lease ownership was lost")
-        self._thread = threading.Thread(
-            target=self._run,
-            name=f"m3-heartbeat-{self.run_id[-8:]}",
-            daemon=True,
-        )
+            raise LeaseLostError("Execution renewal authority is no longer confirmed")
+
+    @staticmethod
+    def _busy(exc):
+        code = getattr(exc, "sqlite_errorcode", None)
+        return (isinstance(exc, sqlite3.OperationalError) and type(code) is int
+                and (code & 0xff) == sqlite3.SQLITE_BUSY)
+
+    def _receipt(self):
+        controller = (getattr(self, 'collection_wait_controller', None)
+                      if getattr(self, 'collection_wait_enabled', True) else None)
+        if controller is not None:
+            from backend.audit_agent.collection_wait import RecoveryWaitExhausted
+            try:
+                return controller.read_retry(self.store.heartbeat_receipt,
+                    self.run_id, self.claim_token, timeout=0, reason='execution_claim_read')
+            except RecoveryWaitExhausted as exc:
+                # Includes Worker checkpoints outside Runner: keep the bounded
+                # recovery stop classification instead of reporting unknown work.
+                raise RecoveryDeferred(exc.reason) from exc
+            except sqlite3.Error as exc:
+                self._lost.set()
+                raise LeaseLostError("Cannot verify execution ownership") from exc
+        while True:
+            self.check()
+            try:
+                return self.store.heartbeat_receipt(self.run_id, self.claim_token,
+                    timeout=max(.001, min(.2, self._deadline - time.monotonic())))
+            except sqlite3.Error as exc:
+                if not (self._busy(exc) and getattr(exc, "execution_claim_read_closed", False)):
+                    self._lost.set()
+                    raise LeaseLostError("Cannot verify execution ownership") from exc
+                if self._stop.wait(.05):
+                    raise LeaseLostError("Execution renewal stopped") from exc
+
+    def checkpoint(self):
+        self.check()
+        if hasattr(self.store, "heartbeat_receipt"):
+            owned = self._receipt() is not None
+        else:
+            owned = self.store.owns_claim(self.run_id, self.claim_token)
+        if not owned:
+            self._lost.set()
+            raise LeaseLostError("Run fencing token is no longer current")
+        self.check()
+
+    assert_owned = checkpoint
+
+    def checkpoint_once(self, *, timeout=.2):
+        """One short ownership read for the serial authority RPC owner.
+
+        BUSY leaves authority unchanged and is handed to that caller's bounded
+        recovery protocol; it must not block the owner for the entire Run TTL.
+        heartbeat_receipt closes its read connection before propagating errors.
+        """
+        self.check()
+        try:
+            owned = self.store.heartbeat_receipt(self.run_id, self.claim_token,
+                timeout=max(.001, min(timeout, self._deadline - time.monotonic())))
+        except sqlite3.Error as exc:
+            if self._busy(exc) and getattr(exc, "execution_claim_read_closed", False):
+                raise
+            self._lost.set()
+            raise LeaseLostError("Cannot verify execution ownership") from exc
+        if owned is None:
+            self._lost.set()
+            raise LeaseLostError("Run fencing token is no longer current")
+        self.check()
+
+    def __enter__(self):
+        if hasattr(self.store, "heartbeat_receipt"):
+            prior = self._receipt()
+            if prior is None:
+                self._lost.set()
+                raise LeaseLostError("Run lease ownership was lost")
+            if prior:
+                self._last_stamp = prior
+                remaining = self.lease_timeout_seconds - (
+                    self.store.clock() - datetime.fromisoformat(prior)).total_seconds()
+                self._deadline = min(self._deadline, time.monotonic() + remaining)
+        self._renew()
+        from .execution_health import health_context
+        self._context = health_context(self)
+        self._context.__enter__()
+        self._thread = threading.Thread(target=self._run,
+            name=f"m3-heartbeat-{self.run_id[-8:]}", daemon=True)
         self._thread.start()
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=max(1.0, self.interval_seconds * 2))
-        if exc_type is None:
-            self.assert_owned()
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            if exc_type is None:
+                self.assert_owned()
+        finally:
+            self._stop.set()
+            if self._thread is not None:
+                self._thread.join(timeout=1)
+            if self._context is not None:
+                self._context.__exit__(exc_type, exc_value, traceback)
 
-    def assert_owned(self) -> None:
-        if self._lost.is_set() or not self.store.owns_claim(
-            self.run_id, self.claim_token
-        ):
-            self._lost.set()
-            raise LeaseLostError("Run fencing token is no longer current")
-
-    def _run(self) -> None:
-        while not self._stop.wait(self.interval_seconds):
+    def _renew(self):
+        self.check()
+        started = time.monotonic()
+        if not hasattr(self.store, "heartbeat_attempt"):
             if not self.store.heartbeat(self.run_id, self.claim_token):
                 self._lost.set()
-                return
+                raise LeaseLostError("Run lease ownership was lost")
+            self.check()
+            self._deadline = started + self.lease_timeout_seconds
+            return
+        stamp = self.store._now_text()
+        if self._last_stamp and stamp <= self._last_stamp:
+            stamp = (datetime.fromisoformat(self._last_stamp) + timedelta(microseconds=1)).isoformat()
+        self._last_stamp = stamp
+        delay = .05
+        while True:
+            self.check()
+            try:
+                owned = self.store.heartbeat_attempt(self.run_id, self.claim_token, stamp,
+                    timeout=max(.001, min(.2, self._deadline - time.monotonic())))
+            except Exception as exc:
+                if self._busy(exc) and getattr(exc, "heartbeat_rolled_back", False):
+                    # Only a proven rollback can repeat this exact write.
+                    if self._stop.wait(delay):
+                        return
+                    delay = min(.5, delay * 2)
+                    continue
+                # Unknown COMMIT: inspect this attempt, never blindly reissue it.
+                if self._receipt() != stamp:
+                    self._lost.set()
+                    raise LeaseLostError("Execution renewal result is unknown") from exc
+                owned = True
+            if not owned:
+                self._lost.set()
+                raise LeaseLostError("Run lease ownership was lost")
+            # Late success cannot revive a deadline already crossed or a stop.
+            self.check()
+            self._deadline = started + self.lease_timeout_seconds
+            return
+
+    def _run(self):
+        try:
+            while not self._stop.wait(min(self.interval_seconds,
+                    max(.01, (self._deadline - time.monotonic()) / 3))):
+                self._renew()
+        except BaseException as exc:
+            self._lost.set()
+            cause = exc.__cause__ or exc
+            code = getattr(cause, "sqlite_errorcode", None)
+            logger.warning("Execution heartbeat stopped; new work is fenced "
+                "exception_class=%s sqlite_code=%s expired=%s rollback_confirmed=%s",
+                type(exc).__name__, code if type(code) is int else None,
+                time.monotonic() >= self._deadline,
+                bool(getattr(cause, "heartbeat_rolled_back", False)))
 
 
 def build_worker() -> InvestigationWorker:

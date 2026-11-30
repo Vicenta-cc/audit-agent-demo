@@ -252,6 +252,17 @@ class CanonicalReportSource:
             raise ValueError("canonical audit rows contain duplicate content keys")
         return rows
 
+    def collection_recovery(self, task_id: str, source_job_ids=()) -> list[dict[str, Any]]:
+        from backend.audit_agent.collection_recovery_reporting import validate_recovery_summary
+        summaries = []
+        with closing(self.connect()) as connection:
+            for job_id in sorted({task_id, *source_job_ids}):
+                row = connection.execute("SELECT control FROM jobs WHERE id=?", (job_id,)).fetchone()
+                control = json.loads(row["control"] or "{}") if row else {}
+                if "collection_recovery" in control:
+                    summaries.append(validate_recovery_summary(control["collection_recovery"]))
+        return summaries
+
     def geographic_context(self, row) -> dict[str, Any] | None:
         """Freeze the source Job's delivered selection, independently of risk totals."""
         from backend.audit_agent.geographic_delivery import delivery_basis_from_connection
@@ -688,6 +699,10 @@ def _build_immutable_snapshot(
         "risk_level": dict(sorted(risk_levels.items())),
         "manual_corrections": manual_matches,
     }
+    recovery_reader = getattr(source, "collection_recovery", None)
+    recovery = recovery_reader(task_id, {str(row["job_id"]) for row in rows}) if callable(recovery_reader) else []
+    if recovery:
+        statistics["collection_recovery"] = recovery
     if geographic_coverage:
         statistics["geographic_coverage"] = [geographic_coverage[key] for key in sorted(geographic_coverage)]
     coverage_source = getattr(source, "coverage", None)
@@ -717,6 +732,8 @@ def _build_immutable_snapshot(
         snapshot_body["source_configuration_hash"] = stable_hash(config)
     if geographic_coverage:
         snapshot_body["geographic_coverage_hash"] = stable_hash(statistics["geographic_coverage"])
+    if recovery:
+        snapshot_body["collection_recovery_hash"] = stable_hash(recovery)
     snapshot_hash = stable_hash(snapshot_body)
     return ImmutableReportSnapshot(
         snapshot_ref=f"snapshot-{snapshot_hash[:16]}",

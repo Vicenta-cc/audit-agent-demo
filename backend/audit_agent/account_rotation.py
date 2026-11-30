@@ -28,12 +28,12 @@ class AccountRotationManager:
         until = (datetime.now() + timedelta(seconds=max(0.0, cooldown_seconds))).isoformat(timespec="seconds")
         self.store.mark_cooldown(account_id, reason, until, failure_kind=reason)
 
-    def cool_down_after_risk(self, account_id: str, *, reason: str = "verify") -> float:
+    def cool_down_after_risk(self, account_id: str, *, reason: str = "verify", require_verification: bool = False) -> float:
         """Record a verification/silent-risk signal and apply the escalated cooldown."""
         seconds = risk_cooldown_seconds(self.store.record_risk(account_id))
         self.cool_down(account_id, reason=reason, cooldown_seconds=seconds)
         account = self.store.get(account_id)
-        if account and account['platform'] == 'dy' and settings.crawler_safety_enabled:
+        if account and account['platform'] == 'dy' and (settings.crawler_safety_enabled or require_verification):
             self.store.pause_account_exit(account_id, until=time.time()+seconds)
         return seconds
 
@@ -91,7 +91,7 @@ class AccountRotationManager:
         from backend.task_admission.resources import account_lease
         account=self.store.get(account_id)
         if not account or account['platform']!='dy': return None
-        with account_lease('dy',account_id) as acquired:
+        with account_lease('dy',account_id,account_store=self.store) as acquired:
             if not acquired: return None
             claim=self.store.claim_recovery(account_id)
             if claim is None: return None
@@ -107,23 +107,36 @@ class AccountRotationManager:
             self.store.finish_recovery(account_id,claim,result)
             return result
 
-    def refresh_authorized(self, platform, owner_id, authorized_ids):
+    def refresh_authorized(self, platform, owner_id, authorized_ids, *, checkpoint=None, on_claim=None, on_finish=None):
         """Dispatch-only, echo-only refresh; risk recovery has a separate claim."""
         if platform!='dy' or not settings.crawler_safety_enabled: return
         from backend.task_admission.resources import account_lease
-        from .crawler_route import refresh_existing_route
+        from .crawler_route import refresh_existing_route, CollectionRouteError
         for account in self.store.stale_route_candidates(platform):
             if account['id'] not in authorized_ids: continue
-            with account_lease(platform,account['id']) as acquired:
+            if checkpoint is not None: checkpoint()
+            with account_lease(platform,account['id'],account_store=self.store) as acquired:
                 if not acquired: continue
+                if checkpoint is not None: checkpoint()
                 claim=self.store.claim_exit_refresh(account['id'])
                 if claim is None: continue
+                if on_claim is not None: on_claim(account['id'], claim)
                 success=False
                 try:
-                    success=refresh_existing_route(account['id'],account_store=self.store,owner_id=owner_id) is True
-                except Exception:
+                    options = {} if checkpoint is None else {'checkpoint': checkpoint}
+                    success=refresh_existing_route(account['id'],account_store=self.store,owner_id=owner_id, **options) is True
+                    if checkpoint is not None: checkpoint()
+                except Exception as error:
+                    if checkpoint is not None:
+                        # Preserve the exact hard-stop result for its Run receipt.
+                        if isinstance(error, CollectionRouteError) and error.code == 'PROXY_EXIT_CHANGED':
+                            raise
+                        # Unknown I/O/commit/cleanup retains the durable claim.
+                        checkpoint()
+                        raise
                     success=False
                 self.store.finish_exit_refresh(account['id'],claim,success)
+                if on_finish is not None: on_finish(account['id'], claim, success)
 
     def recover_authorized(self, platform, owner_id, authorized_ids):
         """Explicit dispatch work, never invoked by construction or listing."""
@@ -149,7 +162,7 @@ class AccountRotationManager:
         from backend.task_admission.resources import ExecutionLeaseBundle, account_lease
         for account in self.store.available_accounts(platform):
             if account['id'] not in authorized_ids: continue
-            with account_lease(platform,account['id']) as acquired:
+            with account_lease(platform,account['id'],account_store=self.store) as acquired:
                 if not acquired: continue
                 key=account.get('shared_exit_key')
                 limit=1
@@ -189,7 +202,7 @@ class AccountRotationManager:
         from .crawler_route import prepare_direct_degraded
         for candidate in self.store.degraded_candidates(platform):
             if candidate['id'] not in authorized_ids: continue
-            with account_lease(platform,candidate['id']) as acquired:
+            with account_lease(platform,candidate['id'],account_store=self.store) as acquired:
                 if not acquired: continue
                 if prepare_direct_degraded(candidate['id'],candidate['transport_error'],True,
                         account_store=self.store,old_context_drained=True,owner_id=owner_id):

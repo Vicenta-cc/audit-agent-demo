@@ -56,6 +56,8 @@ def is_content_blocked(exc: BaseException) -> bool:
 
 class QwenClient:
     def __init__(self):
+        from backend.investigation_creation.execution_health import current_health
+        self._execution_health = current_health()
         self.api_key = settings.dashscope_api_key
         self.base_url = settings.dashscope_base_url
         self.chat_url = f"{self.base_url}/chat/completions"
@@ -140,9 +142,11 @@ class QwenClient:
                 mime_type = self._image_mime_type(path, compress_image=compress_image)
                 remote_compress_image = False
             else:
+                self._check_execution_health()
                 image_bytes = requests.get(str(image_path), timeout=settings.request_timeout).content
                 mime_type = "image/jpeg"
                 remote_compress_image = compress_image
+            self._check_execution_health()
             try:
                 result = self.remote.analyze_image(
                     image_bytes,
@@ -292,8 +296,15 @@ class QwenClient:
             body = {"http_status": response.status_code, "body": response.text}
         self._response_capture.value = body
 
+    def _check_execution_health(self):
+        from backend.investigation_creation.execution_health import current_health
+        health = current_health() or getattr(self, "_execution_health", None)
+        if health is not None:
+            health.checkpoint()
+
     def _with_timeout_retry(self, request: Callable[[], T]) -> T:
         for attempt in (1, 2):
+            self._check_execution_health()
             try:
                 result = request()
             except requests.Timeout as exc:

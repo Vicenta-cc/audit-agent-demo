@@ -19,7 +19,8 @@ from .geographic_query_summary import make_query_summary
 class ScopedExecution:
     def __init__(self, store, plan, *, capture, risk, geo, detail, deliver,
                  validate_geo, account, rotate, stop, checkpoint=lambda stage, payload: None,
-                 durable_geo_attempts=False, review=None):
+                 durable_geo_attempts=False, review=None, collect_detail=None,
+                 reconcile_recovery=None, reconcile_capture=None):
         validate_plan(plan)
         self.store = store
         self.plan = deepcopy(plan)
@@ -30,6 +31,9 @@ class ScopedExecution:
         self.account, self.rotate, self.stop = account, rotate, stop
         self.checkpoint = checkpoint
         self.durable_geo_attempts = durable_geo_attempts
+        self.collect_detail = collect_detail
+        self.reconcile_recovery = reconcile_recovery
+        self.reconcile_capture = reconcile_capture
         self.store.open_execution(self.plan)
 
     def snapshot(self):
@@ -55,6 +59,13 @@ class ScopedExecution:
                 self.store.record_query(self.execution_id, qid, 'paused', [], 'pause:' + uuid4().hex,
                                         error={'stage': 'capture_or_evaluation', 'type': 'Stopped'})
             return 'paused'
+        if status == 'capturing' and self.reconcile_capture is not None:
+            # The adapter resolves the exact shared READ; this is not a new
+            # capture claim and must never blindly call the producer again.
+            captured = self.reconcile_capture(deepcopy(query))
+            if captured is not None:
+                self._record_capture(qid, captured)
+                status = 'captured'
         if status in {'capturing', 'failed'}:
             return 'capture_requires_reconciliation' if status == 'capturing' else 'query_failed'
         if status == 'paused' and has_capture:
@@ -65,20 +76,20 @@ class ScopedExecution:
             self.store.record_query(self.execution_id, qid, 'capturing', [], 'capture-start:' + uuid4().hex)
             try:
                 captured = self.capture(deepcopy(self.plan), deepcopy(query))
-                if (not isinstance(captured, dict) or not isinstance(captured.get('occurrences'), list)
-                        or not isinstance(captured.get('account_id'), str) or not captured['account_id']):
-                    raise ValueError('complete capture with account identity required')
-                self.store.record_query(self.execution_id, qid, 'captured', [], 'capture-end:' + qid,
-                                        capture=captured, capture_account=captured['account_id'])
+                self._record_capture(qid, captured)
                 del captured
             except GeographicCaptureDeferred as exc:
                 self.store.record_query(self.execution_id, qid, 'paused', [], 'capture-deferred:' + uuid4().hex,
-                                        error={'type': type(exc).__name__, 'stage': 'before_capture', 'code': exc.code})
+                                        error={'type': type(exc).__name__, 'stage':
+                                               'shared_recovery' if self.reconcile_capture else 'before_capture',
+                                               'code': exc.code})
                 raise
             except Exception as exc:
                 # A failed/incomplete capture is never a successful zero-candidate result.
-                self.store.record_query(self.execution_id, qid, 'failed', [], 'capture-failed:' + qid,
-                                        error={'type': type(exc).__name__, 'stage': 'capture'})
+                # Opt-in unknown outcomes retain the original capturing claim.
+                if self.reconcile_capture is None or isinstance(exc, CrawlerVerificationError):
+                    self.store.record_query(self.execution_id, qid, 'failed', [], 'capture-failed:' + qid,
+                                            error={'type': type(exc).__name__, 'stage': 'capture'})
                 raise
             self.checkpoint('after_capture', {'query_id': qid})
         captured_occurrences = self.read_state(lambda s: s['queries'][qid]['capture']['occurrences'])
@@ -134,6 +145,13 @@ class ScopedExecution:
         ranked = [indexed[(s.content_key, s.rank)] for s in ordered_scores]
         self.store.record_query(self.execution_id, qid, 'evaluated', ranked, 'evaluated:' + qid)
         return None
+
+    def _record_capture(self, query_id, captured):
+        if (not isinstance(captured, dict) or not isinstance(captured.get('occurrences'), list)
+                or not isinstance(captured.get('account_id'), str) or not captured['account_id']):
+            raise ValueError('complete capture with account identity required')
+        self.store.record_query(self.execution_id, query_id, 'captured', [], 'capture-end:' + query_id,
+                                capture=captured, capture_account=captured['account_id'])
 
     def _capture_all(self):
         for query in self.plan['queries']:
@@ -237,6 +255,8 @@ class ScopedExecution:
             self._finish_collection(attempt)
 
     def _collect_ready(self):
+        if self.reconcile_recovery is not None:
+            self.reconcile_recovery()
         self._pending_receipts()
 
         def ready_state(s):
@@ -266,6 +286,17 @@ class ScopedExecution:
 
                 ready, account_id = self.read_state(reserved_account)
                 if not ready:
+                    continue
+                if self.collect_detail is not None:
+                    # Account acquisition occurs inside the shared controller,
+                    # before the actual account's immutable attempt is created.
+                    attempt, content = self.collect_detail(deepcopy(occurrence))
+                    stored = self.read_state(lambda s: s['attempts'].get(attempt.get('attempt_id')))
+                    if (not stored or stored != attempt or not stored.get('recovery_binding')
+                            or stored['occurrence_id'] != occurrence['occurrence_id']
+                            or stored['status'] != 'collecting'):
+                        raise ValueError('actual bound geographic attempt required')
+                    self._complete_detail(attempt, content)
                     continue
                 account_id = account_id or self.account(deepcopy(query))
                 attempt = self.store.begin_attempt(self.execution_id, occurrence['occurrence_id'],
@@ -303,17 +334,20 @@ class ScopedExecution:
                     self.store.fail_attempt(self.execution_id, attempt['attempt_id'], 'infrastructure',
                                             'fail:' + attempt['attempt_id'])
                     raise
-                self.checkpoint('after_detail', {'attempt_id': attempt['attempt_id']})
-                if content is None:
-                    self.store.fail_attempt(self.execution_id, attempt['attempt_id'], 'empty',
-                                            'fail:' + attempt['attempt_id'])
-                    continue
-                receipt = self.collection_receipt(attempt, content)
-                self.store.record_receipt(self.execution_id, attempt['attempt_id'],
-                                           'collection:' + attempt['attempt_id'], receipt)
-                self.checkpoint('after_receipt', {'attempt_id': attempt['attempt_id']})
-                self._pending_receipts()
+                self._complete_detail(attempt, content)
         return ['paused']
+
+    def _complete_detail(self, attempt, content):
+        self.checkpoint('after_detail', {'attempt_id': attempt['attempt_id']})
+        if content is None:
+            self.store.fail_attempt(self.execution_id, attempt['attempt_id'], 'empty',
+                                    'fail:' + attempt['attempt_id'])
+            return
+        receipt = self.collection_receipt(attempt, content)
+        self.store.record_receipt(self.execution_id, attempt['attempt_id'],
+                                   'collection:' + attempt['attempt_id'], receipt)
+        self.checkpoint('after_receipt', {'attempt_id': attempt['attempt_id']})
+        self._pending_receipts()
 
     def run(self):
         def initial_status(s):

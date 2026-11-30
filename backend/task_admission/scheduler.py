@@ -80,7 +80,7 @@ def select_account(worker, row):
     )
 
     for _, account in permitted_accounts:
-        with account_lease(platform, account["id"]) as acquired:
+        with account_lease(platform, account["id"], account_store=account_store) as acquired:
             if not acquired:
                 continue
             # Recheck after lease acquisition; login/maintenance may have changed it.

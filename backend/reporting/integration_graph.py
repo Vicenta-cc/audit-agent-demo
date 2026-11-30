@@ -114,6 +114,9 @@ class IntegrationReportGraph(ReportGenerationGraph):
             }
             for finding in snapshot.findings
         ]
+        if "collection_recovery" in snapshot.statistics:
+            statistic_inputs.append({"kind": "collection_recovery", "version": 1,
+                                     "summaries": snapshot.statistics["collection_recovery"]})
         pending_review_count = sum(bool(f.payload.get("pending_manual_review")) for f in snapshot.findings)
         warnings = ([{"code": "audit_content_blocked", "count": pending_review_count}]
                     if pending_review_count else [])

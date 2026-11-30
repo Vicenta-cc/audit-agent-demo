@@ -12,6 +12,8 @@ from .asr_chunks import ASROutOfMemoryError, is_asr_oom, transcribe_in_chunks
 
 class RemoteInferenceClient:
     def __init__(self):
+        from backend.investigation_creation.execution_health import current_health
+        self._execution_health = current_health()
         self.base_url = settings.remote_inference_base_url
         self.asr_base_url = settings.remote_asr_base_url
         self.mms_asr_base_url = settings.remote_mms_asr_base_url
@@ -21,6 +23,12 @@ class RemoteInferenceClient:
         self.timeout = settings.request_timeout
         self.asr_request_retries = settings.remote_asr_request_retries
         self.asr_retry_backoff_seconds = settings.remote_asr_retry_backoff_seconds
+
+    def _check_execution_health(self):
+        from backend.investigation_creation.execution_health import current_health
+        health = current_health() or getattr(self, "_execution_health", None)
+        if health is not None:
+            health.checkpoint()
 
     @property
     def enabled(self) -> bool:
@@ -69,6 +77,7 @@ class RemoteInferenceClient:
         for attempt in range(attempts):
             try:
                 with audio_path.open("rb") as audio_file:
+                    self._check_execution_health()
                     response = requests.post(
                         url,
                         headers=self._headers(),
@@ -110,6 +119,7 @@ class RemoteInferenceClient:
         target_language: str = "中文",
         context: str = "",
     ) -> dict:
+        self._check_execution_health()
         response = requests.post(
             f"{self.translation_base_url}/api/inference/translate",
             headers={**self._headers(), "Content-Type": "application/json"},
@@ -150,6 +160,7 @@ class RemoteInferenceClient:
             data["max_tokens"] = str(max_tokens)
         if enable_thinking is not None:
             data["enable_thinking"] = "true" if enable_thinking else "false"
+        self._check_execution_health()
         response = requests.post(
             f"{self.base_url}/api/inference/analyze-image",
             headers=self._headers(),
@@ -167,6 +178,7 @@ class RemoteInferenceClient:
     ) -> dict:
         mime_type = mimetypes.guess_type(image_path.name)[0] or "image/png"
         with image_path.open("rb") as f:
+            self._check_execution_health()
             response = requests.post(
                 f"{self.ocr_base_url}/api/inference/ocr",
                 headers=self._headers(),
@@ -197,6 +209,7 @@ class RemoteInferenceClient:
             payload["enable_thinking"] = enable_thinking
         if request_timeout is not None:
             payload["request_timeout"] = request_timeout
+        self._check_execution_health()
         response = requests.post(
             f"{self.base_url}/api/inference/audit-text",
             headers={**self._headers(), "Content-Type": "application/json"},

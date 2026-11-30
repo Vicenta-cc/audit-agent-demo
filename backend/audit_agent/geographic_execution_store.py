@@ -29,9 +29,11 @@ class GeographicExecutionStore(Store):
         return self._transaction(execution_id, 'skip:' + query_id,
                                  dict(kind='skip_mention_batch', query_id=query_id, reason=reason), action)
 
-    def __init__(self, path, expected_binding, expected_plan_digest, lease_fence, *, state_lock=None):
+    def __init__(self, path, expected_binding, expected_plan_digest, lease_fence, *, state_lock=None,
+                 recovery_snapshot=None):
         if not callable(lease_fence):
             raise ValueError('lease fence required')
+        self.recovery_snapshot = recovery_snapshot
         self.path = Path(path).resolve()
         self.expected_binding = deepcopy(expected_binding)
         self.expected_plan_digest = expected_plan_digest

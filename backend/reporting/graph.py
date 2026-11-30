@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -80,6 +81,18 @@ UNEXPLAINED_ENGLISH_PATTERN = re.compile(
 )
 
 
+def _execution_context(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        from backend.investigation_creation.execution_health import current_health, health_context
+        health = getattr(self, "_execution_health", None) or current_health()
+        with health_context(health):
+            if health is not None:
+                health.checkpoint()
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class ReportGenerationGraph:
     def __init__(
         self,
@@ -91,6 +104,8 @@ class ReportGenerationGraph:
         representative_finding_limit: int = 10,
         fail_once_section_index: int | None = None,
     ):
+        from backend.investigation_creation.execution_health import current_health
+        self._execution_health = current_health()
         self.query_service = query_service or DomainQueryService()
         self.store = store or ReportStore()
         self.model_client = model_client or QwenReportClient()
@@ -112,6 +127,12 @@ class ReportGenerationGraph:
     def close(self) -> None:
         self._checkpoint_connection.close()
 
+    def _check_execution_health(self):
+        health = getattr(self, "_execution_health", None)
+        if health is not None:
+            health.checkpoint()
+
+    @_execution_context
     def generate(self, task_id: str) -> ReportGenerationResult:
         generation = self.store.create_generation(
             task_id,
@@ -147,6 +168,7 @@ class ReportGenerationGraph:
             raise
         return self._result_from_state(final_state)
 
+    @_execution_context
     def resume(self, run_id: str) -> ReportGenerationResult:
         run = self.store.get_run(run_id)
         if run is None:
@@ -199,23 +221,26 @@ class ReportGenerationGraph:
         function: Callable[[ReportGraphState], dict[str, Any]],
     ) -> Callable[[ReportGraphState], dict[str, Any]]:
         def wrapped(state: ReportGraphState) -> dict[str, Any]:
-            run_id = state["run_id"]
-            self.store.update_run(run_id, status="running", current_node=name)
-            self.store.record_run_event(run_id, name, "started")
-            try:
-                output = function(state)
-            except Exception as exc:
-                self.store.record_run_event(
-                    run_id,
-                    name,
-                    "failed",
-                    {"error_type": type(exc).__name__, "message": str(exc)},
-                )
-                self.store.update_run(run_id, status="recoverable", current_node=name, error=exc)
-                raise
-            self.store.record_run_event(run_id, name, "succeeded")
-            return {**output, "current_node": name}
-
+            from backend.investigation_creation.execution_health import current_health, health_context
+            with health_context(self._execution_health or current_health()):
+                self._check_execution_health()
+                run_id = state["run_id"]
+                self.store.update_run(run_id, status="running", current_node=name)
+                self.store.record_run_event(run_id, name, "started")
+                try:
+                    output = function(state)
+                    self._check_execution_health()
+                except Exception as exc:
+                    self.store.record_run_event(
+                        run_id,
+                        name,
+                        "failed",
+                        {"error_type": type(exc).__name__, "message": str(exc)},
+                    )
+                    self.store.update_run(run_id, status="recoverable", current_node=name, error=exc)
+                    raise
+                self.store.record_run_event(run_id, name, "succeeded")
+                return {**output, "current_node": name}
         return wrapped
 
     def _freeze_source_snapshot(self, state: ReportGraphState) -> dict[str, Any]:
@@ -806,6 +831,7 @@ class ReportGenerationGraph:
         semantic_validator: Callable[[dict[str, Any]], list[str]],
         max_tokens: int | None = None,
     ) -> ModelStepResult:
+        self._check_execution_health()
         input_hash = stable_hash(messages)
         fingerprint = stable_hash(
             {
@@ -843,6 +869,7 @@ class ReportGenerationGraph:
                 response_model=response_model,
                 **({"max_tokens": max_tokens} if max_tokens is not None else {}),
             )
+            self._check_execution_health()
             semantic_errors = semantic_validator(result.output)
             if semantic_errors:
                 repair_messages = [
@@ -859,11 +886,13 @@ class ReportGenerationGraph:
                         "content": self._provider_repair_message(response_model, semantic_errors),
                     },
                 ]
+                self._check_execution_health()
                 result = self.model_client.generate_structured(
                     messages=repair_messages,
                     response_model=response_model,
                     **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                 )
+                self._check_execution_health()
                 semantic_errors = semantic_validator(result.output)
             if semantic_errors:
                 raise ReportValidationError(f"{node_name}_semantic", semantic_errors)

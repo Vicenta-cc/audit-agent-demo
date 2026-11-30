@@ -123,6 +123,11 @@ def build_presentation_projection(
         statistics["geographic_coverage"] = deepcopy(source_statistics["geographic_coverage"])
         statistics["selection_basis"] = [deepcopy(post["selection_basis"]) for post in posts
                                          if "selection_basis" in post]
+    if "collection_recovery" in snapshot.statistics:
+        from backend.audit_agent.collection_recovery_reporting import validate_recovery_summary, recovery_completeness
+        recovery = [validate_recovery_summary(item) for item in snapshot.statistics["collection_recovery"]]
+        statistics["collection_recovery"] = recovery
+        statistics["collection_completeness"] = recovery_completeness(recovery)
     summary = _investigation_summary(statistics)
     template_kind = str(document.get("template_kind") or "")
     if template_kind in {"all_pass", "single_risk_post"}:
@@ -132,6 +137,9 @@ def build_presentation_projection(
             (section for section in sections if section["section_type"] == "overview"), {}
         )
         summary = {"status": "available", "paragraphs": overview.get("paragraphs") or []}
+    if "collection_completeness" in statistics:
+        summary = {**summary, "paragraphs": [*(summary.get("paragraphs") or []),
+                    *statistics["collection_completeness"]["paragraphs"]]}
     statistics["comment_audit_coverage"] = coverage
     statistics["stored_comments"] = coverage["total"]
     statistics["incomplete_comments"] = (

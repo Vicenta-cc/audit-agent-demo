@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import sqlite3
@@ -1474,9 +1474,18 @@ class InvestigationCreationStore:
                 elif snapshot.get("temporary_ruleset") is not None:
                     reject("CONFIGURATION_INVALID", "Temporary source does not match formal Draft.")
             if self.admission.enabled:
+                admission_payload = dict(snapshot["execution"])
+                # Server-owned opt-in metadata; never rewrite the frozen Run config.
+                admission_payload.pop("collection_recovery_protocol", None)
+                if (admission_payload.get("platform") == "dy"
+                        and admission_payload.get("crawl_mode") == "search"):
+                    if admission_payload.get("geographic_plan"):
+                        admission_payload["collection_recovery_protocol"] = 2
+                    elif settings.triage_mode in {"select", "compare"}:
+                        admission_payload["collection_recovery_protocol"] = 1
                 self.admission.reserve(
                     connection, owner=principal, task_id=run_id, kind="investigation",
-                    key="confirm:" + idempotency_key, payload=snapshot["execution"],
+                    key="confirm:" + idempotency_key, payload=admission_payload,
                     request_hash=request_fingerprint,
                 )
             connection.execute(
@@ -1857,25 +1866,49 @@ class InvestigationCreationStore:
             raise ValueError("同一恢复请求不能改变内容")
         return True
 
-    def enqueue_local_resume(self, job_id, *, action, request_key, analyze_limit=0):
+    def enqueue_local_resume(self, job_id, *, action, request_key, analyze_limit=0, owner=None):
         """Persist an explicit recovery authorization before exposing it to a worker."""
         from backend.audit_agent.job_state import RECOVERABLE_CRAWL_FAILURE_CODES
-        if action not in {"resume_crawl", "resume_analysis", "backfill_analysis"}:
+        if action not in {"resume_crawl", "resume_analysis", "backfill_analysis", "finish_collection"}:
             raise ValueError("Unsupported recovery action")
-        with self._connect() as db:
+        with (self.admission.connect() if self.admission.enabled else self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM investigation_runs WHERE job_id=?", (job_id,)).fetchone()
             if row is None:
                 raise ValueError("Investigation Run missing")
+            admission = db.execute("SELECT * FROM task_admissions WHERE task_id=?", (row['id'],)).fetchone() if self.admission.enabled else None
+            payload = json.loads(admission['payload_json']) if admission else {}
+            protocol = payload.get('collection_recovery_protocol')
+            marked = (admission is not None and admission['kind'] == 'investigation'
+                and type(protocol) is int and protocol in {1, 2}
+                and (protocol == 2) == bool(payload.get('geographic_plan'))
+                and payload.get('platform') == 'dy' and payload.get('crawl_mode') == 'search')
+            if marked:
+                if (owner != row['owner_principal'] or owner != admission['owner_id']
+                        or admission['job_id'] != job_id or admission['state'] != 'RESERVED'
+                        or admission['decision'] != 'OPEN'):
+                    raise ValueError('任务授权或准入状态不允许恢复')
+                self.admission.validate_user(db, owner)
+            elif action == 'finish_collection':
+                raise ValueError('结束采集需通过已标记的统一恢复入口')
             old = db.execute("SELECT * FROM investigation_resume_commands WHERE request_key=?", (request_key,)).fetchone()
             if old:
                 if (old["run_id"], old["action"], old["analyze_limit"]) != (row["id"], action, analyze_limit):
                     raise ValueError("同一恢复请求不能改变内容")
                 return False
+            if marked and admission['queue_state'] != 'HELD':
+                raise ValueError('请等待当前任务执行结束后再恢复')
             frozen = json.loads(row["confirmed_configuration_json"])["execution"]
             if analyze_limit and analyze_limit != int(frozen.get("analyze_limit") or 0):
                 raise ValueError("恢复不能修改已确认的分析数量")
             allowed = set(RECOVERABLE_CRAWL_FAILURE_CODES) | {"audit_job_stopped", "analysis_pending", "geographic_preflight_deferred", "resume_preparation_failed"}
+            if marked:
+                # Typed terminal outcomes only. An arbitrary error string is not
+                # authorization to discard unknown operations or their budgets.
+                allowed |= {'collection_recovery_' + reason for reason in (
+                    'wait_budget_exhausted', 'execution_budget_exhausted', 'launch_budget_exhausted',
+                    'request_budget_exhausted', 'recovery_summary_reconciliation_required',
+                    'geographic_summary_reconciliation_required', 'recovery_summary_publication_unknown')}
             analysis_completion = (action in {"resume_analysis", "backfill_analysis"}
                 and row["status"] == "AUDIT_COMPLETED" and not row["report_version_id"])
             if not analysis_completion and (row["status"] not in {"INTERRUPTED", "FAILED"} or row["error_code"] not in allowed):
@@ -1885,6 +1918,10 @@ class InvestigationCreationStore:
             db.execute("UPDATE investigation_resume_commands SET state='superseded' WHERE run_id=? AND state='queued'", (row["id"],))
             db.execute("INSERT INTO investigation_resume_commands (request_key,run_id,action,analyze_limit,state,created_at) VALUES (?,?,?,?,?,?)",
                        (request_key, row["id"], action, analyze_limit, "queued", self._now_text()))
+            if marked:
+                payload.pop('resume_action', None)
+                db.execute("UPDATE task_admissions SET queue_state='QUEUED',execution_token='',payload_json=?,updated_at=? WHERE id=?",
+                    (json.dumps(payload), self._now_text(), admission['id']))
             db.execute("""UPDATE investigation_runs SET status='RUNNING', recovery_required=1,
                 claim_token='', claimed_by='', claimed_at='', heartbeat_at='', completed_at='', updated_at=?
                 WHERE id=?""", (self._now_text(), row["id"]))
@@ -1917,16 +1954,30 @@ class InvestigationCreationStore:
                 elif signal is not None:
                     signal()
 
-    def take_local_resume(self, run_id, claim_token, *, start=False, prepare=None):
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self._owned_run(db, run_id, claim_token, RunStatus.RUNNING)
+    def take_local_resume(self, run_id, claim_token, *, start=False, prepare=None,
+                          include_started=False, request_key=None):
+        from .execution_health import owned_run_writer
+        with owned_run_writer(self, run_id, claim_token, RunStatus.RUNNING) as db:
             row = db.execute("SELECT * FROM investigation_resume_commands WHERE run_id=? ORDER BY rowid DESC LIMIT 1", (run_id,)).fetchone()
-            if row is None or row["state"] not in {"queued", "cancelled"}:
+            states = {"queued", "cancelled", "started"} if include_started else {"queued", "cancelled"}
+            if row is None or row["state"] not in states:
                 return None
+            if request_key is not None and row["request_key"] != request_key:
+                raise LeaseLostError("Resume command identity changed")
+            if row["state"] == "started":
+                return dict(row)
             if row["state"] == "cancelled":
                 return None if start else dict(row)
             if start:
+                if self.admission.enabled:
+                    admission = db.execute('SELECT * FROM task_admissions WHERE task_id=?', (run_id,)).fetchone()
+                    payload = json.loads(admission['payload_json']) if admission else {}
+                    protocol = payload.get('collection_recovery_protocol')
+                    if type(protocol) is int and protocol in {1, 2}:
+                        if (admission['decision'] != 'OPEN' or admission['state'] != 'RESERVED'
+                                or admission['execution_token'] != claim_token):
+                            raise LeaseLostError('Recovery command admission changed before prepare')
+                        self.admission.validate_user(db, admission['owner_id'])
                 if prepare is not None:
                     prepare()
                 db.execute("UPDATE investigation_resume_commands SET state='started' WHERE request_key=?", (row["request_key"],))
@@ -1934,8 +1985,8 @@ class InvestigationCreationStore:
 
     def finish_cancelled_local_resume(self, run_id, claim_token, job_id, *, project):
         """Fence the short Job projection and command completion; no network I/O."""
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        from .execution_health import owned_run_writer
+        with owned_run_writer(self, run_id, claim_token, RunStatus.RUNNING) as db:
             row = db.execute("SELECT * FROM investigation_runs WHERE id=?", (run_id,)).fetchone()
             if (not claim_token or row is None or row["claim_token"] != claim_token
                     or row["status"] != RunStatus.RUNNING.value or row["job_id"] != job_id):
@@ -2112,6 +2163,36 @@ class InvestigationCreationStore:
             ).fetchone()
         return self._run(claimed)
 
+    def defer_unstarted_account_selection(self, run_id: str, claim_token: str) -> bool:
+        """Return only a proven never-started claim to the existing queue.
+
+        An account grant can disappear after selection but before admission.start.
+        Preserve the same reservation and charge; never requeue a possible launch,
+        a Job, a recovery attempt or an unknown admission-start outcome.
+        """
+        with closing(self.admission.connect(timeout=.2)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            run = db.execute('SELECT * FROM investigation_runs WHERE id=?', (run_id,)).fetchone()
+            if run is None or not claim_token or run['claim_token'] != claim_token:
+                raise LeaseLostError('Initial selection claim was replaced')
+            admission = db.execute("SELECT * FROM task_admissions WHERE task_id=? AND state='RESERVED'",
+                                   (run_id,)).fetchone()
+            if (run['status'] != 'RUNNING' or run['job_id'] or run['pipeline_started_at']
+                    or run['pipeline_returned_at'] or run['recovery_required']
+                    or admission is None or admission['decision'] != 'OPEN'
+                    or admission['queue_state'] != 'QUEUED' or admission['execution_token']
+                    or admission['job_id'] or admission['collection_phase'] != 'NOT_STARTED'):
+                return False
+            self.admission.validate_user(db, admission['owner_id'])
+            now = self._now_text()
+            db.execute("UPDATE investigation_runs SET status='QUEUED',claim_token='',claimed_by='',"
+                       "claimed_at='',heartbeat_at='',started_at='',updated_at=? WHERE id=?",
+                       (now, run_id))
+            db.execute("UPDATE task_admissions SET resource_account_id='',"
+                       "waiting_reason='account_authorization_changed',updated_at=? WHERE id=?",
+                       (now, admission['id']))
+        return True
+
     def heartbeat(self, run_id: str, claim_token: str) -> bool:
         now = self._now_text()
         with self._connect() as connection:
@@ -2124,6 +2205,66 @@ class InvestigationCreationStore:
                 (now, now, run_id, claim_token),
             ).rowcount
         return updated == 1
+
+    def heartbeat_attempt(self, run_id, claim_token, stamp, *, timeout=.2):
+        """Renew one exact attempt; (claim token, stamp) is its durable receipt.
+
+        A retry retains the same stamp. It cannot extend a lease merely by
+        waiting, and an old attempt cannot overwrite a later confirmation.
+        Only a proven rollback licenses a BUSY replay. Other exceptions must
+        be reconciled with heartbeat_receipt before any further write.
+        """
+        connection = sqlite3.connect(self.db_path, timeout=timeout)
+        step = "begin"
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            step = "body"
+            updated = connection.execute(
+                "UPDATE investigation_runs SET heartbeat_at=?,updated_at=? "
+                "WHERE id=? AND claim_token=? AND status IN ('RUNNING','REPORT_GENERATING') "
+                "AND (heartbeat_at='' OR heartbeat_at<=?)",
+                (stamp, stamp, run_id, claim_token, stamp),
+            ).rowcount
+            step = "commit"
+            connection.commit()
+            return updated == 1
+        except Exception as exc:
+            rolled_back = False
+            try:
+                # COMMIT may have succeeded before its acknowledgement failed.
+                # No active transaction is not proof of rollback.
+                if connection.in_transaction:
+                    connection.rollback()
+                    rolled_back = not connection.in_transaction
+                elif step == "begin":
+                    rolled_back = True
+            finally:
+                if isinstance(exc, sqlite3.Error):
+                    exc.heartbeat_rolled_back = rolled_back
+            raise
+        finally:
+            connection.close()
+
+    def heartbeat_receipt(self, run_id, claim_token, *, timeout=.2):
+        """Read current ownership and the exact committed renewal stamp."""
+        connection = sqlite3.connect(self.db_path, timeout=timeout)
+        try:
+            row = connection.execute(
+                "SELECT heartbeat_at FROM investigation_runs WHERE id=? AND claim_token=? "
+                "AND status IN ('RUNNING','REPORT_GENERATING')", (run_id, claim_token),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            # Certify a read-only retry only after successful connection close.
+            # A close failure replaces this error and carries no such proof.
+            connection.close()
+            exc.execution_claim_read_closed = True
+            raise
+        except BaseException:
+            connection.close()
+            raise
+        else:
+            connection.close()
+        return None if row is None else str(row[0])
 
     def owns_claim(self, run_id: str, claim_token: str) -> bool:
         with self._connect() as connection:

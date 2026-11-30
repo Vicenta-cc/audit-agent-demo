@@ -13,7 +13,7 @@ import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from typing import Callable
 
 from .config import settings
@@ -29,6 +29,9 @@ PLATFORM_DATA_DIRS = {
 }
 ACCOUNT_AUTH_STATE_ENV = "MEDIACRAWLER_ACCOUNT_AUTH_STATE_B64"
 ACCOUNT_AUTH_INVALID_MARKER = "ACCOUNT_AUTH_INVALID"
+# Bounded terminal publication after a risk notification, not a new request,
+# resource-wait budget, or lease extension. Cancellation/fencing still wins.
+_VERIFICATION_DRAIN_GRACE_SECONDS = 15.0
 
 
 class CrawlerAuthenticationError(RuntimeError):
@@ -594,7 +597,75 @@ class MediaCrawlerAdapter:
             progress_callback(1, 1)
         return output
 
-    def _run_command(
+    def _run_command(self, *args, **kwargs) -> CrawlOutput:
+        from .crawler_read_operation import current_read_operation, CrawlerReadError
+        from .collection_recovery import is_search_read_timeout, is_transport_read_failure
+        operation = current_read_operation()
+        try:
+            result = self._run_command_impl(*args, **kwargs)
+        except CrawlerReadError as error:
+            if operation:
+                operation._adapter_returned = True
+                candidate = operation._candidate
+                search_timeout = bool(candidate and candidate['cleanup_complete'] is True
+                    and is_search_read_timeout(candidate['kind'], candidate['scope'],
+                                               candidate['producer_phase'], candidate['code']))
+                network_read = bool(candidate and candidate['cleanup_complete'] is True
+                    and is_transport_read_failure(candidate['kind'], candidate['scope'],
+                                                  candidate['producer_phase'], candidate['code']))
+                # Only a drained, typed recoverable SEARCH may carry confirmed partial
+                # rows. Detail rows can precede required media/comments; unknown
+                # outcomes must never be promoted to reusable content here.
+                if (operation._drained and candidate
+                        and candidate['status'] == 'failed'
+                        and (candidate['kind'] in {'empty_output', 'verification'} or search_timeout or network_read)
+                        and candidate['effect'] == 'read'
+                        and operation.identity.phase == 'search'
+                        and 'save_root' in kwargs and 'platform' in kwargs):
+                    try:
+                        partial = self._load_platform_output(kwargs['save_root'], kwargs['platform'])
+                    except (OSError, ValueError, TypeError) as cause:
+                        error.partial_output_unknown = True
+                        raise error from cause
+                    if candidate['kind'] == 'verification' or search_timeout or network_read:
+                        # A known failure may interrupt comments/enrichment AFTER
+                        # a post row was exported. Reuse only completed pages
+                        # certified by this exact producer READ, not every row.
+                        confirmed = set()
+                        status_root = kwargs['save_root'] / PLATFORM_DATA_DIRS[kwargs['platform']] / 'collection_status'
+                        for path in status_root.glob('*search-*.json'):
+                            try:
+                                record = json.loads(path.read_text())
+                                if (not isinstance(record, dict) or record.get('stage') != 'search'
+                                        or record.get('status') != 'complete'
+                                        or not isinstance(record.get('content_id'), str) or not record['content_id']
+                                        or not isinstance(record.get('read_identity'), dict)
+                                        or set(record['read_identity']) != set(operation.identity.__dict__)):
+                                    raise ValueError('invalid completed search evidence')
+                            except (OSError, ValueError) as cause:
+                                error.partial_output_unknown = True
+                                raise error from cause
+                            if record['read_identity'] == operation.identity.__dict__:
+                                confirmed.add(record['content_id'])
+                        available = {self._content_identity(row, partial.platform) for row in partial.contents}
+                        if not confirmed.issubset(available):
+                            error.partial_output_unknown = True
+                            raise error from ValueError('confirmed search content missing')
+                        partial.contents = [row for row in partial.contents
+                            if self._content_identity(row, partial.platform) in confirmed]
+                        from .ingestion import comment_content_identity
+                        partial.comments = [row for row in partial.comments
+                            if comment_content_identity(row, partial.platform) in confirmed]
+                        partial.creators = []
+                    partial.command = kwargs.get('command', [])
+                    error.partial_output = partial
+            raise
+        else:
+            if operation:
+                operation._adapter_returned = True
+            return result
+
+    def _run_command_impl(
         self,
         command: list[str],
         save_root: Path,
@@ -644,7 +715,10 @@ class MediaCrawlerAdapter:
                             )
                         finally:
                             if owns_bundle:
-                                bundle.close()
+                                closed = bundle.close()
+                                from .crawler_read_operation import current_read_operation
+                                if current_read_operation() and closed is not True:
+                                    raise RuntimeError("READ_ROUTE_CLOSE_UNCONFIRMED")
                     except OSError:
                         # Preparation I/O can fail before spawn (e.g. log directory).
                         # This never retracts a prior launch barrier.
@@ -668,7 +742,13 @@ class MediaCrawlerAdapter:
         from .crawler_child_runtime import authority_for, child_environment, child_process_options, require_browser_available
         if platform == "dy":
             require_browser_available(account_id, store=getattr(route_context, "account_store", None))
+        from .crawler_read_operation import current_read_operation, CrawlerReadError
+        read_operation = current_read_operation()
+        if read_operation and platform != "dy":
+            raise RuntimeError("TYPED_READ_PLATFORM_UNSUPPORTED")
         env = self._subprocess_env(auth_state, platform=platform, account_id=account_id)
+        if read_operation:
+            env.update(read_operation.environment(account_id))
         if platform == "dy":
             command = [*command,
                 "--request_scheduler_db", str(settings.request_scheduler_db),
@@ -684,6 +764,7 @@ class MediaCrawlerAdapter:
         spool = None
         completed = None
         route_pipe = receipt_pipe = authority = None
+        stop_for_control = None
         try:
             if platform == "dy":
                 from .crawler_child_outputs import ChildOutputSpool
@@ -749,7 +830,7 @@ class MediaCrawlerAdapter:
                 try:
                     completed = launch_crawler(
                         command,
-                        pass_fds=tuple(set((*crawler_fds(), *(route_context.pass_fds if route_context else ()), *route_pipe.pass_fds, *(receipt_pipe.pass_fds if receipt_pipe else ()), *(authority.pass_fds if authority else ())))),
+                        pass_fds=tuple(set((*crawler_fds(), *(route_context.pass_fds if route_context else ()), *route_pipe.pass_fds, *(receipt_pipe.pass_fds if receipt_pipe else ()), *(authority.pass_fds if authority else ()), *(read_operation.pass_fds if read_operation else ())))),
                         cwd=self.media_crawler_dir,
                         env=env,
                         stdout=stdout_file,
@@ -805,6 +886,7 @@ class MediaCrawlerAdapter:
                 kill_sent = False
                 stop_error = ""
                 cleanup_failed = False
+                verification_drain_deadline = None
                 operation_error: BaseException | None = None
 
                 def append_stop_error(message: str) -> None:
@@ -922,21 +1004,42 @@ class MediaCrawlerAdapter:
                         f"STDERR:\n{stderr[-4000:]}"
                     )
 
+                def stop_for_control() -> bool:
+                    nonlocal stop_reason
+                    if route_context and getattr(route_context, 'route_error', None):
+                        raise CollectionRouteError(route_context.route_error)
+                    if stop_checker and stop_checker():
+                        # Cancellation arriving during risk shutdown supersedes
+                        # that reason; a valid verification must not mask it.
+                        stop_reason = "external_stop_requested"
+                        stop_process(stop_reason)
+                        return True
+                    return False
+
                 try:
                     if started_callback:
                         started_callback()
                     while completed.poll() is None:
                         if spool:
                             spool.sync()
-                        if route_context and getattr(route_context,'account_risk_recorded',False):
-                            error=CrawlerVerificationError('采集账号触发平台验证')
-                            error.account_risk_recorded=True
-                            raise error
-                        if route_context and getattr(route_context,'route_error',None):
-                            raise CollectionRouteError(route_context.route_error)
-                        if stop_checker and stop_checker():
-                            stop_process("external_stop_requested")
+                        if stop_for_control():
                             break
+                        if route_context and getattr(route_context,'account_risk_recorded',False):
+                            if not read_operation:
+                                error=CrawlerVerificationError('采集账号触发平台验证')
+                                error.account_risk_recorded=True
+                                raise error
+                            # The producer has stopped this account and is unwinding.
+                            # Do not replace its typed failure by cancelling close.
+                            # Use the same final drain/handoff path below, even if
+                            # the child needs a bounded stop after publishing.
+                            if verification_drain_deadline is None:
+                                verification_drain_deadline = monotonic() + _VERIFICATION_DRAIN_GRACE_SECONDS
+                            if monotonic() >= verification_drain_deadline:
+                                stop_process("account_risk_shutdown")
+                                break
+                            sleep(.1)
+                            continue
                         current_count = self._latest_content_count(save_root, platform)
                         if current_count != last_count:
                             last_count = current_count
@@ -965,6 +1068,9 @@ class MediaCrawlerAdapter:
                         _stop_probe_process_group(completed)
                         assert_profile_browser_stopped(account_id)
                         spool.sync_final()
+                        stop_for_control()
+                        if read_operation:
+                            read_operation.capture_after_drain()
                         spool.cleanup()
                     final_count = self._latest_content_count(save_root, platform)
                     if final_count != last_count and progress_callback:
@@ -977,6 +1083,28 @@ class MediaCrawlerAdapter:
                             content_callback,
                             creator_run,
                         )
+
+                    if read_operation:
+                        candidate = read_operation._candidate
+                        # A risk-driven stop may follow an already-published
+                        # verification failure. Accept only that exact validated
+                        # failure after physical drain; never turn a risk flag,
+                        # cancelled success, or unknown result into a READ proof.
+                        stopped_verification = (stop_reason == "account_risk_shutdown"
+                            and candidate and candidate["status"] == "failed"
+                            and candidate["kind"] == "verification" and candidate["effect"] == "read")
+                        if ((stop_reason and not stopped_verification)
+                                or (candidate and candidate["status"] == "success" and (
+                                    completed.returncode != 0 or (route_context
+                                    and getattr(route_context, 'account_risk_recorded', False))))):
+                            read_operation._candidate = candidate = None
+                        if (not candidate or candidate["status"] != "success"
+                                or completed.returncode != 0 or stop_reason):
+                            raise CrawlerReadError(read_operation)
+                        output = (self._load_platform_output(save_root, platform, creator_run)
+                                  if creator_run else self.load_latest_output(save_root, platform))
+                        output.command = command
+                        return output
 
                     returncode = completed.returncode
                     if returncode is None:
@@ -1025,6 +1153,9 @@ class MediaCrawlerAdapter:
                         route_context.child_active = completed.returncode is None
                     if authority:
                         authority.close()
+                    if cleanup_failed and read_operation:
+                        read_operation._drained = False
+                        read_operation._candidate = None
                     if cleanup_failed and operation_error is None:
                         raise RuntimeError(
                             f"MediaCrawler process cleanup failed: {stop_error}"
@@ -1048,6 +1179,23 @@ class MediaCrawlerAdapter:
                     spool.cleanup_unstarted()
                 else:
                     spool.cleanup(failed=True)
+            # Receipt/authority threads may report a fault while being joined.
+            # Recheck after all finalizers, before exposing a reusable result.
+            if stop_for_control is not None:
+                try:
+                    control_stopped = stop_for_control()
+                except BaseException:
+                    if read_operation:
+                        read_operation._candidate = None
+                        read_operation._drained = False
+                    raise
+                if read_operation:
+                    candidate = read_operation._candidate
+                    late_risk_success = (candidate and candidate['status'] == 'success'
+                        and route_context and getattr(route_context, 'account_risk_recorded', False))
+                    if control_stopped or late_risk_success:
+                        read_operation._candidate = None
+                        raise CrawlerReadError(read_operation)
 
     def run_xhs_search(self, **kwargs) -> CrawlOutput:
         return self.run_search(platform="xhs", **kwargs)

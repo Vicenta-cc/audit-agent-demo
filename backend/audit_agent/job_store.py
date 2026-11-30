@@ -118,7 +118,8 @@ class JobStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        from backend.investigation_creation.execution_health import FencedConnection
+        conn = sqlite3.connect(self.db_path, timeout=30, factory=FencedConnection)
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.row_factory = sqlite3.Row
         return conn
@@ -690,6 +691,14 @@ class JobStore:
         fields = []
         values = []
         for key, value in kwargs.items():
+            if key == "collection_recovery":
+                from .collection_recovery_reporting import validate_recovery_summary
+                summary = validate_recovery_summary(value)
+                # Merge only this field in the same statement as terminal status;
+                # never replace a concurrent user's stop/pause control snapshot.
+                fields.append("control = json_set(COALESCE(control, '{}'), '$.collection_recovery', json(?))")
+                values.append(json.dumps(summary, ensure_ascii=False))
+                continue
             if key not in allowed:
                 continue
             fields.append(f"{key} = ?")

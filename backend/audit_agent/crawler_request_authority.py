@@ -170,12 +170,14 @@ def process_identity(pid):
 class RequestAuthority:
     def __init__(self, snapshot, *, crawler_root, session_options=None):
         self.snapshot = snapshot
+        from backend.investigation_creation.execution_health import current_health
         root = str(Path(crawler_root).resolve())
         if root not in sys.path:
             sys.path.insert(0, root)
         from tools.authority_ledger import initialize
 
         self.options = dict(session_options or {})
+        self.execution_health = self.options.pop("execution_health", None) or current_health()
         self._pinned_context_issued = False
         # Fixed by the parent before the child inherits this channel. A child
         # cannot choose a different purpose in initialize or reserve payloads.
@@ -332,7 +334,16 @@ class RequestAuthority:
                             "error": code if code in allowed else "PROXY_UNAVAILABLE",
                         }
                         if code == "SCHEDULER_DATABASE_BUSY" and getattr(exc, "retryable", False) is True:
-                            response["retryable"] = True
+                            try:
+                                retry_until = self._recovery_deadline(request, claim_read=getattr(exc, "retry_phase", None) == "execution_claim")
+                            except Exception:
+                                response["error"] = "PROXY_UNAVAILABLE"
+                            else:
+                                response["retryable"] = True
+                                if getattr(exc, "retry_phase", None) == "execution_claim":
+                                    response["retry_phase"] = "execution_claim"
+                                if retry_until is not None:
+                                    response["retry_until"] = retry_until
                     data = (
                         json.dumps(response, allow_nan=False, separators=(",", ":"))
                         + "\n"
@@ -344,6 +355,48 @@ class RequestAuthority:
             pass
         finally:
             self.close()
+
+    def _recovery_deadline(self, request, *, claim_read=False):
+        """Bound this wait by confirmed leases, without changing their TTL."""
+        now = time.time()
+        deadlines = []
+        health = getattr(self, "execution_health", None)
+        if health is not None:
+            health.check()
+            deadlines.append(now + max(0, health.deadline - time.monotonic()))
+        ack = getattr(self.session, "_lease_ack", None)
+        if self.snapshot.managed:
+            if isinstance(ack, dict):
+                deadlines.append(ack["expires_at"])
+            elif not claim_read:
+                return None
+            # Before initialize no route work has occurred. Only a confirmed
+            # execution window may bound retry of that preceding ownership read.
+        if self.snapshot.expires_at is not None:
+            deadlines.append(self.snapshot.expires_at)
+        operation, payload = request["operation"], request["payload"]
+        if operation == "consume":
+            matches = [result["grant_expires_at"] for _, result in self.cache.values()
+                       if isinstance(result, dict) and result.get("grant") == payload.get("grant")
+                       and "grant_expires_at" in result]
+            if not matches:
+                return None
+            deadlines.extend(matches)
+        if operation == "renew_request":
+            matches = [grant["expires_at"] for grant in self.media_grants.values()
+                       if grant["consumed"] and not grant["released"]
+                       and grant["tokens"] == payload.get("scope_tokens")
+                       and "expires_at" in grant]
+            if not matches:
+                return None
+            # Conservative wait bound only: expiry never frees a live process's capacity.
+            deadlines.extend(matches)
+        if not deadlines:
+            return None
+        if any(type(value) not in (int, float) or not math.isfinite(value)
+               for value in deadlines) or min(deadlines) <= now:
+            raise RuntimeError("PROXY_UNAVAILABLE")
+        return min(deadlines)
 
     def _dispatch(self, frame):
         if (
@@ -376,6 +429,34 @@ class RequestAuthority:
             raise RuntimeError("PROXY_REVISION_MISMATCH")
         self.sequence = frame["sequence"]
         operation, payload = frame["operation"], frame["payload"]
+        # Loss stops new work, not cleanup or recording already incurred usage.
+        health = getattr(self, "execution_health", None)
+        if health is not None and operation not in {
+            "release", "close_pinned_context", "fail", "cooldown",
+            "trial_finish_media", "trial_media_timeout", "trial_media_bytes",
+        }:
+            # One bounded read, before opening any route/request transaction.
+            # Retries belong to the RPC protocol, never this serial owner thread.
+            health.check()
+            if time.monotonic() < getattr(self, "_claim_retry_after", 0):
+                error = RuntimeError("SCHEDULER_DATABASE_BUSY")
+                error.retryable = True
+                error.retry_phase = "execution_claim"
+                raise error
+            try:
+                health.checkpoint_once(timeout=.2)
+            except sqlite3.Error as exc:
+                if getattr(exc, "execution_claim_read_closed", False):
+                    exc.reservation_step = "claim_read"
+                    exc.reservation_rolled_back = True
+                try:
+                    self._retry_database_error(exc, operation=operation, stage="execution_claim",
+                        retries=0, started=time.monotonic(), deadline=frame["deadline"])
+                except RuntimeError as busy:
+                    if getattr(busy, "retryable", False):
+                        self._claim_retry_after = time.monotonic() + _DATABASE_RETRY_PAUSE
+                        busy.retry_phase = "execution_claim"
+                    raise
         if self.allowed_operations is not None and (
             operation not in self.allowed_operations
             or operation == "reserve" and payload.get("operation") not in _LOGIN_REQUEST_KINDS
@@ -460,6 +541,22 @@ class RequestAuthority:
                 safety_fence=session._safety_fence(), authority=request, clock=time.time,
             )
         except sqlite3.Error as exc:
+            if (getattr(exc, "reservation_step", None) == "commit"
+                    and not getattr(exc, "reservation_rolled_back", False)):
+                # Read this exact committed decision, never re-reserve after an
+                # unknown write. A missing/unreadable result remains unknown.
+                from contextlib import closing
+                from tools.authority_ledger import lookup
+                try:
+                    with closing(sqlite3.connect(Path(self.snapshot.scheduler_db_path).resolve().as_uri()
+                                                 + "?mode=ro", uri=True, timeout=.2)) as reader:
+                        result = lookup(reader, request)
+                    if (result is not None and result.get("grant_expires_at", 0) > time.time()):
+                        self._check_validation_lifetime(deadline)
+                        session._validate_browser_safety()
+                        return result
+                except (sqlite3.Error, ValueError, KeyError, TypeError):
+                    pass
             self._retry_database_error(exc, operation="reserve", stage=stage,
                                        retries=0, started=started, deadline=deadline)
 
@@ -472,7 +569,7 @@ class RequestAuthority:
         rolled_back = getattr(exc, "reservation_rolled_back", False) is True
         retry = busy and rolled_back and deadline > time.time()
         step = getattr(exc, "reservation_step", "unclassified")
-        if step not in {"attach", "begin", "body", "commit", "rollback", "health_read", "ticket_read", "auth_read"}:
+        if step not in {"attach", "begin", "body", "commit", "rollback", "health_read", "ticket_read", "auth_read", "claim_read"}:
             step = "unclassified"
         name = getattr(exc, "sqlite_errorname", "unknown")
         if not isinstance(name, str) or not re.fullmatch(r"SQLITE_[A-Z0-9_]{1,64}", name):
@@ -505,6 +602,9 @@ class RequestAuthority:
         return None
 
     def _check_validation_lifetime(self, deadline):
+        health = getattr(self, "execution_health", None)
+        if health is not None:
+            health.check()
         if self.closed.is_set() or not self._alive():
             raise RuntimeError("PROXY_UNAVAILABLE")
         if time.time() >= deadline:
@@ -623,6 +723,7 @@ class RequestAuthority:
                 if payload['operation'] == 'media' and result['scope_tokens']:
                     self.media_grants[result['grant']] = {
                         'tokens': dict(result['scope_tokens']), 'consumed': False, 'released': False,
+                        'expires_at': result['grant_expires_at'] - 5 + payload['lease_seconds'],
                     }
             return result
         if operation == "consume":
@@ -664,8 +765,10 @@ class RequestAuthority:
             session.check_stop()
             session._validate_browser_safety()
             from tools.persistent_request_gate import renew_scope_tokens
-            return renew_scope_tokens(self.snapshot.scheduler_db_path,tokens,
+            result = renew_scope_tokens(self.snapshot.scheduler_db_path,tokens,
                 pid=self.pid,start_identity=self.start_identity,safety_fence=session._safety_fence())
+            matched['expires_at'] = result['expires_at']
+            return result
         if operation == "release":
             tokens = payload["scope_tokens"]
             if not isinstance(tokens, dict) or any(
@@ -790,13 +893,17 @@ def parent_authority_renew_ticket(bundle, prior):
     if current["lease_version"] != prior["lease_version"]:
         raise RuntimeError("PROXY_REVISION_MISMATCH")
     try:
-        return bundle.route_operation_store.renew(
+        renewed = bundle.route_operation_store.renew(
             secrets.token_hex(16),
             route_operation_id=bundle.snapshot.operation_id,
             owner_id=bundle.owner_id,
             lease_version=prior["lease_version"],
             authority_retry=True,
         )
+        # Includes a committed command recovered after an unknown write result.
+        # Confirmation never revives an owner whose authorization changed.
+        require_route_renewal(bundle, authority_retry=True)
+        return renewed
     except ValueError:
         # A concurrent caller may have won the same CAS. Return only the already
         # committed newer ticket, never mint another lease or extend it twice.

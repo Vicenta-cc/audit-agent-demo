@@ -64,7 +64,7 @@ def create_run(creation, auth, owner, key, account):
     )
 
 
-def account_pool():
+def account_pool(db_path):
     from backend.audit_agent.crawler_account_store import CrawlerAccountStore
 
     # Healthy, private fixture accounts implement the scheduler's current
@@ -89,6 +89,7 @@ def account_pool():
                 )
 
     return SimpleNamespace(
+        db_path=CrawlerAccountStore(db_path.parent / 'fixture-accounts.sqlite3').db_path,
         list=listed,
         available_accounts=listed,
         # Cached synthetic exit: the scheduler dry check never probes it.
@@ -141,7 +142,7 @@ def test_two_users_have_overlapping_crawler_processes_and_cancel_is_scoped(
     class Execution(FakeExecutionAdapter):
         def __init__(self):
             super().__init__()
-            self.crawler_account_store = account_pool()
+            self.crawler_account_store = account_pool(creation.db_path)
 
         def run_pipeline(self, job_id, configuration):
             account = selected_account()
@@ -209,7 +210,7 @@ def test_busy_account_queues_without_consuming_execution_or_refunding(stack):
     creation, auth, (a, _) = stack
     run = create_run(creation, auth, a, "busy", "account-a")
     execution = FakeExecutionAdapter()
-    execution.crawler_account_store = account_pool()
+    execution.crawler_account_store = account_pool(creation.db_path)
     worker = worker_for(creation, execution)
     # Raw handle models another process; not reentrant in this context.
     handle = acquire_account_handle("dy", "account-a")
@@ -299,7 +300,7 @@ def test_capacity_queue_is_separate_from_account_availability(stack, monkeypatch
     creation, auth, (a, _) = stack
     run = create_run(creation, auth, a, "capacity", "account-a")
     execution = FakeExecutionAdapter()
-    execution.crawler_account_store = account_pool()
+    execution.crawler_account_store = account_pool(creation.db_path)
     worker = worker_for(creation, execution)
     worker.execution_capacity = 1
     with capacity_lease("execution", 1) as locked:
@@ -439,7 +440,7 @@ def test_queued_task_loses_permission_without_borrowing_another_users_account(st
             "DELETE FROM crawler_account_owners WHERE owner_user_id=?", (a,)
         )
     execution = FakeExecutionAdapter()
-    execution.crawler_account_store = account_pool()
+    execution.crawler_account_store = account_pool(creation.db_path)
     worker = worker_for(creation, execution)
     assert worker.run_once() is None
     assert execution.pipeline_calls == 0

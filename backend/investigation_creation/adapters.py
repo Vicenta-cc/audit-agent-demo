@@ -689,9 +689,79 @@ class AuditPipelineExecutionAdapter:
         if self.job_store.get(job_id) is not None:
             self.job_store.update(job_id, status="failed", error=message)
 
+    def collection_recovery_summary(self, run: InvestigationRun):
+        """Verified, read-only completion evidence; no account or platform work."""
+        from pathlib import Path
+        from .execution_health import current_health
+        from backend.task_admission.execution import current_execution, assert_collection_task
+        from backend.audit_agent.collection_recovery_store import CollectionRecoveryStore
+        from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
+        from backend.audit_agent.collection_recovery_reporting import read_recovery_summary
+        store = self.creation_store
+        row = store.admission.for_task(run.id) if store.admission.enabled else None
+        payload = json.loads(row['payload_json']) if row else {}
+        protocol = payload.get('collection_recovery_protocol')
+        if type(protocol) is not int or protocol not in {1, 2}:
+            return None
+        health, execution = current_health(), current_execution()
+        if (health is None or execution is None or health.run_id != run.id
+                or health.claim_token != run.claim_token or execution[1:] != (run.id, run.claim_token)
+                or Path(health.store.db_path).resolve() != Path(store.db_path).resolve()
+                or Path(execution[0].db_path).resolve() != Path(store.db_path).resolve()):
+            raise RecoveryDeferred('recovery_summary_authority_mismatch')
+        health.checkpoint()
+        assert_collection_task(run.job_id, execution)
+        try:
+            verified = self.verify_run_job(run)
+            if (row['kind'] != 'investigation' or row['owner_id'] != run.owner_principal
+                    or payload.get('platform') != 'dy'
+                    or payload.get('crawl_mode') != 'search'
+                    or (protocol == 2) != bool(verified.get('geographic_plan'))
+                    or verified.get('platform') != 'dy' or verified.get('crawl_mode') != 'search'):
+                raise ValueError('recovery protocol and frozen Job differ')
+            recovery = CollectionRecoveryStore(store.db_path, run.id, run.claim_token,
+                local_health_check=health.check)
+            def validate_state(state):
+                contract = state['works']['geographic-contract' if protocol == 2 else 'ordinary-contract']['descriptor']['contract']
+                if protocol == 1:
+                    if (contract['budget_plan'] != state['plan']
+                            or contract['terms'] != list(dict.fromkeys(word.strip() for word in verified['keyword'].split(',') if word.strip()))
+                            or contract['per_keyword'] != max(1, int(verified.get('max_notes') or 1))):
+                        raise ValueError('ordinary recovery contract differs from frozen Job')
+                else:
+                    binding = verified['_verified_geographic_binding']
+                    if contract['config_hash'] != binding['config_hash'] or contract['p2_digest'] != binding['p2_digest']:
+                        raise ValueError('geographic recovery contract differs from frozen Run')
+            def check_summary_authority():
+                health.checkpoint()
+                assert_collection_task(run.job_id, execution)
+                health.check()
+            return read_recovery_summary(recovery, self.job_store,
+                binding=verified['_verified_geographic_binding'] if protocol == 2 else None,
+                check=check_summary_authority,
+                health=health, validate_state=validate_state,
+                busy_root=Path(settings.outputs_dir).expanduser().resolve() / run.job_id / 'crawler'
+                    / ('geographic_recovery' if protocol == 2 else 'ordinary_recovery') / 'reads')
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+            raise RecoveryDeferred('recovery_summary_reconciliation_required') from error
+
+    def refresh_collection_recovery_summary(self, run: InvestigationRun) -> None:
+        summary = self.collection_recovery_summary(run)
+        if summary is not None:
+            # JobStore's FencedConnection acquires the claim fence at commit.
+            try:
+                self.job_store.update(run.job_id, collection_recovery=summary)
+            except sqlite3.Error as error:
+                from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
+                # The next completion attempt reads durable sources again before
+                # deciding whether the idempotent projection needs publication.
+                raise RecoveryDeferred('recovery_summary_publication_unknown') from error
+
     def run_pipeline(self, job_id: str, configuration: dict[str, Any]) -> None:
         request = SimpleNamespace(**configuration)
         pipeline = self.pipeline_factory(job_id=job_id)
+        from .execution_health import current_health
+        pipeline._execution_health = current_health()
         if configuration.get("_authoritative_m3_contract") is True:
             store = getattr(self, "creation_store", None)
             if store is None:
@@ -703,6 +773,7 @@ class AuditPipelineExecutionAdapter:
             # The pipeline invokes this at consumption, and receives a detached copy
             # of the exact Job/revision records validated against the frozen Run.
             pipeline._m3_snapshot_validator = lambda: self.verify_run_job(run)
+            pipeline._collection_recovery_summary_reader = lambda: self.collection_recovery_summary(run)
             if run.confirmed_configuration.get("schema_version") == "investigation-run-config-v5":
                 from .errors import LeaseLostError
                 pipeline._m3_snapshot_validator = lambda: self.verify_run_job(store.get_run_for_job(job_id))
@@ -714,19 +785,24 @@ class AuditPipelineExecutionAdapter:
                 pipeline._geographic_lease_fence = geographic_lease_fence
                 from .geographic_runtime import hold_geographic_claim
                 pipeline._geographic_lease_guard = lambda: hold_geographic_claim(store, run.id, claim_token)
-        action = configuration.get("_resume_action")
-        if action:
-            job = self.job_store.get(job_id)
-            if job is None:
-                raise ValueError("Resume Job missing")
-            if action == "resume_crawl":
-                epoch = int((job.get("control") or {}).get("crawl_epoch") or 0)
-                pipeline.run(request, epoch)
+        from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
+        try:
+            action = configuration.get("_resume_action")
+            if action:
+                job = self.job_store.get(job_id)
+                if job is None:
+                    raise ValueError("Resume Job missing")
+                if action == "resume_crawl":
+                    epoch = int((job.get("control") or {}).get("crawl_epoch") or 0)
+                    pipeline.run(request, epoch)
+                else:
+                    pipeline.resume_pending_analysis(int(configuration.get("analyze_limit") or 0),
+                        int(configuration.get("analysis_batch_size") or 5), preserve_control=True)
             else:
-                pipeline.resume_pending_analysis(int(configuration.get("analyze_limit") or 0),
-                    int(configuration.get("analysis_batch_size") or 5), preserve_control=True)
-        else:
-            pipeline.run(request)
+                pipeline.run(request)
+        except RecoveryDeferred as exc:
+            exc.recovery_runner = getattr(pipeline, "_collection_recovery_runner", None)
+            raise
 
     def get_job_state(self, job_id: str) -> dict[str, Any] | None:
         job = self.job_store.get(job_id)
@@ -806,18 +882,33 @@ class AuditPipelineExecutionAdapter:
             raise ValueError("M3 execution exceeds this backend's analysis limit")
         if not 1 <= int(configuration.get("max_concurrency") or 0) <= max(1, settings.crawler_max_concurrency):
             raise ValueError("M3 execution exceeds the concurrency limit")
+        # Only the server-owned protocol and current task authority may defer
+        # account availability to the on-demand pool. Provider/config checks stay.
+        recovery = False
+        from backend.task_admission.execution import current_execution, assert_collection_task
+        execution = current_execution()
+        if execution and job_id:
+            row = execution[0].for_task(execution[1])
+            payload = json.loads(row["payload_json"]) if row else {}
+            protocol = payload.get("collection_recovery_protocol")
+            recovery = bool(row and row["job_id"] == job_id and row["kind"] == "investigation"
+                and type(protocol) is int and protocol in {1, 2}
+                and (protocol == 2) == bool(payload.get("geographic_plan"))
+                and payload.get("platform") == "dy" and payload.get("crawl_mode") == "search")
+            if recovery:
+                assert_collection_task(job_id, execution)
         account_id = str(configuration.get("crawler_account_id") or "").strip()
         if job_id:
             job = self.job_store.get(job_id) or {}
             runtime_account = (job.get("control") or {}).get("execution_account") or {}
             account_id = str(runtime_account.get("id") or account_id).strip()
-        if not account_id:
+        if not recovery and not account_id:
             raise CrawlerAccountAuthenticationRequiredError(
                 "抖音采集服务当前不可用，请稍后重试。"
             )
         # The frozen account is provenance, not an execution capability flag.
         # M3 and ordinary Jobs both enter the same current eligible pool.
-        if not self.crawler_account_store.available_accounts(
+        if not recovery and not self.crawler_account_store.available_accounts(
             str(configuration.get("platform") or "")
         ):
             raise CrawlerAccountAuthenticationRequiredError(

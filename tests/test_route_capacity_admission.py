@@ -115,7 +115,7 @@ def test_actual_exit_capacity_still_caps_larger_proxy_resource(capacity, monkeyp
         assert editable
 
 
-def test_boolean_capacity_reason_excludes_edit_account_and_cleanup_failures(capacity, monkeypatch):
+def test_boolean_capacity_reason_excludes_edit_account_and_cleanup_failures(capacity):
     def bundle(account):
         return resources.ExecutionLeaseBundle('job', 'owner', account, SimpleNamespace(proxy_id='p'))
     first, second = bundle('a'), bundle('b')
@@ -128,16 +128,26 @@ def test_boolean_capacity_reason_excludes_edit_account_and_cleanup_failures(capa
         assert account_owner.acquire()
         assert not second.acquire()
         assert second.capacity_wait_reason == ''
-    def fail_cleanup():
-        raise RuntimeError('drain_failed')
-    original_close = second._close_handles
-    monkeypatch.setattr(second, '_close_handles', fail_cleanup)
-    with pytest.raises(RuntimeError, match='drain_failed'):
-        second.acquire()
-    assert second.capacity_wait_reason == ''
-    monkeypatch.setattr(second, '_close_handles', original_close)
-    second.close()
+    # A failed capacity claim has no registered resource cleanup yet. Exercise
+    # drain failure only after a successful claim with a real closer.
     first.close()
+    assert second.acquire()
+    stopped = False
+    def fail_cleanup():
+        if not stopped:
+            raise RuntimeError('drain_failed')
+    second.add_closer(fail_cleanup)
+    with pytest.raises(RuntimeError, match='drain_failed'):
+        second.close()
+    assert second.capacity_wait_reason == '' and second.pass_fds
+    competitor = bundle('b')
+    competitor.snapshot = None
+    assert not competitor.acquire()  # Failed drain still protects the account.
+    stopped = True
+    second.close()
+    assert not second.pass_fds
+    with closing(competitor):
+        assert competitor.acquire()
     third = bundle('c')
     with resources.proxy_edit_lease('p') as editable:
         assert editable

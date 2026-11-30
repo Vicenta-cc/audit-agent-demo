@@ -58,13 +58,77 @@ def assert_execution(job_id, execution=None):
         store.validate_user(db, row["owner_id"], row.get("resource_account_id") or "")
 
 
+def assert_collection_task(job_id, execution=None):
+    """Check task/user authority separately from a replaceable collection account.
+
+    Only the on-demand collector uses this boundary. Its caller must additionally
+    validate the actual account under its lease and at each Route request. Legacy
+    assert_execution retains its original primary-account check.
+    """
+    from contextlib import closing
+    from .store import AdmissionError
+    execution = execution or current_execution()
+    if execution is None:
+        raise AdmissionError('采集任务必须通过统一准入。', code='EXECUTION_FENCED')
+    store, task_id, token = execution
+    with closing(store.connect(timeout=.2)) as db:
+        db.execute('BEGIN')
+        row = db.execute('SELECT * FROM task_admissions WHERE task_id=?', (task_id,)).fetchone()
+        if (row is None or row['job_id'] != job_id or not token or row['execution_token'] != token
+                or row['state'] != 'RESERVED' or row['decision'] != 'OPEN'):
+            raise AdmissionError('任务已结束或执行权失效。', code='EXECUTION_FENCED')
+        store.validate_user(db, row['owner_id'])
+        return dict(row)
+
+
 def launch_crawler(command, **kwargs):
     """Persist uncertainty BEFORE spawn; only synchronous no-child failure retracts it."""
     import subprocess
 
+    from backend.audit_agent.crawler_read_operation import current_read_operation
+    from backend.audit_agent.account_operation_guard import current_protected_account_binding
+    from .store import AdmissionError
+    read_operation = current_read_operation()
     execution = current_execution()
     first = False
-    if execution:
+    if read_operation:
+        import fcntl
+        import os
+        from .resources import _held, account_lock_path
+        binding = current_protected_account_binding()
+        if execution is None or binding is None:
+            raise AdmissionError("受保护的采集操作缺失。", code="EXECUTION_FENCED")
+        store, task_id, token = execution
+        from backend.investigation_creation.execution_health import current_health
+        health = current_health()
+        if (health is None or Path(health.store.db_path).resolve() != store.db_path
+                or health.run_id != task_id or health.claim_token != token):
+            raise AdmissionError("任务执行租约不匹配。", code="EXECUTION_FENCED")
+        health.checkpoint()
+        database, intent = binding
+        identity = read_operation.identity
+        if (identity.account_id != intent["account_id"]
+                or identity.operation_token != intent["operation_token"]
+                or database != store.account_db):
+            raise AdmissionError("采集操作身份不匹配。", code="EXECUTION_FENCED")
+        row = assert_collection_task(intent["job_id"], execution)
+        if row["owner_id"] != intent["owner_id"]:
+            raise AdmissionError("采集操作归属不匹配。", code="EXECUTION_FENCED")
+        path = account_lock_path("dy", identity.account_id).resolve()
+        handle = next((h for key, h in _held.get() if key == path and not h.closed), None)
+        try:
+            if handle is None:
+                raise ValueError("account FD missing")
+            actual, wanted = os.fstat(handle.fileno()), path.stat()
+            if (actual.st_dev, actual.st_ino) != (wanted.st_dev, wanted.st_ino):
+                raise ValueError("account FD mismatch")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, ValueError) as exc:
+            raise AdmissionError("采集账号锁失效。", code="EXECUTION_FENCED") from exc
+        first = store.collection_launch(task_id, token, account_id=identity.account_id,
+                                        operation_identity=intent, account_db=database)
+        health.check()
+    elif execution:
         store, task_id, token = execution
         first = store.collection_launch(task_id, token)
     try:

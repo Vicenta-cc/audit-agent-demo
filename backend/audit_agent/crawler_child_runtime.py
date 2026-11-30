@@ -163,6 +163,7 @@ def authority_for(bundle, **options):
         else None,
         **options,
         "interactive_channel": getattr(bundle, "interactive_login", False),
+        "execution_health": getattr(bundle, "execution_health", None),
     }
     handle = open_authority(
         bundle.snapshot,
