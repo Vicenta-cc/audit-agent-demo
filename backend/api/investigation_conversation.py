@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 import sqlite3
 
 from fastapi import APIRouter, Depends, Header, Query, Request, HTTPException
@@ -31,6 +31,7 @@ from backend.api.investigation import (
 from backend.api.investigation_creation import (
     _raise_public_error as _raise_creation_error,
 )
+from backend.investigation.contracts import MonitoredInvestigationTarget
 from backend.investigation_creation.errors import InvestigationCreationError
 from backend.investigation_creation.principal import (
     LocalPrincipalProvider,
@@ -52,6 +53,7 @@ class CreateInvestigationWorkspaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     workspace_key: str = Field(default="", max_length=200)
+    monitored_user_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class ReportSourceRequest(BaseModel):
@@ -89,6 +91,7 @@ def create_investigation_conversation_router(
     report_executor: Any | None = None,
     report_store: Any | None = None,
     bind_report_session_owner: bool = False,
+    visible_monitored_user: Callable[[str, Principal], dict | None] | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["investigation-creation-conversation"])
     provide_principal = principal_provider or LocalPrincipalProvider()
@@ -144,9 +147,20 @@ def create_investigation_conversation_router(
         principal: Principal = Depends(provide_principal),
     ) -> InvestigationWorkspaceSessionResponse:
         try:
-            session = service.create_session(
-                principal=principal, workspace_key=request.workspace_key
-            )
+            if request.monitored_user_id is None:
+                session = service.create_session(principal=principal, workspace_key=request.workspace_key)
+            else:
+                if request.workspace_key.strip():
+                    raise HTTPException(422, detail="从重点用户发起调查时请创建独立工作区。")
+                account = visible_monitored_user(request.monitored_user_id, principal) if visible_monitored_user else None
+                if not account:
+                    raise HTTPException(404, detail="找不到该重点用户。")
+                # JobStore returns a canonical Douyin homepage derived from the stored identity.
+                if account["platform"] != "dy" or not account["profile_url"]:
+                    raise HTTPException(422, detail="该重点用户缺少可用于调查的抖音主页。")
+                target = MonitoredInvestigationTarget(id=account["id"], display_name=account["display_name"],
+                                                      profile_url=account["profile_url"])
+                session = service.create_session(principal=principal, monitored_target=target)
             return _workspace_response(session)
         except Exception as exc:
             _raise_public_error(exc)
@@ -499,6 +513,7 @@ def create_investigation_conversation_router(
 def _workspace_response(session: Any) -> InvestigationWorkspaceSessionResponse:
     return InvestigationWorkspaceSessionResponse(
         workspace_session_id=session.id,
+        monitored_target=session.monitored_target,
         status=session.status,
         created_at=session.created_at,
         updated_at=session.updated_at,

@@ -39,7 +39,8 @@ def test_analysis_resume_after_real_process_death_refreshes_durable_evidence(set
     pid = os.fork()
     if pid == 0:
         try:
-            test_full_run_marked_admission_uses_recovery_factory_without_preleasing(s, tmp_path, monkeypatch, 'select')
+            test_full_run_marked_admission_uses_recovery_factory_without_preleasing(
+                s, tmp_path, monkeypatch, 'select', verification=False)
         except BaseException:
             traceback.print_exc()
             os._exit(1)

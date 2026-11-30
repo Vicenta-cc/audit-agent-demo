@@ -1,0 +1,53 @@
+.focus-link-dialog {
+  width: min(490px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  margin: auto;
+  border: 1px solid #d7e0ee;
+  border-radius: 12px;
+  color: #172338;
+  background: white;
+  box-shadow: 0 16px 64px #0f172a30;
+}
+.focus-link-dialog::backdrop { background: #17233855; }
+.focus-link-heading, .focus-link-actions, .focus-link-input-label, .focus-link-notice, .focus-link-notice p {
+  display: flex;
+  align-items: center;
+}
+.focus-link-heading { padding: 16px 20px; gap: 8px; border-bottom: 1px solid #e2e8f0; color: #2563eb; }
+.focus-link-heading h2 { flex: 1; margin: 0; color: #172338; font-size: 17px; }
+.focus-link-icon { display: grid; place-items: center; border: 0; background: none; color: #64748b; padding: 5px; }
+.focus-link-fields { padding: 18px 20px; font-size: 14px; }
+.focus-link-info {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 9px 10px;
+  margin: 0 0 20px;
+  padding: 13px;
+  border-radius: 7px;
+  background: #f6f8fb;
+  line-height: 1.55;
+}
+.focus-link-info dt, .focus-link-info small, #focus-link-help { color: #64748b; }
+.focus-link-info dd { margin: 0; overflow-wrap: anywhere; }
+.focus-link-info small { margin-left: 4px; }
+.focus-link-input-label { justify-content: space-between; margin-bottom: 6px; font-weight: 600; }
+.focus-link-dialog textarea, .focus-link-dialog select {
+  min-width: 0; width: 100%; padding: 8px 10px; font: inherit;
+  border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #172338;
+}
+.focus-link-dialog textarea { display: block; resize: vertical; line-height: 1.5; }
+.focus-link-dialog textarea:focus, .focus-link-dialog select:focus { outline: 2px solid #a7bfff; outline-offset: 1px; }
+#focus-link-help { margin: 6px 0 14px; font-size: 12px; }
+.focus-link-existing { display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 12px; }
+.focus-link-actions { justify-content: flex-end; gap: 8px; border-top: 1px solid #e2e8f0; padding: 12px 20px; }
+.focus-link-error { color: #b42318; }
+.focus-link-notice {
+  position: fixed; z-index: 1500; bottom: 22px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: calc(100vw - 28px); padding: 12px 14px; gap: 12px;
+  border: 1px solid #bbdccb; border-radius: 9px; background: #fff; color: #18794e; box-shadow: 0 8px 32px #17233824;
+}
+.focus-link-notice div { min-width: 0; max-width: 380px; font-size: 13px; color: #172338; }
+.focus-link-notice p { margin: 5px 0 0; gap: 5px; color: #586a81; }
+.focus-link-notice p span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.focus-link-notice svg, .focus-link-notice button { flex-shrink: 0; }

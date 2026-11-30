@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.audit_agent.config import settings
+from backend.audit_agent.creator_url import douyin_sec_uid, douyin_author_profile_url
 from backend.audit_agent.job_store import JobStore
 
 
@@ -84,18 +85,14 @@ def backfill_related_account_profiles(
                 missing += 1
                 continue
             before = tuple(str(row[k] or "").strip() for k in ("public_douyin_id", "sec_uid", "profile_url"))
-            source_sec = str(comment.get("sec_uid") or "").strip()
-            if source_sec and before[1] and source_sec != before[1]:
+            source_sec = douyin_sec_uid(comment.get("sec_uid"))
+            stored_sec = douyin_sec_uid(before[1])
+            if source_sec and stored_sec and source_sec != stored_sec:
                 conflicts += 1
                 continue
             public_id = JobStore._public_douyin_id(comment, "dy") or before[0]
-            sec_uid = source_sec or before[1]
-            source_profile = JobStore._first_text(
-                *(comment.get(k) for k in ("profile_url", "homepage_url", "homepage", "user_url", "url"))
-            )
-            profile_url = (JobStore._douyin_profile_url(sec_uid)
-                           or JobStore._verified_douyin_profile_url(source_profile)
-                           or JobStore._verified_douyin_profile_url(before[2]))
+            sec_uid = source_sec or stored_sec
+            profile_url = douyin_author_profile_url({**comment, "sec_uid": sec_uid}, before[2])
             after = (public_id, sec_uid, profile_url)
             if after != before:
                 updates.append((*after, row["id"]))

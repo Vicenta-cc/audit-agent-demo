@@ -1,0 +1,103 @@
+.focus-folder-sidebar .focus-folder-views {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  margin-top: 12px;
+  border-radius: var(--radius-medium);
+  background: #f1f5f9;
+}
+
+.focus-folder-views button {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 2px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.focus-folder-views button[aria-pressed="true"] {
+  background: var(--color-surface);
+  color: var(--color-primary);
+  box-shadow: 0 1px 3px #0f172a12;
+}
+
+.focus-folder-tree .focus-folder-heading {
+  display: grid;
+  grid-template-columns: 13px 17px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 39px;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: var(--radius-medium);
+  background: transparent;
+  color: var(--color-text-secondary);
+  text-align: left;
+}
+
+.focus-folder-heading:hover {
+  background: #f8fafc;
+}
+
+.focus-folder-icon {
+  color: var(--color-primary);
+}
+
+.focus-folder-label strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--color-text-primary);
+}
+
+.focus-folder-label small {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.focus-folder-count {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.focus-folder-members {
+  padding-left: 8px;
+  margin: 2px 0 6px 10px;
+  border-left: 1px solid var(--color-border);
+}
+
+.focus-folder-members .account-list-item {
+  padding-inline: 6px;
+  gap: 6px;
+}
+
+.focus-folder-full-title {
+  margin: 0 4px 6px 39px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.focus-folder-full-title summary {
+  cursor: pointer;
+  color: var(--color-primary);
+}
+
+.focus-folder-full-title p {
+  margin: 5px 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}

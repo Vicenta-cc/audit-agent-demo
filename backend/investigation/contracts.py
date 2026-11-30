@@ -289,7 +289,14 @@ class GroundingIssue(StrictModel):
     message: str = Field(min_length=1, max_length=1000)
 
 
+class MonitoredInvestigationTarget(StrictModel):
+    id: str
+    display_name: str
+    profile_url: str
+
+
 class InvestigationSession(StrictModel):
+    monitored_target: MonitoredInvestigationTarget | None = None
     id: str
     scope_type: Literal["report", "creation"] = "report"
     owner_principal: str = Field(default="", exclude=True)

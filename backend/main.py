@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -46,7 +47,7 @@ from .audit_agent.runtime_boundary import runtime_data_directory_error
 from .audit_agent.crawler_adapter import SUPPORTED_PLATFORMS, MediaCrawlerAdapter
 from .audit_agent.evidence_groups import build_evidence_groups
 from .audit_agent.ingestion import AuditResultStore, IngestionStore
-from .audit_agent.job_store import job_store
+from .audit_agent.job_store import JobStore, job_store
 from .audit_agent.job_state import (
     RECOVERABLE_CRAWL_FAILURE_CODES,
     available_job_actions,
@@ -624,6 +625,9 @@ app.include_router(
         report_executor=investigation_turn_executor,
         report_store=report_store,
         bind_report_session_owner=_authz_enabled(),
+        visible_monitored_user=lambda account_id, principal: job_store.get_monitored_user(
+            account_id, owner_user_id=None if not _authz_enabled() or principal.is_admin else principal.id
+        ),
     )
 )
 
@@ -867,6 +871,7 @@ class CrawlerAccountUpdateRequest(BaseModel):
 
 
 class CommentUserRelationRequest(BaseModel):
+    topic_title: str | None = None
     relation_context: dict = Field(default_factory=dict)
 
 
@@ -1291,13 +1296,7 @@ def enrich_job(job: dict) -> dict:
     control = enriched.get("control") or {}
     stats = ingestion_store.stats_for_task(enriched["id"])
     status = str(enriched.get("status") or "")
-    if not enriched.get("display_name"):
-        if enriched.get("input_type") == "local_video":
-            enriched["display_name"] = enriched.get("input_filename") or enriched.get("keyword") or enriched["id"]
-        elif enriched.get("crawl_mode") == "creator":
-            enriched["display_name"] = enriched.get("creator_url") or enriched.get("creator_id") or enriched["id"]
-        else:
-            enriched["display_name"] = enriched.get("keyword") or enriched.get("lexicon_category") or enriched["id"]
+    enriched["display_name"] = JobStore.display_title(enriched)
 
     persisted_crawl_status = str(enriched.get("crawl_status") or "")
     persisted_analysis_status = str(enriched.get("analysis_status") or "")
@@ -2306,6 +2305,17 @@ def list_monitored_users(principal: Principal = Depends(principal_provider)):
     return {"items": job_store.list_monitored_users(owner_user_id=owner)}
 
 
+@app.get("/api/monitored-user-folders")
+def list_monitored_user_folders(source_job_id: str = "", principal: Principal = Depends(principal_provider)):
+    owner, grants = _job_list_scope(principal)
+    if source_job_id:
+        _require_job(source_job_id, principal)
+    return job_store.list_monitored_user_folders(
+        owner=principal.id if source_job_id else owner, principal_id=principal.id,
+        job_owner=owner, granted_jobs=grants, source_job_id=source_job_id,
+    )
+
+
 @app.get("/api/comment-risk-users", response_model=CommentRiskUserListResponse)
 def list_comment_risk_users(principal: Principal = Depends(principal_provider)):
     owner, grants = _job_list_scope(principal)
@@ -2338,20 +2348,21 @@ def create_comment_user_relation(
     principal: Principal = Depends(principal_provider),
 ):
     relation_context = normalize_relation_context(request.relation_context)
-    parent_result = relation_context_parent_result(relation_context)
-    if not parent_result:
-        raise HTTPException(status_code=404, detail="Parent audit result not found")
-    _require_result(int(parent_result.get("id") or 0), principal)
+    if not relation_context:
+        raise HTTPException(status_code=400, detail="relation_context is required")
+    parent_result = _require_result(relation_context["parent_audit_result_id"], principal)
     try:
         relation = job_store.upsert_comment_user_relation(
             analysis_job_id="",
             relation_context=relation_context,
             parent_audit_result=parent_result,
             owner_user_id=principal.id,
+            topic_title=request.topic_title,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"relation": relation}
+    folder = relation.pop("folder")
+    return {"relation": relation, "folder": folder, "monitored_user_id": relation["monitored_user_id"]}
 
 
 def _policy_resources_visible(policy: dict, principal: Principal) -> bool:
@@ -3661,8 +3672,24 @@ def list_audit_results(
     sort: str = "latest",
     compact: bool = False,
     principal: Principal = Depends(principal_provider),
+    monitored_user_id: str | None = None,
+    as_of: datetime | None = None,
 ):
     owner, grants = _job_list_scope(principal)
+    if monitored_user_id is not None:
+        account = job_store.get_monitored_user(monitored_user_id, owner_user_id=owner)
+        if account is None:
+            raise HTTPException(status_code=404, detail="Monitored user not found")
+        if job_id or after_id or decision or risk_level or author_key or keyword or sort != "latest":
+            raise HTTPException(status_code=422, detail="Incompatible monitored risk filters")
+        if as_of is not None:
+            earliest = datetime.min.replace(tzinfo=timezone.utc) + timedelta(days=365)
+            if as_of.tzinfo is None or not earliest <= as_of <= datetime.now(timezone.utc):
+                raise HTTPException(status_code=422, detail="Invalid monitored risk window end")
+        return audit_result_store.list_monitored_risk_outputs(
+            account, owner_user_id=owner, granted_job_ids=grants,
+            offset=max(0, offset), limit=limit, as_of=as_of,
+        )
     return audit_result_store.list_results(
         job_id,
         after_id=max(0, after_id),

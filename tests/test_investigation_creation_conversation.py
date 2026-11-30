@@ -221,7 +221,7 @@ class ScriptedCreationHermesAgent:
 def creation_stack(tmp_path: Path) -> dict:
     resource_db = tmp_path / "resources.sqlite3"
     principals = MutablePrincipalProvider()
-    JobStore(resource_db)
+    jobs = JobStore(resource_db)
     lexicons = LexiconStore(resource_db)
     policies = AuditPolicyStore(resource_db)
     rulesets = RuleSetService(RuleSetStore(resource_db))
@@ -297,11 +297,15 @@ def creation_stack(tmp_path: Path) -> dict:
             report_service=report_service,
             report_executor=report_executor,
             report_store=report_store,
+            visible_monitored_user=lambda account_id, principal: jobs.get_monitored_user(
+                account_id, owner_user_id=None if principal.is_admin else principal.id
+            ),
         )
     )
     client = TestClient(app)
     yield {
         "principals": principals,
+        "jobs": jobs,
         "resource_db": resource_db,
         "creation_store": creation_store,
         "app_service": app_service,
@@ -571,10 +575,12 @@ def _create_completed_turn(
     *,
     workspace_key: str = "workspace-1",
     content: str = "帮我调查世界杯期间的博彩引流",
+    monitored_user_id: str | None = None,
 ) -> dict:
     client = stack["client"]
     workspace = client.post(
-        "/api/investigation-workspaces", json={"workspace_key": workspace_key}
+        "/api/investigation-workspaces",
+        json={"monitored_user_id": monitored_user_id} if monitored_user_id else {"workspace_key": workspace_key},
     )
     assert workspace.status_code == 201
     workspace_id = workspace.json()["workspace_session_id"]
@@ -3494,3 +3500,114 @@ def test_creation_business_mentions_still_reach_conversation_agent(creation_stac
     assert executed["result"].status == "completed"
     assert executed["result"].answer != PRODUCT_IDENTITY_REPLY
     assert len(executed["agent"].conversation_histories) == 1
+
+
+def test_monitored_target_new_workspace_is_authorized_and_stored(creation_stack: dict) -> None:
+    jobs = creation_stack["jobs"]
+    account = jobs.upsert_monitored_user_from_audit_result(
+        {"platform": "dy", "author": {"nickname": "测试账号", "sec_uid": "test-author"}},
+        owner_user_id="principal-a",
+    )
+    missing_profile = jobs.upsert_monitored_user_from_audit_result(
+        {"platform": "dy", "author": {"short_user_id": "public-id"}}, owner_user_id="principal-a"
+    )
+    client = creation_stack["client"]
+    url = "/api/investigation-workspaces"
+    principal = creation_stack["principals"]
+    principal.current = Principal("principal-b")
+    assert client.post(url, json={"monitored_user_id": account["id"]}).status_code == 404
+    principal.current = Principal("principal-a")
+    for body, status in [
+        ({"monitored_user_id": "missing"}, 404),
+        ({"monitored_user_id": account["id"], "profile_url": "https://example.com"}, 422),
+        ({"monitored_user_id": account["id"], "workspace_key": "reused"}, 422),
+        ({"monitored_user_id": missing_profile["id"]}, 422),
+    ]:
+        assert client.post(url, json=body).status_code == status
+    assert client.get(url).json()["items"] == []
+    assert client.post(url, json={}).json()["monitored_target"] is None
+    first = client.post(url, json={"monitored_user_id": account["id"]})
+    assert first.status_code == 201, first.text
+    ws_id = first.json()["workspace_session_id"]
+    target = {"id": account["id"], "display_name": "测试账号", "profile_url": "https://www.douyin.com/user/test-author"}
+    assert first.json()["monitored_target"] == target
+    reopened = InvestigationStore(creation_stack["conversation"].store.db_path)
+    assert reopened.get_session(ws_id).monitored_target.model_dump() == target
+    assert client.get(f"{url}/{ws_id}/state").json()["workspace"]["monitored_target"] == target
+    second = client.post(url, json={"monitored_user_id": account["id"]})
+    assert second.json()["workspace_session_id"] != ws_id
+    assert _run_count(creation_stack["creation_store"]) == 0
+    principal.current = Principal("principal-b")
+    assert client.get(f"{url}/{ws_id}/state").status_code == 404
+
+
+@pytest.mark.parametrize("placeholder", ["undefined", " NULL ", "None", "0"])
+def test_monitored_workspace_resolves_legacy_placeholder_profile(creation_stack, placeholder):
+    jobs = creation_stack["jobs"]
+    client = creation_stack["client"]
+    endpoint = "/api/investigation-workspaces"
+    homepage = "https://www.douyin.com/user/actual-account"
+    author = {"sec_uid": placeholder, "user_unique_id": "public-handle",
+              "profile_url": "https://www.douyin.com/user/undefined",
+              "homepage_url": homepage + "?from_tab_name=main"}
+    account = jobs.upsert_monitored_user_from_audit_result(
+        {"id": 51, "platform": "dy", "author": author}, owner_user_id="principal-a",
+    )
+    # Old writers persisted a URL derived from the placeholder, even when the
+    # unmodified author snapshot contained the actual homepage.
+    with jobs._connect() as conn:
+        conn.execute("UPDATE monitored_users SET profile_url=? WHERE id=?",
+                     ("https://www.douyin.com/user/undefined", account["id"]))
+    response = client.post(endpoint, json={"monitored_user_id": account["id"]})
+    assert response.status_code == 201, response.text
+    assert response.json()["monitored_target"]["profile_url"] == homepage
+    del author["homepage_url"]
+    with jobs._connect() as conn:
+        conn.execute("UPDATE monitored_users SET author_json=? WHERE id=?",
+                     (json.dumps(author), account["id"]))
+    assert client.post(endpoint, json={"monitored_user_id": account["id"]}).status_code == 422
+    assert len(client.get(endpoint).json()["items"]) == 1
+
+
+@pytest.mark.parametrize("requested_creator", ["test-creator", "different-creator"])
+def test_monitored_target_first_turn_confirms_creator_run(creation_stack: dict, requested_creator: str) -> None:
+    account = creation_stack["jobs"].upsert_monitored_user_from_audit_result(
+        {"platform": "dy", "author": {"nickname": "示例", "sec_uid": "test-creator"}},
+        owner_user_id="principal-a",
+    )
+    creator_url = f"https://www.douyin.com/user/{requested_creator}"
+    message = f"请调查这个账号近期的内容 {creator_url}"
+    result = _create_completed_turn(creation_stack, monitored_user_id=account["id"], content=message)
+    client = creation_stack["client"]
+    messages = client.get(f"/api/investigation-workspaces/{result['workspace_id']}/messages").json()
+    assert [item["content"] for item in messages if item["role"] == "user"] == [message]
+    artifact = result["terminal"]["artifact"]
+    target = {"mode": "creator", "creator_url": creator_url}
+    assert artifact["draft"]["configuration"]["investigation"] == target
+    assert _run_count(creation_stack["creation_store"]) == 0
+    confirmed = client.post(
+        f"/api/investigation-drafts/{artifact['draft_id']}/confirm-and-queue",
+        headers={"Idempotency-Key": "confirm-monitored-target"},
+        json={"expected_revision": artifact["draft_revision"], "confirmed": True},
+    )
+    assert confirmed.status_code == 202, confirmed.text
+    run = creation_stack["creation_store"].get_run(confirmed.json()["run_id"], principal="principal-a")
+    assert run.confirmed_configuration["creator_url"] == target["creator_url"]
+    assert run.confirmed_configuration["mode"] == "creator"
+    assert _job_count(creation_stack["resource_db"]) == 0
+
+
+def test_monitored_target_replaced_by_keywords_creates_search_draft(creation_stack: dict) -> None:
+    account = creation_stack["jobs"].upsert_monitored_user_from_audit_result(
+        {"platform": "dy", "author": {"nickname": "示例", "sec_uid": "test-creator"}},
+        owner_user_id="principal-a",
+    )
+    message = "帮我调查世界杯期间的博彩引流"
+    result = _create_completed_turn(creation_stack, monitored_user_id=account["id"], content=message)
+    messages = creation_stack["client"].get(
+        f"/api/investigation-workspaces/{result['workspace_id']}/messages"
+    ).json()
+    assert [item["content"] for item in messages if item["role"] == "user"] == [message]
+    investigation = result["terminal"]["artifact"]["draft"]["configuration"]["investigation"]
+    assert investigation["mode"] == "search"
+    assert "creator_url" not in investigation

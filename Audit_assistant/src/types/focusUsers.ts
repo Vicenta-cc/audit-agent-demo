@@ -77,7 +77,7 @@ export interface MonitoredAccount {
   id: string;
   sourceJobId: string;
   sourceAuditResultId: number | null;
-  riskDataLoaded: boolean;
+  isDemo?: boolean;
   updatedAt: string;
   name: string;
   platform: FocusUserPlatform;

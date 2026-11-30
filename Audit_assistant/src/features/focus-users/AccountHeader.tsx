@@ -1,40 +1,38 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   ClipboardCopy,
   Clock3,
   ExternalLink,
   Loader2,
-  MoreHorizontal,
+  UserSearch,
   RefreshCw,
-  Slash,
   UsersRound,
   AlertTriangle
 } from "lucide-react";
 import { PlatformIcon } from "../../components/common/PlatformIcon";
-import { ConfirmDialog } from "../../components/feedback/ConfirmDialog";
 import type { MonitoredAccount } from "../../types/focusUsers";
 import { AccountAvatar } from "./AccountAvatar";
 
 interface AccountHeaderProps {
   account: MonitoredAccount;
+  riskReady: boolean;
   isRefetching: boolean;
   onCopyId: (succeeded: boolean) => void;
   onRefetch: () => void;
-  onCancelWatch: () => void;
-  onTaskView: () => void;
-  onMenuAction: (label: string) => void;
+  onInvestigate: (account: MonitoredAccount) => Promise<void>;
 }
 
 export function AccountHeader({
   account,
+  riskReady,
   isRefetching,
   onCopyId,
   onRefetch,
-  onCancelWatch,
-  onMenuAction
+  onInvestigate
 }: AccountHeaderProps) {
-  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
-  const [isMoreOpen, setIsMoreOpen] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [openError, setOpenError] = useState("");
+  const openingRef = useRef(false);
   const isDouyin = account.platform === "抖音";
   const profileUrl = isDouyin ? account.profileUrl : "";
 
@@ -51,9 +49,23 @@ export function AccountHeader({
     }
   };
 
-  const handleConfirmCancel = () => {
-    setIsConfirmOpen(false);
-    onCancelWatch();
+  const startInvestigation = async () => {
+    if (openingRef.current) return;
+    if (!profileUrl) {
+      setOpenError(isDouyin ? "当前账号缺少可用的抖音主页链接，无法发起调查。" : "当前仅支持从抖音账号主页发起调查。");
+      return;
+    }
+    openingRef.current = true;
+    setOpening(true);
+    setOpenError("");
+    try {
+      await onInvestigate(account);
+    } catch (error) {
+      setOpenError(error instanceof Error && error.message ? error.message : "新调查创建失败，请重试。");
+    } finally {
+      openingRef.current = false;
+      setOpening(false);
+    }
   };
 
   return (
@@ -99,94 +111,25 @@ export function AccountHeader({
             <span>刷新数据</span>
           </button>
 
-          <div className="dropdown-wrap" style={{ position: "relative" }}>
-            <button
-              className="mt-button mt-button-secondary mt-button-small btn-compressed"
-              type="button"
-              aria-label="更多操作"
-              aria-expanded={isMoreOpen}
-              onClick={() => setIsMoreOpen((value) => !value)}
-            >
-              <MoreHorizontal size={15} />
-              <span>更多操作</span>
-            </button>
-
-            {isMoreOpen ? (
-              <div
-                className="dropdown-menu"
-                style={{
-                  position: "absolute",
-                  right: 0,
-                  top: "100%",
-                  marginTop: "4px",
-                  background: "#ffffff",
-                  border: "1px solid var(--color-border)",
-                  borderRadius: "var(--radius-medium)",
-                  boxShadow: "var(--shadow-card)",
-                  zIndex: 50,
-                  padding: "4px",
-                  minWidth: "130px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "2px"
-                }}
-              >
-                <button
-                  type="button"
-                  style={{
-                    padding: "6px 10px",
-                    fontSize: "13px",
-                    border: "none",
-                    background: "transparent",
-                    textAlign: "left",
-                    cursor: "pointer",
-                    color: "var(--color-danger)",
-                    borderRadius: "4px",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px"
-                  }}
-                  onClick={() => {
-                    setIsMoreOpen(false);
-                    setIsConfirmOpen(true);
-                  }}
-                >
-                  <Slash size={13} />
-                  <span>取消持续观察</span>
-                </button>
-                {["查看账号快照", "导出监控摘要", "暂停提醒"].map((label) => (
-                  <button
-                    key={label}
-                    type="button"
-                    style={{
-                      padding: "6px 10px",
-                      fontSize: "13px",
-                      border: "none",
-                      background: "transparent",
-                      textAlign: "left",
-                      cursor: "pointer",
-                      color: "#334155",
-                      borderRadius: "4px"
-                    }}
-                    onClick={() => {
-                      setIsMoreOpen(false);
-                      onMenuAction(label);
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
+          <button
+            className="mt-button mt-button-primary mt-button-small btn-compressed"
+            type="button"
+            onClick={startInvestigation}
+            disabled={opening}
+            aria-busy={opening}
+          >
+            {opening ? <Loader2 className="spin" size={15} /> : <UserSearch size={15} />}
+            <span>{opening ? "正在创建调查…" : "调查该重点用户"}</span>
+          </button>
         </div>
       </div>
+      {openError && <p role="alert" className="card-heading-helper">{openError}</p>}
 
       <div className="account-summary-metrics">
         <div className="acc-metric-item">
           <AlertTriangle size={15} style={{ color: "var(--color-warning)" }} />
           <span className="acc-metric-label">近期风险产出：</span>
-          <strong className="acc-metric-val">{account.metrics.recentRiskCount} 条</strong>
+          <strong className="acc-metric-val">{riskReady ? `${account.metrics.recentRiskCount} 条` : "—"}</strong>
           <span className="acc-metric-sub">({account.metrics.riskRangeLabel})</span>
         </div>
 
@@ -204,14 +147,6 @@ export function AccountHeader({
         </div>
       </div>
 
-      <ConfirmDialog
-        open={isConfirmOpen}
-        title="取消持续观察"
-        description={`确认停止对「${account.name}」的持续观察？历史产出和关联记录会保留。`}
-        confirmText="确认取消"
-        onCancel={() => setIsConfirmOpen(false)}
-        onConfirm={handleConfirmCancel}
-      />
     </section>
   );
 }

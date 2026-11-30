@@ -181,10 +181,10 @@ export function fetchAuditResultDetail(resultId: number | string, jobId?: string
   return apiRequest<AuditResultDetail>(withQuery(`/api/audit-results/${encodeURIComponent(String(resultId))}`, { job_id: jobId }));
 }
 
-export function linkCommentUserRelation(relationContext: Record<string, unknown>) {
-  return apiRequest<{ relation: Record<string, unknown> }>("/api/monitored-users/comment-relation", {
+export function linkCommentUserRelation(relationContext: Record<string, unknown>, topicTitle: string) {
+  return apiRequest<{ relation: Record<string, unknown>; folder: { id: string; title: string }; monitored_user_id: string }>("/api/monitored-users/comment-relation", {
     method: "POST",
-    body: JSON.stringify({ relation_context: relationContext })
+    body: JSON.stringify({ relation_context: relationContext, topic_title: topicTitle })
   });
 }
 

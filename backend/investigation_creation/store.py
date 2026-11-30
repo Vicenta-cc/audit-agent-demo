@@ -1909,6 +1909,8 @@ class InvestigationCreationStore:
                     'wait_budget_exhausted', 'execution_budget_exhausted', 'launch_budget_exhausted',
                     'request_budget_exhausted', 'recovery_summary_reconciliation_required',
                     'geographic_summary_reconciliation_required', 'recovery_summary_publication_unknown')}
+                if action == 'finish_collection' and row['status'] == 'INTERRUPTED':
+                    allowed.add('collection_recovery_platform_verification_required')
             analysis_completion = (action in {"resume_analysis", "backfill_analysis"}
                 and row["status"] == "AUDIT_COMPLETED" and not row["report_version_id"])
             if not analysis_completion and (row["status"] not in {"INTERRUPTED", "FAILED"} or row["error_code"] not in allowed):

@@ -272,3 +272,63 @@ def test_metadata_resume_does_not_reopen_or_block_on_paused_collection(control_s
     assert control['crawl_stop_requested'] is True and control['crawl_epoch'] == 7
     if action == 'finish_collection':
         assert control['collection_finalized'] is True
+
+
+def test_finish_after_platform_verification_publishes_existing_results(control_stack, monkeypatch):
+    from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
+    from backend.audit_agent.job_state import available_job_actions
+
+    s = control_stack
+    def verification_required(job_id, cfg):
+        s.jobs.update(job_id, status='running', crawl_status='running')
+        raise RecoveryDeferred('platform_verification_required')
+
+    s.execution.run_pipeline = verification_required
+    s.api('resume_crawl', key='before-verification')
+    interrupted = s.worker.run_once()
+    assert interrupted.error_code == 'collection_recovery_platform_verification_required'
+    assert available_job_actions(s.jobs.get(s.job), s.stats)['finish_collection']
+    with pytest.raises(HTTPException) as blocked:
+        s.api('resume_crawl', key='after-verification')
+    assert blocked.value.status_code == 409
+
+    s.api('finish_collection')
+    s.api('finish_collection')
+    def finish_analysis(job_id, cfg):
+        assert cfg['_resume_action'] == 'finish_collection'
+        assert s.jobs.get(job_id)['control']['collection_finalized']
+        s.jobs.update(job_id, status='completed', analysis_status='completed', crawl_status='stopped')
+        if s.protocol == 2:
+            s.jobs.update_control(job_id, geographic_selection=dict(
+                unfinished_queries=['uncollected'], reasons=['paused'], reserved=0,
+                collected=2, handed_off=2, collected_not_delivered=0))
+        s.stats.update(completed_analysis_count=2, pending_analysis_count=0, queued_analysis_count=0)
+
+    get_job_state = s.execution.get_job_state
+    s.execution.get_job_state = lambda job_id: dict(get_job_state(job_id), audit_results=[
+        dict(content_key=key, decision='pass', risk_level='none') for key in ('offline-1', 'offline-2')])
+    s.execution.run_pipeline = finish_analysis
+    monkeypatch.setattr(s.execution, 'refresh_collection_recovery_summary', lambda run: None, raising=False)
+    published = s.worker.run_once()
+    assert published.status == RunStatus.PUBLISHED, published.error_code
+    assert published.report_version_id and s.worker.report_adapter.generate_calls == 1
+    assert s.jobs.get(s.job)['crawl_status'] == 'stopped'
+
+
+def test_deferred_finish_never_switches_to_crawling(control_stack):
+    from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
+
+    s = control_stack
+
+    def deferred_summary(job_id, cfg):
+        assert cfg['_resume_action'] == 'finish_collection'
+        error = RecoveryDeferred('recovery_summary_reconciliation_required')
+        error.recovery_runner = SimpleNamespace(wait_for_resume=lambda reason: pytest.fail(reason))
+        raise error
+
+    s.execution.run_pipeline = deferred_summary
+    s.api('finish_collection')
+    result = s.worker.run_once()
+    assert result.error_code == 'collection_recovery_recovery_summary_reconciliation_required'
+    assert s.jobs.get(s.job)['control']['collection_finalized']
+    assert s.worker.report_adapter.generate_calls == 0

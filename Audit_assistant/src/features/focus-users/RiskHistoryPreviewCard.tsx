@@ -5,6 +5,7 @@ import type { RiskLevel, RiskOutput } from "../../types/focusUsers";
 
 interface RiskHistoryPreviewCardProps {
   risks: RiskOutput[];
+  totalCount?: number;
   variant?: "preview" | "full";
   onViewAll?: () => void;
   onOpenRisk: (risk: RiskOutput) => void;
@@ -19,17 +20,18 @@ const riskTone: Record<RiskLevel, { label: string; tone: "red" | "orange" | "blu
 
 export function RiskHistoryPreviewCard({
   risks,
+  totalCount = risks.length,
   variant = "preview",
   onViewAll,
   onOpenRisk
 }: RiskHistoryPreviewCardProps) {
-  const visibleRisks = variant === "preview" ? risks.slice(0, 4) : risks;
+  const visibleRisks = variant === "preview" ? risks.slice(0, 3) : risks;
   return (
     <article className={`dashboard-card history-card${variant === "full" ? " is-full" : ""}`}>
       <div className="card-heading">
         <div>
           <h2>{variant === "full" ? "风险产出" : "历史产出记录预览"}</h2>
-          {variant === "full" ? <p className="card-heading-helper">共 {risks.length} 条真实风险审核结果</p> : null}
+          <p className="card-heading-helper">近 365 天共 {totalCount} 条风险产出</p>
         </div>
         {variant === "preview" && onViewAll ? (
           <button className="text-link" type="button" onClick={onViewAll}>
@@ -63,7 +65,7 @@ export function RiskHistoryPreviewCard({
           ))}
         </div>
       ) : (
-        <EmptyState title="暂无历史产出记录" description="该账号当前没有可展示的历史风险产出" />
+        <EmptyState title="近 365 天暂无风险产出记录" />
       )}
     </article>
   );

@@ -305,7 +305,7 @@ class InvestigationWorker:
                 return
             except RecoveryDeferred as exc:
                 runner = getattr(exc, "recovery_runner", None)
-                if not recovery or runner is None:
+                if runner is None or configuration.get('_resume_action') == 'finish_collection':
                     raise
                 # This call owns the durable cumulative wait ledger. It only
                 # returns after reconciliation permits replacement work; final
@@ -535,7 +535,9 @@ class InvestigationWorker:
                 error_code="analysis_pending", error_message="采集已完成，仍有待分析内容，可继续分析。")
         if snapshot.execution.geographic_plan is not None:
             from backend.audit_agent.geographic_status import classify_geographic_status
-            classification = classify_geographic_status((state.get("control") or {}).get("geographic_selection"))
+            control = state.get("control") or {}
+            classification = classify_geographic_status(
+                control.get("geographic_selection"), collection_finalized=control.get("collection_finalized") is True)
             if classification['status'] == 'incomplete':
                 return self.store.mark_interrupted(run.id, run.claim_token,
                     error_code=classification['reason'], error_message="地域采集或交付尚未完成，需核对执行记录。")
@@ -866,7 +868,9 @@ class InvestigationWorker:
             return "job_result_missing", "Job state is unavailable before completion."
         if snapshot.execution.geographic_plan is not None:
             from backend.audit_agent.geographic_status import geographic_completion_failure
-            geographic_failure = geographic_completion_failure((state.get("control") or {}).get("geographic_selection"))
+            control = state.get("control") or {}
+            geographic_failure = geographic_completion_failure(
+                control.get("geographic_selection"), collection_finalized=control.get("collection_finalized") is True)
             if geographic_failure:
                 return geographic_failure
         stats = dict(state.get("task_stats") or {})

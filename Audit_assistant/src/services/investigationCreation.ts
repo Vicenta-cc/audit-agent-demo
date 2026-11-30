@@ -40,10 +40,10 @@ export async function listInvestigationWorkspaces() {
   return items;
 }
 
-export function createInvestigationWorkspace(workspaceKey: string) {
+export function createInvestigationWorkspace(workspaceKey: string, monitoredUserId?: string) {
   return apiRequest<InvestigationWorkspaceSession>("/api/investigation-workspaces", {
     method: "POST",
-    body: JSON.stringify({ workspace_key: workspaceKey })
+    body: JSON.stringify({ workspace_key: workspaceKey, monitored_user_id: monitoredUserId })
   });
 }
 

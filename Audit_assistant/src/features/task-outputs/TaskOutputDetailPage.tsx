@@ -31,13 +31,13 @@ import { DropdownMenu } from "../../components/common/DropdownMenu";
 import { IconButton } from "../../components/common/IconButton";
 import { ErrorState } from "../../components/feedback/ErrorState";
 import { LoadingState } from "../../components/feedback/LoadingState";
+import { CommentLinkDialog, CommentLinkNotice, type CommentLinkDraft, type SavedCommentLink } from "../focus-users/CommentLinkDialog";
 import { Toast } from "../../components/feedback/Toast";
 import {
   fetchAuditResultDetail,
   fetchAuditResults,
   fetchJob,
   getPlatformLabel,
-  linkCommentUserRelation,
   mapJobsToMonitorTasks
 } from "../../services/jobs";
 import type {
@@ -119,6 +119,9 @@ export function TaskOutputDetailPage() {
   const [activeEvidenceType, setActiveEvidenceType] = useState<EvidenceType>("text");
   const [contentDialogOpen, setContentDialogOpen] = useState(false);
   const [commentsDrawerOpen, setCommentsDrawerOpen] = useState(false);
+  const [linkDraft, setLinkDraft] = useState<CommentLinkDraft | null>(null);
+  const [savedLink, setSavedLink] = useState<SavedCommentLink | null>(null);
+  useEffect(() => { setLinkDraft(null); setSavedLink(null); }, [taskId, outputId, reportVersion, postRef]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [pendingSeek, setPendingSeek] = useState<number | null>(null);
   const [toast, setToast] = useState<{ message: string; tone?: "success" | "info" } | null>(null);
@@ -164,6 +167,12 @@ export function TaskOutputDetailPage() {
     const timer = window.setTimeout(() => setToast(null), 2200);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (detail && location.hash === "#comments") {
+      document.getElementById("comments")?.scrollIntoView({ block: "center" });
+    }
+  }, [detail, location.hash]);
 
   const item = useMemo(() => (detail ? mapAuditResultToTaskOutput(detail.audit_result) : null), [detail]);
   const groups = useMemo(() => normalizeEvidenceGroups(detail), [detail]);
@@ -277,12 +286,8 @@ export function TaskOutputDetailPage() {
       setToast({ message: "历史报告中的账号可在报告问答中继续查询", tone: "info" });
       return;
     }
-    try {
-      await linkCommentUserRelation(buildCommentRelationContext(result, comment));
-      setToast({ message: "已关联评论用户", tone: "success" });
-    } catch (err) {
-      setToast({ message: err instanceof Error ? err.message : "关联失败", tone: "info" });
-    }
+    setSavedLink(null);
+    setLinkDraft({ context: buildCommentRelationContext(result, comment), accountName: item.author, commentName: comment.name });
   };
 
   const handleAnalyzeCommentUser = (comment: DetailComment) => {
@@ -643,7 +648,7 @@ export function TaskOutputDetailPage() {
         </div>
       ) : null}
 
-      <section className="detail-comments-section" aria-label="逐条评论审核">
+      <section id="comments" className="detail-comments-section" aria-label="逐条评论审核">
         <header className="detail-comments-header">
           <div>
             <h2>逐条评论审核</h2>
@@ -717,6 +722,9 @@ export function TaskOutputDetailPage() {
         />
       ) : null}
 
+      {linkDraft && <CommentLinkDialog key={linkDraft.context.source_comment_id} draft={linkDraft} onCancel={() => setLinkDraft(null)}
+        onSaved={(saved) => { setLinkDraft(null); setCommentsDrawerOpen(false); setSavedLink(saved); }} />}
+      {savedLink && <CommentLinkNotice saved={savedLink} onClose={() => setSavedLink(null)} />}
       {toast ? <Toast message={toast.message} tone={toast.tone} /> : null}
     </main>
   );

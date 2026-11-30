@@ -3,7 +3,7 @@ import { SearchX } from "lucide-react";
 
 interface EmptyStateProps {
   title: string;
-  description: string;
+  description?: string;
   children?: ReactNode;
 }
 
@@ -14,7 +14,7 @@ export function EmptyState({ title, description, children }: EmptyStateProps) {
         <SearchX size={34} />
       </div>
       <h3>{title}</h3>
-      <p>{description}</p>
+      {description && <p>{description}</p>}
       {children ? <div className="empty-state-actions">{children}</div> : null}
     </div>
   );

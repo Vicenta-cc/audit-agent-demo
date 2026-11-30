@@ -12,6 +12,7 @@ from backend.investigation_creation.public_projection import (
     PublicInvestigationDraft,
     PublicInvestigationRunProjection,
 )
+from backend.investigation.contracts import MonitoredInvestigationTarget
 from backend.investigation.public_stream import (
     PublicActivityPayload,
     PublicAnswerDeltaPayload,
@@ -120,6 +121,7 @@ class InvestigationSessionResponse(PublicApiModel):
 
 
 class InvestigationWorkspaceSessionResponse(PublicApiModel):
+    monitored_target: MonitoredInvestigationTarget | None = None
     workspace_session_id: str
     status: Literal["active", "closed"]
     created_at: str

@@ -7,11 +7,11 @@ import threading
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote, urlparse
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import Callable
 
 from .config import settings
+from .creator_url import account_identity_text, douyin_author_profile_url, douyin_numeric_user_id, douyin_sec_uid
 
 
 DEFAULT_CONTROL = {
@@ -58,6 +58,10 @@ JSON_OBJECT_FIELDS = {
     "requested_config",
     "effective_config",
 }
+
+# Persisted inputs used to display the same title for a Job and its topic folder.
+JOB_TITLE_COLUMNS = "display_name, input_type, input_filename, crawl_mode, creator_url, creator_id, keyword, lexicon_category"
+
 
 JOB_SUMMARY_COLUMNS = ", ".join((
     "id",
@@ -338,6 +342,43 @@ class JobStore:
             }.items():
                 if column not in related_columns:
                     conn.execute(f"ALTER TABLE suspected_related_accounts ADD COLUMN {column} {definition}")
+            self._init_monitored_topic_sources(conn)
+
+    @staticmethod
+    def _init_monitored_topic_sources(conn: sqlite3.Connection) -> None:
+        # The preceding ownership migration holds a write transaction. Bootstrap
+        # the source ledger once, including only historically attributable jobs.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitored_topic_sources'").fetchone():
+            return
+        conn.execute("""
+            CREATE TABLE monitored_topic_sources (
+                owner_user_id TEXT NOT NULL, monitored_user_id TEXT NOT NULL, title TEXT NOT NULL,
+                source_job_id TEXT NOT NULL, source_job_title TEXT NOT NULL,
+                source_result_id INTEGER NOT NULL, source_comment_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(owner_user_id, monitored_user_id, title, source_job_id, source_result_id, source_comment_id)
+            )""")
+        conn.execute("""CREATE INDEX idx_monitored_topic_job
+            ON monitored_topic_sources(owner_user_id, source_job_id, updated_at DESC)""")
+        origins = conn.execute(f"""
+            WITH origins(owner, account, job, result, comment, touched) AS (
+                SELECT owner_user_id, id, source_job_id, source_audit_result_id, '', updated_at FROM monitored_users
+                UNION ALL
+                SELECT owner_user_id, monitored_user_id, source_job_id, source_audit_result_id,
+                       source_comment_id, updated_at FROM suspected_related_accounts
+            )
+            SELECT o.*, {JOB_TITLE_COLUMNS} FROM origins o
+            JOIN jobs j ON j.id=o.job AND j.owner_user_id=o.owner
+        """)
+        for source in origins:
+            title = JobStore.display_title(dict(source))
+            conn.execute("""
+                INSERT OR IGNORE INTO monitored_topic_sources
+                (owner_user_id, monitored_user_id, title, source_job_id, source_job_title,
+                 source_result_id, source_comment_id, updated_at)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (source["owner"], source["account"], title, source["job"], title,
+                 source["result"] or 0, source["comment"] or "", source["touched"]))
 
     @staticmethod
     def _migrate_monitored_user_ownership(conn: sqlite3.Connection) -> None:
@@ -870,21 +911,10 @@ class JobStore:
             audit_result.get("author_key"),
             "未知账号",
         )
-        profile_url = self._first_text(
-            author.get("profile_url"),
-            author.get("homepage_url"),
-            author.get("homepage"),
-            author.get("user_url"),
-            author.get("url"),
-        )
-        if platform == "dy":
-            profile_url = (
-                self._douyin_profile_url(author.get("sec_uid"))
-                or self._verified_douyin_profile_url(profile_url)
-            )
-        raw_identity = self._first_text(
-            author.get("sec_uid"),
-            author.get("user_id"),
+        profile_url = self.author_profile_url(platform, author)
+        raw_identity = account_identity_text(
+            douyin_sec_uid(author.get("sec_uid")) if platform == "dy" else author.get("sec_uid"),
+            douyin_numeric_user_id(author.get("user_id")) if platform == "dy" else author.get("user_id"),
             author.get("user_unique_id"),
             author.get("short_user_id"),
         )
@@ -920,6 +950,7 @@ class JobStore:
                 author=author,
                 now=now,
             )
+            self._save_topic_source(conn, owner, monitored_id, source_job_id, result_id, "", None)
             row = conn.execute("SELECT * FROM monitored_users WHERE id = ?", (monitored_id,)).fetchone()
             return self._row_to_monitored_user(conn, row)
 
@@ -930,6 +961,7 @@ class JobStore:
         relation_context: dict,
         parent_audit_result: dict,
         owner_user_id: str = LEGACY_OWNER_ID,
+        topic_title: str | None = None,
     ) -> dict:
         owner = str(owner_user_id or "").strip()
         if not owner:
@@ -950,21 +982,10 @@ class JobStore:
             parent_audit_result.get("author_key"),
             "未知账号",
         )
-        parent_profile_url = self._first_text(
-            author.get("profile_url"),
-            author.get("homepage_url"),
-            author.get("homepage"),
-            author.get("user_url"),
-            author.get("url"),
-        )
-        if parent_platform == "dy":
-            parent_profile_url = (
-                self._douyin_profile_url(author.get("sec_uid"))
-                or self._verified_douyin_profile_url(parent_profile_url)
-            )
-        parent_raw_identity = self._first_text(
-            author.get("sec_uid"),
-            author.get("user_id"),
+        parent_profile_url = self.author_profile_url(parent_platform, author)
+        parent_raw_identity = account_identity_text(
+            douyin_sec_uid(author.get("sec_uid")) if parent_platform == "dy" else author.get("sec_uid"),
+            douyin_numeric_user_id(author.get("user_id")) if parent_platform == "dy" else author.get("user_id"),
             author.get("user_unique_id"),
             author.get("short_user_id"),
         )
@@ -996,27 +1017,15 @@ class JobStore:
             source_comment.get("user_id"),
             "评论者",
         )
-        suspect_sec_uid = self._first_text(source_comment.get("sec_uid"))
+        suspect_sec_uid = (douyin_sec_uid(source_comment.get("sec_uid")) if suspect_platform == "dy"
+                           else account_identity_text(source_comment.get("sec_uid")))
         suspect_public_douyin_id = self._public_douyin_id(source_comment, suspect_platform)
-        suspect_profile_url = ""
-        if suspect_platform == "dy":
-            suspect_profile_url = (
-                self._douyin_profile_url(suspect_sec_uid)
-                or self._verified_douyin_profile_url(
-                    self._first_text(
-                        source_comment.get("profile_url"),
-                        source_comment.get("homepage_url"),
-                        source_comment.get("homepage"),
-                        source_comment.get("user_url"),
-                        source_comment.get("url"),
-                    )
-                )
-            )
-        suspect_raw_identity = self._first_text(
+        suspect_profile_url = self.author_profile_url("dy", source_comment) if suspect_platform == "dy" else ""
+        suspect_raw_identity = account_identity_text(
             suspect_sec_uid,
             source_comment.get("user_unique_id"),
             source_comment.get("short_user_id"),
-            source_comment.get("user_id"),
+            douyin_numeric_user_id(source_comment.get("user_id")) if suspect_platform == "dy" else source_comment.get("user_id"),
         )
         suspect_stable_key = self._stable_account_key(
             platform=suspect_platform,
@@ -1025,11 +1034,13 @@ class JobStore:
             display_name="",
         )
         if not suspect_raw_identity and not suspect_profile_url:
-            suspect_stable_key = f"source-comment:{parent_result_id or 'unknown'}:{comment_id}"
+            if not parent_result_id:
+                raise ValueError("source comment requires a parent audit result ID")
+            suspect_stable_key = f"source-comment:{parent_result_id}:{comment_id}"
         if not suspect_platform or not suspect_stable_key:
             raise ValueError("relation_context has no stable suspect identity")
 
-        parent_job_id = self._first_text(parent_audit_result.get("job_id"), relation_context.get("source_job_id"))
+        parent_job_id = self._first_text(parent_audit_result.get("job_id"))
         source_comment_text = self._first_text(
             source_comment.get("content"),
             source_comment.get("text"),
@@ -1081,7 +1092,104 @@ class JobStore:
             return {
                 "monitored_user_id": monitored_id,
                 "related_account_id": related_id,
+                "folder": self._save_topic_source(conn, owner, monitored_id, parent_job_id,
+                                                  parent_result_id, comment_id, topic_title),
             }
+
+    @staticmethod
+    def _topic_id(owner: str, title: str) -> str:
+        return uuid5(NAMESPACE_URL, json.dumps([owner, title])).hex
+
+    @classmethod
+    def display_title(cls, job: dict) -> str:
+        if job.get("input_type") == "local_video":
+            fields = ("input_filename", "keyword")
+        elif job.get("crawl_mode") == "creator":
+            fields = ("creator_url", "creator_id")
+        else:
+            fields = ("keyword", "lexicon_category")
+        return cls._first_text(job.get("display_name"), *(job.get(field) for field in fields), "未命名任务")
+
+    @staticmethod
+    def _topic_defaults(conn: sqlite3.Connection, owner: str, job_id: str) -> tuple[str, str]:
+        if not job_id:
+            return "", ""
+        job = conn.execute(f"SELECT {JOB_TITLE_COLUMNS} FROM jobs WHERE id=?", (job_id,)).fetchone()
+        task = JobStore.display_title(dict(job)) if job else ""
+        last = conn.execute("""SELECT title FROM monitored_topic_sources
+            WHERE owner_user_id=? AND source_job_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+            (owner, job_id)).fetchone()
+        return task, last["title"] if last else task
+
+    def _save_topic_source(
+        self, conn: sqlite3.Connection, owner: str, account_id: str, job_id: str,
+        result_id: int | None, comment_id: str, requested_title: str | None,
+    ) -> dict[str, str]:
+        task, default = self._topic_defaults(conn, owner, job_id)
+        # Omitting the key reuses the task's last choice. Explicit blank means
+        # use the full task name, including after a previous custom choice.
+        title = default if requested_title is None else (requested_title.strip() or task)
+        if not title:
+            return {"id": "unknown", "title": "来源待确认"}
+        conn.execute("""INSERT INTO monitored_topic_sources
+            (owner_user_id, monitored_user_id, title, source_job_id, source_job_title,
+             source_result_id, source_comment_id, updated_at)
+            VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(owner_user_id, monitored_user_id, title, source_job_id, source_result_id, source_comment_id)
+            DO UPDATE SET updated_at=excluded.updated_at""",
+            (owner, account_id, title, job_id, task, result_id or 0, comment_id, datetime.now().isoformat(timespec="microseconds")))
+        return {"id": self._topic_id(owner, title), "title": title}
+
+    def list_monitored_user_folders(
+        self, *, owner: str | None, principal_id: str, job_owner: str | None,
+        granted_jobs: tuple[str, ...], source_job_id: str = "",
+    ) -> dict:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
+            task, default = self._topic_defaults(conn, principal_id, source_job_id)
+            # Project only sources from jobs still visible to the current principal.
+            rows = conn.execute("""
+                WITH visible AS (
+                    SELECT DISTINCT s.owner_user_id, s.monitored_user_id, s.title,
+                        CASE WHEN json_valid(j.geographic_plan) THEN
+                          CASE WHEN json_extract(j.geographic_plan,'$.validation_origin')='confirmed_run'
+                            AND json_extract(j.geographic_plan,'$.inputs.configuration.relevance_scope_state.status')='resolved'
+                          THEN json_extract(j.geographic_plan,'$.inputs.configuration.relevance_scope_state.target.name') END
+                        END AS region
+                    FROM monitored_topic_sources s JOIN jobs j ON j.id=s.source_job_id
+                    WHERE (? IS NULL OR s.owner_user_id=?) AND
+                          (? IS NULL OR j.owner_user_id=? OR j.id IN (SELECT value FROM json_each(?)))
+                )
+                SELECT m.id, m.owner_user_id, v.title, v.region
+                FROM monitored_users m LEFT JOIN visible v
+                ON v.monitored_user_id=m.id AND v.owner_user_id=m.owner_user_id
+                WHERE (? IS NULL OR m.owner_user_id=?) ORDER BY v.title, m.updated_at DESC, m.id
+            """, (owner, owner, job_owner, job_owner, json.dumps(granted_jobs), owner, owner))
+            folders = {}
+            for row in rows:
+                title = row["title"]
+                key = (row["owner_user_id"], title) if title else ("", "")
+                if key not in folders:
+                    folders[key] = {"id": self._topic_id(*key) if title else "unknown",
+                                    "title": title or "来源待确认", "members": {}, "regions": set()}
+                group = folders[key]
+                group["members"][row["id"]] = None
+                if isinstance(row["region"], str) and row["region"].strip():
+                    group["regions"].add(row["region"].strip())
+            items = [{"id": group["id"], "title": group["title"], "region": "、".join(sorted(group["regions"])),
+                      "members": list(group["members"])} for group in folders.values()]
+            items.sort(key=lambda item: (item["id"] == "unknown", item["title"], item["id"]))
+            return {"items": items, "task_title": task, "default_title": default}
+
+    def get_monitored_user(
+        self, monitored_user_id: str, *, owner_user_id: str | None
+    ) -> dict | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM monitored_users WHERE id = ? AND (? IS NULL OR owner_user_id = ?)",
+                (monitored_user_id, owner_user_id, owner_user_id),
+            ).fetchone()
+            return self._row_to_monitored_user(conn, row) if row else None
 
     def list_monitored_users(
         self, *, owner_user_id: str | None = None
@@ -1098,6 +1206,88 @@ class JobStore:
             ).fetchall()
             return [self._row_to_monitored_user(conn, row) for row in rows]
 
+    def _match_douyin_monitored_user(self, conn, owner, author, profile_url, stable_key, result_id, job_id):
+        numeric_id = douyin_numeric_user_id(author.get("user_id"))
+        profile_id = profile_url.rsplit("/", 1)[-1] if profile_url else ""
+        public_number = douyin_numeric_user_id(self._public_douyin_id(author, "dy"))
+        legacy_key = stable_key
+        if profile_id:
+            stable_key = f"sec_uid:{profile_id}"
+        elif numeric_id:
+            # A public Douyin handle may also consist entirely of digits.
+            stable_key = f"user_id:{numeric_id}"
+        elif public_number and stable_key == f"id:{public_number}":
+            stable_key = f"public_id:{public_number}"
+
+        if result_id and job_id:
+            # The preserved source assignment survives newer observations replacing
+            # monitored_users.source_audit_result_id. Replaying it must keep its folder member.
+            assigned = conn.execute("""
+                SELECT m.* FROM monitored_users m WHERE m.owner_user_id=? AND m.platform='dy'
+                  AND m.id IN (SELECT monitored_user_id FROM monitored_topic_sources
+                               WHERE owner_user_id=? AND source_job_id=? AND source_result_id=?)
+                LIMIT 2
+            """, (owner, owner, job_id, result_id)).fetchall()
+            if len(assigned) == 1:
+                row = assigned[0]
+                previous = self._loads_json(row["author_json"], {})
+                previous = previous if isinstance(previous, dict) else {}
+                prior_profile = douyin_author_profile_url(previous, row["profile_url"])
+                prior_id = douyin_numeric_user_id(previous.get("user_id"))
+                if not (profile_url and prior_profile and profile_url != prior_profile
+                        or numeric_id and prior_id and numeric_id != prior_id):
+                    return row, row["stable_key"]
+
+        candidates = conn.execute("""
+            SELECT * FROM monitored_users
+            WHERE owner_user_id=? AND platform='dy' AND (
+                stable_key IN (?, ?) OR source_audit_result_id=? OR profile_url=NULLIF(?, '')
+                OR CASE WHEN json_valid(author_json) THEN (
+                    TRIM(CAST(json_extract(author_json, '$.user_id') AS TEXT))=NULLIF(?, '')
+                    OR TRIM(json_extract(author_json, '$.sec_uid'))=NULLIF(?, '')
+                ) END
+            )
+            ORDER BY (stable_key=?) DESC, created_at, id
+        """, (owner, stable_key, legacy_key, result_id, profile_url, numeric_id, profile_id, stable_key))
+        exact_source = None
+        exact_key = None
+        numeric_matches = []
+        profiles = {profile_url} if profile_url else set()
+        for row in candidates:
+            previous = self._loads_json(row["author_json"], {})
+            previous = previous if isinstance(previous, dict) else {}
+            known_profile = douyin_author_profile_url(previous, row["profile_url"])
+            known_id = douyin_numeric_user_id(previous.get("user_id"))
+            if profile_url and profile_url == known_profile:
+                return row, stable_key
+            if numeric_id and numeric_id == known_id:
+                numeric_matches.append(row)
+                if known_profile:
+                    profiles.add(known_profile)
+            if profile_url and known_profile and profile_url != known_profile:
+                continue
+            if known_id and numeric_id and known_id != numeric_id:
+                continue
+            if result_id and row["source_audit_result_id"] == result_id:
+                exact_source = row
+            if not numeric_id and (row["stable_key"] == stable_key or (
+                    public_number and row["stable_key"] == legacy_key and not known_id
+                    and self._public_douyin_id(previous, "dy") == public_number)):
+                if exact_key is None:
+                    exact_key = row
+
+        if numeric_id and not profile_url and len(profiles) > 1:
+            if exact_source is not None:
+                return exact_source, exact_source["stable_key"]
+            if not result_id:
+                raise ValueError("ambiguous numeric author identity requires a source result")
+            return None, f"source-result:{result_id}"
+        if exact_source is not None:
+            return exact_source, stable_key
+        if numeric_matches and len(profiles) <= 1:
+            return numeric_matches[0], stable_key
+        return exact_key, stable_key
+
     def _upsert_monitored_user(
         self,
         conn: sqlite3.Connection,
@@ -1113,33 +1303,28 @@ class JobStore:
         author: dict,
         now: str,
     ) -> str:
-        sec_uid = self._first_text(author.get("sec_uid"))
-        if platform == "dy" and sec_uid:
-            stable_key = f"sec_uid:{sec_uid}"
-            # Older releases keyed these rows by source URL or raw ID. Reuse
-            # only a row whose own stored author proves the same identity.
-            row = conn.execute(
-                """
-                SELECT id FROM monitored_users
-                WHERE owner_user_id = ? AND platform = ? AND (
-                    stable_key = ? OR
-                    CASE WHEN json_valid(author_json) THEN json_extract(author_json, '$.sec_uid') END = ?
-                )
-                ORDER BY (stable_key = ?) DESC, created_at, id LIMIT 1
-                """,
-                (owner_user_id, platform, stable_key, sec_uid, stable_key),
-            ).fetchone()
+        if platform == "dy":
+            row, stable_key = self._match_douyin_monitored_user(
+                conn, owner_user_id, author, profile_url, stable_key, source_audit_result_id, source_job_id)
         else:
-            # Releases before official-URL fallback may key this same author
-            # by raw identity. An exact source result belongs to one author.
             row = conn.execute(
-                """SELECT id FROM monitored_users
-                   WHERE owner_user_id = ? AND platform = ?
-                     AND (stable_key = ? OR (? = 'dy' AND source_audit_result_id = ?))
-                   ORDER BY (stable_key = ?) DESC, created_at, id LIMIT 1""",
-                (owner_user_id, platform, stable_key, platform, source_audit_result_id, stable_key),
+                "SELECT * FROM monitored_users WHERE owner_user_id=? AND platform=? AND stable_key=?",
+                (owner_user_id, platform, stable_key),
             ).fetchone()
         if row:
+            if platform == "dy":
+                # A fresh source may omit identifiers verified by an earlier one.
+                previous = self._loads_json(row["author_json"], {})
+                previous = previous if isinstance(previous, dict) else {}
+                author = dict(author)
+                for field, normalize in (("sec_uid", douyin_sec_uid), ("user_id", douyin_numeric_user_id),
+                                         ("user_unique_id", account_identity_text), ("short_user_id", account_identity_text)):
+                    if not normalize(author.get(field)) and normalize(previous.get(field)):
+                        author[field] = previous[field]
+                if not profile_url:
+                    profile_url = douyin_author_profile_url(previous, row["profile_url"])
+                    if profile_url:
+                        stable_key = row["stable_key"]
             monitored_id = row["id"]
             conn.execute(
                 """
@@ -1327,14 +1512,10 @@ class JobStore:
         ).fetchall()
         author = self._loads_json(row["author_json"], {})
         platform = row["platform"]
-        stored_profile_url = row["profile_url"] or ""
-        profile_url = stored_profile_url
-        sec_uid = self._first_text(author.get("sec_uid")) if isinstance(author, dict) else ""
-        if platform == "dy":
-            profile_url = (
-                self._douyin_profile_url(sec_uid)
-                or self._verified_douyin_profile_url(stored_profile_url)
-            )
+        author = author if isinstance(author, dict) else {}
+        sec_uid = (douyin_sec_uid(author.get("sec_uid")) if platform == "dy"
+                   else account_identity_text(author.get("sec_uid")))
+        profile_url = self.author_profile_url(platform, author, row["profile_url"])
         return {
             "id": row["id"],
             "platform": row["platform"],
@@ -1358,13 +1539,11 @@ class JobStore:
     def _row_to_related_account(self, row: sqlite3.Row) -> dict:
         job_status = row["job_status"] or ""
         analysis_status = job_status or row["analysis_status"] or "job_created"
-        sec_uid = row["sec_uid"] or ""
+        sec_uid = account_identity_text(row["sec_uid"])
         profile_url = ""
         if row["platform"] == "dy":
-            profile_url = (
-                self._douyin_profile_url(sec_uid)
-                or self._verified_douyin_profile_url(row["profile_url"] or "")
-            )
+            sec_uid = douyin_sec_uid(sec_uid)
+            profile_url = douyin_author_profile_url({"sec_uid": sec_uid}, row["profile_url"])
         return {
             "id": row["id"],
             "monitored_user_id": row["monitored_user_id"],
@@ -1443,31 +1622,17 @@ class JobStore:
         return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
 
     @staticmethod
-    def _douyin_profile_url(sec_uid: object) -> str:
-        value = str(sec_uid or "").strip()
-        return f"https://www.douyin.com/user/{quote(value, safe='')}" if value else ""
-
-    @staticmethod
-    def _verified_douyin_profile_url(value: object) -> str:
-        try:
-            parsed = urlparse(str(value or "").strip())
-        except ValueError:
-            return ""
-        path = parsed.path.rstrip("/")
-        if (parsed.scheme.lower() != "https" or parsed.netloc.lower() != "www.douyin.com"
-                or not re.fullmatch(r"/user/[A-Za-z0-9_-]+", path)):
-            return ""
-        return f"https://www.douyin.com{path}"
+    def author_profile_url(platform: str, author: dict, stored_url: str | None = None) -> str:
+        if platform == "dy":
+            return douyin_author_profile_url(author, stored_url)
+        fields = ("profile_url", "homepage_url", "homepage", "user_url", "url")
+        return account_identity_text(stored_url, *(author.get(key) for key in fields))
 
     @classmethod
     def _public_douyin_id(cls, identity: dict, platform: str) -> str:
         if cls._normalize_platform_label(platform) != "dy" or not isinstance(identity, dict):
             return ""
-        for key in ("user_unique_id", "short_user_id"):
-            value = cls._first_text(identity.get(key))
-            if value.lower() not in {"", "0", "none", "null", "undefined"}:
-                return value
-        return ""
+        return account_identity_text(identity.get("user_unique_id"), identity.get("short_user_id"))
 
     @classmethod
     def _normalize_platform_label(cls, value: str) -> str:

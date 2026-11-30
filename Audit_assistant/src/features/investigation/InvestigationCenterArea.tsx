@@ -40,6 +40,8 @@ import { creationPendingLabel } from "./creationPendingPresentation";
 import { platformOptionsList } from "../../mocks/investigationMocks";
 
 interface InvestigationCenterAreaProps {
+  initialInputText?: string;
+  onInputTextChange?: (text: string) => void;
   session: InvestigationSession;
   isSendingMessage: boolean;
   sendBlockedReason?: string;
@@ -129,6 +131,8 @@ function getEthnicRelationsFollowUpPlaceholder(session: InvestigationSession) {
 
 export function InvestigationCenterArea({
   session,
+  initialInputText = "",
+  onInputTextChange,
   isSendingMessage,
   sendBlockedReason,
   onSaveRelevanceScope,
@@ -150,8 +154,22 @@ export function InvestigationCenterArea({
   onOpenReportSupport,
   onExamplePromptSelect
 }: InvestigationCenterAreaProps) {
-  const [inputText, setInputText] = useState("");
+  const [inputText, setText] = useState(initialInputText);
+  const inputEdited = useRef(false);
+  const setInputText = (text: string) => {
+    inputEdited.current = true;
+    setText(text);
+    onInputTextChange?.(text);
+  };
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const input = inputRef.current;
+    if (input && initialInputText && !inputEdited.current) {
+      setText(initialInputText);
+      input.focus();
+      input.setSelectionRange(initialInputText.length, initialInputText.length);
+    }
+  }, [initialInputText]);
   const isPublishedReportSession = Boolean(session.reportBinding);
   const showHistoricalPending = shouldShowHistoricalPending(
     isPublishedReportSession,

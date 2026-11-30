@@ -6,6 +6,8 @@ import type { MonitoredAccount, RiskOutput } from "../../types/focusUsers";
 
 interface OverviewTabProps {
   account: MonitoredAccount;
+  riskReady: boolean;
+  historyCount?: number;
   isRefetching: boolean;
   onRefetch: () => void;
   onSwitchTab: (tab: AccountTabKey) => void;
@@ -15,6 +17,8 @@ interface OverviewTabProps {
 
 export function OverviewTab({
   account,
+  riskReady,
+  historyCount,
   isRefetching,
   onRefetch,
   onSwitchTab,
@@ -23,24 +27,22 @@ export function OverviewTab({
 }: OverviewTabProps) {
   return (
     <div className="overview-tab-wrapper">
-      {/* 1. Latest Risk Content */}
-      <LatestRiskCard
+      {riskReady && <LatestRiskCard
         risk={account.latestRisk}
         isRefetching={isRefetching}
         onRefetch={onRefetch}
         onViewHistory={() => onSwitchTab("risks")}
         onOpenDetail={onOpenDetail}
-      />
+      />}
 
       <div className="overview-two-col">
-        {/* 2. Recent Risk Outputs */}
-        <RiskHistoryPreviewCard
-          risks={account.riskOutputs.slice(0, 3)}
+        {riskReady && <RiskHistoryPreviewCard
+          risks={account.riskOutputs}
+          totalCount={historyCount}
           onViewAll={() => onSwitchTab("risks")}
           onOpenRisk={onOpenDetail}
-        />
+        />}
 
-        {/* 3. Related Accounts */}
         <RelatedAccountsCard
           accounts={account.relatedAccounts.slice(0, 2)}
           totalCount={account.relatedAccounts.length}

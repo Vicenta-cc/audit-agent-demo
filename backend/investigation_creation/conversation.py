@@ -24,6 +24,7 @@ from backend.hermes_runtime.product_identity import (
 )
 from backend.investigation.contracts import (
     InvestigationMessage,
+    MonitoredInvestigationTarget,
     InvestigationSession,
     InvestigationTurn,
     TurnResult,
@@ -311,6 +312,7 @@ class FakeCreationHermesAgent:
         *,
         conversation_history: list[dict[str, Any]] | None = None,
         task_id: str,
+        persist_user_message: str | None = None,
         **_: Any,
     ) -> dict[str, Any]:
         principal = self.principal_resolver(self.session_id)
@@ -379,7 +381,7 @@ class FakeCreationHermesAgent:
             final = missing_resource
             messages = [
                 *history,
-                {"role": "user", "content": message},
+                {"role": "user", "content": persist_user_message if persist_user_message is not None else message},
                 self._tool_call(option_call_id, "query_investigation_options", option_args),
                 self._tool_result(option_call_id, "query_investigation_options", options),
                 {"role": "assistant", "content": final},
@@ -504,7 +506,7 @@ class FakeCreationHermesAgent:
         )
         messages = [
             *history,
-            {"role": "user", "content": message},
+            {"role": "user", "content": persist_user_message if persist_user_message is not None else message},
             self._tool_call(option_call_id, "query_investigation_options", option_args),
             self._tool_result(option_call_id, "query_investigation_options", options),
             *(
@@ -728,11 +730,13 @@ class InvestigationCreationConversationService:
                 close()
 
     def create_session(
-        self, *, principal: Principal, workspace_key: str = ""
+        self, *, principal: Principal, workspace_key: str = "",
+        monitored_target: MonitoredInvestigationTarget | None = None,
     ) -> InvestigationSession:
         return self.store.create_creation_session(
             principal=principal.id,
             anchor_key=str(workspace_key or "").strip(),
+            monitored_target=monitored_target,
         )
 
     def _workspace_list_item(self, session, *, principal: Principal):

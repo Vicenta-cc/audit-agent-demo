@@ -16,6 +16,7 @@ from backend.domain.identity import stable_hash
 from backend.investigation.contracts import (
     GroundingValidation,
     InvestigationMessage,
+    MonitoredInvestigationTarget,
     InvestigationSession,
     InvestigationTurn,
     PlannerShadowTrace,
@@ -308,6 +309,8 @@ class InvestigationStore:
                     "PRAGMA table_info(investigation_sessions)"
                 ).fetchall()
             }
+            if "monitored_target_json" not in session_columns:
+                connection.execute("ALTER TABLE investigation_sessions ADD COLUMN monitored_target_json TEXT")
             if "anchor_key" not in session_columns:
                 connection.execute(
                     "ALTER TABLE investigation_sessions "
@@ -687,6 +690,7 @@ class InvestigationStore:
         *,
         principal: str,
         anchor_key: str = "",
+        monitored_target: MonitoredInvestigationTarget | None = None,
     ) -> InvestigationSession:
         normalized_principal = str(principal or "").strip()
         if not normalized_principal:
@@ -717,13 +721,14 @@ class InvestigationStore:
                     INSERT INTO investigation_sessions (
                         id, scope_type, owner_principal, task_id, report_id,
                         report_version_id, source_snapshot_id, snapshot_hash,
-                        anchor_key, status, created_at, updated_at
-                    ) VALUES (?, 'creation', ?, '', '', '', '', '', ?, 'active', ?, ?)
+                        anchor_key, monitored_target_json, status, created_at, updated_at
+                    ) VALUES (?, 'creation', ?, '', '', '', '', '', ?, ?, 'active', ?, ?)
                     """,
                     (
                         session_id,
                         normalized_principal,
                         normalized_anchor,
+                        monitored_target.model_dump_json() if monitored_target else None,
                         now,
                         now,
                     ),
@@ -2989,6 +2994,9 @@ class InvestigationStore:
     def _session(cls, row: sqlite3.Row) -> InvestigationSession:
         record = dict(row)
         record.pop("anchor_key", None)
+        target = record.pop("monitored_target_json", None)
+        if target:
+            record["monitored_target"] = MonitoredInvestigationTarget.model_validate_json(target)
         referents = cls._json(record.pop("ordered_referents_json"), [])
         focus = cls._json(record.pop("active_focus_json"), {})
         return InvestigationSession(

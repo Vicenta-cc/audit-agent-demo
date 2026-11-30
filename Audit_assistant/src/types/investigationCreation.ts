@@ -331,6 +331,7 @@ export type InvestigationConversationArtifact = (
 ) & { proposal_presentations?: RuleSetProposalPresentation[] };
 
 export interface InvestigationWorkspaceSession {
+  monitored_target?: { id: string; display_name: string; profile_url: string } | null;
   workspace_session_id: string;
   status: "active" | "closed";
   created_at: string;

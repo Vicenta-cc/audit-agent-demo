@@ -1,4 +1,4 @@
-import { AlertTriangle, ChevronRight, Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { Badge } from "../../components/common/Badge";
 import { EmptyState } from "../../components/feedback/EmptyState";
 import type { RiskOutput, RiskLevel } from "../../types/focusUsers";
@@ -56,7 +56,7 @@ export function LatestRiskCard({ risk, isRefetching, onRefetch, onViewHistory, o
           </div>
         </div>
       ) : (
-        <EmptyState title="暂无近期风险产出" description="最近一次分析未发现高危内容">
+        <EmptyState title="近 30 天暂无风险产出">
           <button className="btn btn-secondary compact" type="button" onClick={onViewHistory}>
             查看历史产出
           </button>

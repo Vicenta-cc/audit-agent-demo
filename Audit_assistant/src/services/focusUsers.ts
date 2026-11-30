@@ -1,5 +1,5 @@
-import { apiRequest } from "./apiClient";
-import { fetchAuditResults, fetchJob, getResultTime, isRiskAuditResult } from "./jobs";
+import { apiRequest, withQuery } from "./apiClient";
+import { getResultTime } from "./jobs";
 import type {
   AccountStatus,
   CommentRiskLevel,
@@ -83,7 +83,7 @@ const DEFAULT_MOCK_MONITORED_ACCOUNTS: MonitoredAccount[] = [
     id: "focus-user-101",
     sourceJobId: "job-gambling-01",
     sourceAuditResultId: 1001,
-    riskDataLoaded: true,
+    isDemo: true,
     updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
     name: "世界杯盘口小助手",
     platform: "抖音",
@@ -232,7 +232,7 @@ const DEFAULT_MOCK_MONITORED_ACCOUNTS: MonitoredAccount[] = [
     id: "focus-user-102",
     sourceJobId: "job-marriage-02",
     sourceAuditResultId: 1002,
-    riskDataLoaded: true,
+    isDemo: true,
     updatedAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
     name: "维汉情感交流驿站",
     platform: "小红书",
@@ -336,7 +336,7 @@ const DEFAULT_MOCK_MONITORED_ACCOUNTS: MonitoredAccount[] = [
     id: "focus-user-103",
     sourceJobId: "job-contraband-03",
     sourceAuditResultId: 1003,
-    riskDataLoaded: true,
+    isDemo: true,
     updatedAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
     name: "极客违禁线索观察",
     platform: "快手",
@@ -408,16 +408,32 @@ const DEFAULT_MOCK_MONITORED_ACCOUNTS: MonitoredAccount[] = [
   }
 ];
 
+export interface FocusFolder {
+  id: string;
+  title: string;
+  region: string;
+  members: string[];
+}
+
+export interface FocusFolderList {
+  items: FocusFolder[];
+  task_title: string;
+  default_title: string;
+}
+
+export function fetchMonitoredFolders(sourceJobId?: string, signal?: AbortSignal) {
+  return apiRequest<FocusFolderList>(
+    withQuery("/api/monitored-user-folders", { source_job_id: sourceJobId || undefined }),
+    { signal }
+  );
+}
+
 export async function fetchMonitoredAccounts({ demoMode }: { demoMode: boolean }): Promise<MonitoredAccount[]> {
   try {
     const payload = await apiRequest<{ items?: ApiMonitoredUser[] }>("/api/monitored-users");
     const items = payload.items ?? [];
     if (items.length > 0) {
-      const accounts = items.map((item) => mapMonitoredAccount(item, undefined, []));
-      if (accounts[0]?.sourceJobId) {
-        accounts[0] = await fetchMonitoredAccountDetail(accounts[0]);
-      }
-      return accounts;
+      return items.map(mapMonitoredAccount);
     }
   } catch (err) {
     if (!demoMode) throw err;
@@ -431,88 +447,96 @@ export async function fetchCommentRiskProfiles(): Promise<CommentRiskProfile[]> 
   return (payload.items ?? []).map(mapCommentRiskProfile);
 }
 
-export async function fetchMonitoredAccountDetail(account: MonitoredAccount): Promise<MonitoredAccount> {
-  if (!account.sourceJobId) return { ...account, riskDataLoaded: true };
-  try {
-    const [sourceJob, response] = await Promise.all([
-      fetchJob(account.sourceJobId),
-      fetchAuditResults({ jobId: account.sourceJobId, limit: 1000, sort: "latest", compact: true })
-    ]);
-    const auditResults = matchAccountResults(account, response.items ?? []);
-    const recentResults = auditResults.filter((result) => isWithinDays(getResultTime(result), 30));
-    const riskOutputs = recentResults
-      .filter(isRiskAuditResult)
-      .sort((left, right) => Date.parse(getResultTime(right)) - Date.parse(getResultTime(left)))
-      .map((result) => mapRiskOutput(result, account.platform));
-    const taskState = mapTaskState(sourceJob.status);
-    const monitoringPlan = mapMonitoringPlan(sourceJob);
-    const latestUpdatedAt = latestTimestamp([
-      account.updatedAt,
-      toText(sourceJob.updated_at),
-      ...account.relatedAccounts.map((relation) => relation.updatedAt)
-    ]);
+async function fetchAccountRiskResults(accountId: string, offset: number, limit: number, asOf?: string) {
+  const response = await apiRequest<{
+    items: AuditResult[]; total: number; recent_count: number; high_risk_count: number;
+    medium_risk_count: number; pending_review_count: number; latest_risk: AuditResult | null; as_of: string;
+  }>(withQuery("/api/audit-results", { monitored_user_id: accountId, offset, limit, as_of: asOf }));
 
-    return {
-      ...account,
-      riskDataLoaded: true,
-      updatedAt: latestUpdatedAt,
-      status: mapAccountStatus(taskState.status),
-      monitorScope: monitoringPlan.scope,
-      metrics: {
-        ...account.metrics,
-        recentRiskCount: riskOutputs.length,
-        highRiskCount: riskOutputs.filter((risk) => risk.level === "high").length,
-        mediumRiskCount: riskOutputs.filter((risk) => risk.level === "medium").length,
-        pendingReviewCount: recentResults.filter(isPendingReview).length,
-        lastSyncTime: formatDateTime(latestUpdatedAt),
-        lastSyncAgo: formatRelativeTime(latestUpdatedAt),
-        currentTaskName: sourceJob.display_name || sourceJob.creator_nickname || sourceJob.id,
-        currentTaskStatus: taskState.status,
-        currentTaskStatusLabel: taskState.label
-      },
-      latestRisk: riskOutputs[0] ?? null,
-      riskOutputs,
-      monitoringPlan,
-      timeline: buildTimeline(sourceJob, auditResults, account.relatedAccounts)
-    };
-  } catch (err) {
-    console.warn("Detail fetch fallback to current account data:", err);
-    return { ...account, riskDataLoaded: true };
+  const counts = [response.total, response.recent_count, response.high_risk_count, response.medium_risk_count, response.pending_review_count];
+  if (!Array.isArray(response.items) || !counts.every((count) => Number.isInteger(count) && count >= 0) ||
+      !Number.isFinite(Date.parse(response.as_of)) || (response.recent_count > 0 && !response.latest_risk)) {
+    throw new Error("账号风险产出响应不完整");
   }
+
+  return response;
 }
 
-function mapMonitoredAccount(item: ApiMonitoredUser, sourceJob: RawJob | undefined, auditResults: AuditResult[]): MonitoredAccount {
+export async function fetchMonitoredRiskPage(account: MonitoredAccount, offset: number, limit: number, asOf?: string) {
+  if (account.isDemo) {
+    return {
+      items: account.riskOutputs.slice(offset, offset + limit),
+      total: account.riskOutputs.length,
+      latestRisk: account.latestRisk,
+      metrics: account.metrics,
+      asOf: ""
+    };
+  }
+
+  const response = await fetchAccountRiskResults(account.id, offset, limit, asOf);
+
+  return {
+    items: response.items.map((result) => mapRiskOutput(result, account.platform)),
+    total: response.total,
+    latestRisk: response.latest_risk ? mapRiskOutput(response.latest_risk, account.platform) : null,
+    metrics: {
+      recentRiskCount: response.recent_count,
+      highRiskCount: response.high_risk_count,
+      mediumRiskCount: response.medium_risk_count,
+      pendingReviewCount: response.pending_review_count
+    },
+    asOf: response.as_of
+  };
+}
+
+export function applySourceJob(account: MonitoredAccount, sourceJob: RawJob): MonitoredAccount {
+  const taskState = mapTaskState(sourceJob.status);
+  const monitoringPlan = mapMonitoringPlan(sourceJob);
+  const updatedAt = latestTimestamp([account.updatedAt, toText(sourceJob.updated_at)]);
+  return {
+    ...account,
+    updatedAt,
+    status: mapAccountStatus(taskState.status),
+    monitorScope: monitoringPlan.scope,
+    monitoringPlan,
+    metrics: {
+      ...account.metrics,
+      lastSyncTime: formatDateTime(updatedAt),
+      lastSyncAgo: formatRelativeTime(updatedAt),
+      currentTaskName: sourceJob.display_name || sourceJob.creator_nickname || sourceJob.id,
+      currentTaskStatus: taskState.status,
+      currentTaskStatusLabel: taskState.label
+    }
+  };
+}
+
+export async function fetchTimelineRiskResults(account: MonitoredAccount) {
+  const response = await fetchAccountRiskResults(account.id, 0, 1000);
+  return response.items;
+}
+
+function mapMonitoredAccount(item: ApiMonitoredUser): MonitoredAccount {
   const author = asRecord(item.author);
   const relatedAccounts = toRecordArray(item.suspected_related_accounts).map(mapRelatedAccount);
-  const taskState = mapTaskState(sourceJob?.status ?? "linked");
+  const taskState = mapTaskState("linked");
   const sourceJobId = toText(item.source_job_id);
   const sourceAuditResultId = toPositiveNumber(item.source_audit_result_id);
   const platform = mapPlatform(item.platform);
   const name = toText(item.display_name, author.nickname, author.user_unique_id, "未知账号");
-  const publicDouyinId = toText(
-    item.public_douyin_id,
-    author.user_unique_id,
-    author.short_user_id
-  );
+  const publicDouyinId = toText(item.public_douyin_id);
   const secUid = toText(item.sec_uid, author.sec_uid);
   const profileUrl = safeDouyinProfileUrl(item.profile_url);
   const status = mapAccountStatus(taskState.status);
-  const riskOutputs = auditResults
-    .filter((result) => isRiskAuditResult(result) && isWithinDays(getResultTime(result), 30))
-    .sort((left, right) => Date.parse(getResultTime(right)) - Date.parse(getResultTime(left)))
-    .map((result) => mapRiskOutput(result, platform));
   const latestUpdatedAt = latestTimestamp([
     toText(item.updated_at),
-    toText(sourceJob?.updated_at),
     ...relatedAccounts.map((relation) => relation.updatedAt)
   ]);
-  const monitoringPlan = mapMonitoringPlan(sourceJob);
+  const monitoringPlan = mapMonitoringPlan(undefined);
 
   return {
     id: toText(item.id, item.stable_key, publicDouyinId, name),
     sourceJobId,
     sourceAuditResultId,
-    riskDataLoaded: !sourceJobId,
     updatedAt: latestUpdatedAt,
     name,
     platform,
@@ -523,42 +547,24 @@ function mapMonitoredAccount(item: ApiMonitoredUser, sourceJob: RawJob | undefin
     monitorScope: monitoringPlan.scope,
     status,
     metrics: {
-      recentRiskCount: riskOutputs.length,
+      recentRiskCount: 0,
       riskRangeLabel: "近 30 天",
-      highRiskCount: riskOutputs.filter((risk) => risk.level === "high").length,
-      mediumRiskCount: riskOutputs.filter((risk) => risk.level === "medium").length,
-      pendingReviewCount: auditResults.filter(isPendingReview).length,
+      highRiskCount: 0,
+      mediumRiskCount: 0,
+      pendingReviewCount: 0,
       relatedAccountCount: relatedAccounts.length,
       lastSyncTime: formatDateTime(latestUpdatedAt),
       lastSyncAgo: formatRelativeTime(latestUpdatedAt),
-      currentTaskName: sourceJob?.display_name || sourceJob?.creator_nickname || sourceJobId || "未关联来源任务",
+      currentTaskName: sourceJobId || "未关联来源任务",
       currentTaskStatus: taskState.status,
       currentTaskStatusLabel: taskState.label
     },
-    latestRisk: riskOutputs[0] ?? null,
-    riskOutputs,
+    latestRisk: null,
+    riskOutputs: [],
     relatedAccounts,
     monitoringPlan,
-    timeline: buildTimeline(sourceJob, auditResults, relatedAccounts)
+    timeline: buildTimeline(undefined, [], relatedAccounts)
   };
-}
-
-function matchAccountResults(account: MonitoredAccount, results: AuditResult[]): AuditResult[] {
-  const identities = new Set([
-    account.secUid,
-    account.publicDouyinId
-  ].map((value) => toText(value).toLowerCase()).filter(Boolean));
-
-  return results.filter((result) => {
-    const resultId = toPositiveNumber(result.audit_result_id ?? result.id);
-    if (account.sourceAuditResultId && resultId === account.sourceAuditResultId) return true;
-    const resultAuthor = result.author ?? {};
-    return [
-      resultAuthor.sec_uid,
-      resultAuthor.user_unique_id,
-      resultAuthor.short_user_id
-    ].some((value) => identities.has(toText(value).toLowerCase()));
-  });
 }
 
 function mapRiskOutput(result: AuditResult, platform: PlatformLabel): RiskOutput {
@@ -648,9 +654,9 @@ function buildMonitorScope(job: RawJob | undefined, capabilities: string[]): str
   return scope;
 }
 
-function buildTimeline(job: RawJob | undefined, results: AuditResult[], relatedAccounts: RelatedAccount[]): TimelineEvent[] {
+export function buildTimeline(job: RawJob | undefined, results: AuditResult[], relatedAccounts: RelatedAccount[]): TimelineEvent[] {
   const events: TimelineEvent[] = [];
-  results.filter(isRiskAuditResult).forEach((result) => {
+  results.forEach((result) => {
     const timestamp = getResultTime(result);
     const level = mapRiskLevel(result.risk_level, result.decision);
     events.push({
@@ -696,10 +702,6 @@ function mapRiskLevel(level: unknown, decision: unknown): RiskLevel {
   if (["medium", "mid", "中", "中危"].includes(normalized)) return "medium";
   if (["review", "pending", "待复核"].includes(normalized) || toText(decision).toLowerCase() === "review") return "review";
   return "low";
-}
-
-function isPendingReview(result: AuditResult): boolean {
-  return toText(result.decision).toLowerCase() === "review" || ["review", "pending"].includes(toText(result.risk_level).toLowerCase());
 }
 
 function riskLevelLabel(level: RiskLevel): string {
@@ -867,11 +869,6 @@ function mapAccountStatus(status: MonitoredAccount["metrics"]["currentTaskStatus
   return "continuous";
 }
 
-function isWithinDays(value: string, days: number): boolean {
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) && timestamp >= Date.now() - days * 24 * 60 * 60 * 1000;
-}
-
 function latestTimestamp(values: string[]): string {
   return values.filter(Boolean).sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? "";
 }
@@ -923,14 +920,12 @@ function safeDouyinProfileUrl(value: unknown): string {
   if (!text) return "";
   try {
     const parsed = new URL(text);
-    if (
-      parsed.protocol !== "https:"
-      || parsed.hostname !== "www.douyin.com"
-      || !/^\/user\/[^/]+\/?$/.test(parsed.pathname)
-    ) {
+    const id = /^\/user\/([A-Za-z0-9_-]{1,256})\/?$/.exec(parsed.pathname)?.[1];
+    if (parsed.origin !== "https://www.douyin.com" || parsed.username || parsed.password
+        || !id || /^(?:\d+|none|null|undefined)$/i.test(id)) {
       return "";
     }
-    return `https://www.douyin.com${parsed.pathname}`;
+    return `https://www.douyin.com/user/${id}`;
   } catch {
     return "";
   }

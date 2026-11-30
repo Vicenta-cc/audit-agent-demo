@@ -19,6 +19,16 @@ def test_incomplete_cannot_publish(changes):
     assert classify_geographic_status(report(**changes))['status']=='incomplete'
 
 
+@pytest.mark.parametrize('changes', [
+    {'reserved': 1}, {'collected_not_delivered': 1}, {'handed_off': 0},
+    {'geographic_evaluation_pending': 1}, {'reasons': ['awaiting_reconciliation']},
+    {'reasons': ['capture_requires_reconciliation']}, {'reasons': ['awaiting_account_resolution']},
+])
+def test_finishing_partial_collection_still_requires_verified_delivery(changes):
+    coverage = report(unfinished_queries=['uncollected'], **changes)
+    assert geographic_completion_failure(coverage, collection_finalized=True)
+
+
 def test_empty_differs_from_positive_complete():
     assert classify_geographic_status(report())['status']=='ready'
     assert classify_geographic_status(report(collected=0,handed_off=0))['status']=='empty'

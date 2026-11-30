@@ -1,6 +1,6 @@
 import { useApplicationAuth } from "../auth/AuthBoundary";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { AccountHeader } from "./AccountHeader";
 import { AccountSidebar } from "./AccountSidebar";
 import { AccountTabs, type AccountTabKey } from "./AccountTabs";
@@ -9,225 +9,223 @@ import { RelatedAccountsCard } from "./RelatedAccountsCard";
 import { RiskHistoryPreviewCard } from "./RiskHistoryPreviewCard";
 import { MonitoringTimeline } from "./MonitoringTimeline";
 import { MonitoringPlanCard } from "./MonitoringPlanCard";
+import { OutputPagination } from "../task-outputs/OutputPagination";
 import { Toast } from "../../components/feedback/Toast";
 import { EmptyState } from "../../components/feedback/EmptyState";
 import { ErrorState } from "../../components/feedback/ErrorState";
 import { LoadingState } from "../../components/feedback/LoadingState";
-import { fetchMonitoredAccountDetail, fetchMonitoredAccounts } from "../../services/focusUsers";
+import { type FocusFolder, applySourceJob, buildTimeline, fetchMonitoredAccounts, fetchMonitoredFolders, fetchMonitoredRiskPage, fetchTimelineRiskResults } from "../../services/focusUsers";
+import { fetchJob } from "../../services/jobs";
 import type { MonitoredAccount, RiskOutput } from "../../types/focusUsers";
+import type { AuditResult, RawJob } from "../../types/jobs";
 
-export function FocusUsersPage() {
+interface FocusUsersPageProps {
+  onInvestigate: (account: MonitoredAccount) => Promise<void>;
+}
+
+export function FocusUsersPage({ onInvestigate }: FocusUsersPageProps) {
   const { user } = useApplicationAuth();
-  const demoMode = !user;
-  const navigate = useNavigate();
   const [accounts, setAccounts] = useState<MonitoredAccount[]>([]);
-  const [selectedAccountId, setSelectedAccountId] = useState<string>("");
-  const [query, setQuery] = useState("");
-  const [activeTab, setActiveTab] = useState<AccountTabKey>("overview");
-  const [isRefetching, setIsRefetching] = useState(false);
-  const [detailLoadingAccountId, setDetailLoadingAccountId] = useState("");
+  const { state } = useLocation();
+  const targetId: string = typeof state?.focusAccountId === "string" ? state.focusAccountId : "";
+  const [selectedId, setSelectedId] = useState(targetId);
+  const [folders, setFolders] = useState<FocusFolder[]>([]);
+  const [folderError, setFolderError] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [toast, setToast] = useState<{ message: string; tone?: "success" | "info" } | null>(null);
-
+  const [toast, setToast] = useState<{ message: string; tone: "success" | "info" } | null>(null);
+  const listRequest = useRef(0);
   const loadAccounts = useCallback(async () => {
+    const request = ++listRequest.current;
     setLoading(true);
     setError("");
     try {
-      const items = await fetchMonitoredAccounts({ demoMode });
+      const [accountResult, folderResult] = await Promise.allSettled([
+        fetchMonitoredAccounts({ demoMode: !user }),
+        fetchMonitoredFolders()
+      ]);
+      if (request !== listRequest.current) return;
+      if (accountResult.status === "rejected") throw accountResult.reason;
+      const items = accountResult.value;
+      if (folderResult.status === "fulfilled") {
+        setFolders(folderResult.value.items);
+        setFolderError("");
+      } else {
+        setFolderError("调查主题读取失败，可重试或从全部账号中查找。");
+      }
       setAccounts(items);
-      setSelectedAccountId((current) => (
-        current && items.some((item) => item.id === current) ? current : items[0]?.id ?? ""
-      ));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "重点用户数据加载失败");
+      setSelectedId((id) => items.some((item) => item.id === id) ? id : items[0]?.id ?? "");
+    } catch (error) {
+      if (request === listRequest.current) setError(error instanceof Error ? error.message : "重点用户数据加载失败");
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
-  }, [demoMode]);
+  }, [user?.id]);
 
   useEffect(() => {
+    setAccounts([]);
+    setFolders([]);
+    setFolderError("");
     void loadAccounts();
+    return () => { listRequest.current++; };
   }, [loadAccounts]);
 
   useEffect(() => {
-    if (!toast) {
-      return;
-    }
+    if (!toast) return;
     const timer = window.setTimeout(() => setToast(null), 2200);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const filteredAccounts = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    if (!keyword) {
-      return accounts;
-    }
-    return accounts.filter((account) => {
-      return (
-        account.name.toLowerCase().includes(keyword) ||
-        account.publicDouyinId.toLowerCase().includes(keyword) ||
-        account.id.toLowerCase().includes(keyword)
-      );
-    });
-  }, [accounts, query]);
+  const selected = accounts.find((account) => account.id === selectedId);
 
-  const selectedAccount = useMemo(
-    () => accounts.find((account) => account.id === selectedAccountId) ?? accounts[0],
-    [accounts, selectedAccountId]
-  );
-
-  const notify = (message: string, tone: "success" | "info" = "success") => {
-    setToast({ message, tone });
-  };
-
-  const handleRefetch = async () => {
-    if (isRefetching) {
-      return;
-    }
-    setIsRefetching(true);
-    try {
-      let items = await fetchMonitoredAccounts({ demoMode });
-      const currentId = selectedAccountId || items[0]?.id || "";
-      const current = items.find((item) => item.id === currentId);
-      if (current && !current.riskDataLoaded) {
-        const hydrated = await fetchMonitoredAccountDetail(current);
-        items = items.map((item) => item.id === hydrated.id ? hydrated : item);
-      }
-      setAccounts(items);
-      setSelectedAccountId((current) => (
-        current && items.some((item) => item.id === current) ? current : items[0]?.id ?? ""
-      ));
-      notify("已刷新真实监控数据");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "数据刷新失败", "info");
-    } finally {
-      setIsRefetching(false);
-    }
-  };
-
-  const handleSelectAccount = (accountId: string) => {
-    setSelectedAccountId(accountId);
-    setActiveTab("overview");
-    const account = accounts.find((item) => item.id === accountId);
-    if (!account || account.riskDataLoaded || detailLoadingAccountId === accountId) return;
-    setDetailLoadingAccountId(accountId);
-    void fetchMonitoredAccountDetail(account)
-      .then((hydrated) => {
-        setAccounts((items) => items.map((item) => item.id === hydrated.id ? hydrated : item));
-      })
-      .catch((err) => {
-        notify(err instanceof Error ? err.message : "账号风险数据加载失败", "info");
-      })
-      .finally(() => setDetailLoadingAccountId((current) => current === accountId ? "" : current));
-  };
-
-  const handleOpenAnalysisTask = (taskId: string) => {
-    if (!taskId) {
-      notify("该关联账号尚未创建分析任务", "info");
-      return;
-    }
-    navigate(`/tasks/${encodeURIComponent(taskId)}/outputs`);
-  };
-
-  const handleOpenRisk = (risk: RiskOutput) => {
-    if (!risk.jobId || !risk.id) {
-      notify("该产出缺少来源任务信息", "info");
-      return;
-    }
-    navigate(`/tasks/${encodeURIComponent(risk.jobId)}/outputs/${encodeURIComponent(risk.id)}`);
-  };
-
-  if (loading) {
-    return (
-      <main className="focus-users-shell">
-        <LoadingState label="正在加载真实重点用户与评论关系..." />
-      </main>
-    );
-  }
-
-  if (error) {
-    return (
-      <main className="focus-users-shell">
-        <ErrorState message={error} onRetry={() => void loadAccounts()} />
-      </main>
-    );
+  if (!accounts.length && (loading || error)) {
+    return <main className="focus-users-shell">
+      {loading ? <LoadingState label="正在加载真实重点用户与评论关系..." /> : <ErrorState message={error} onRetry={loadAccounts} />}
+    </main>;
   }
 
   return (
     <main className="focus-users-shell">
+      {error && <ErrorState message={error} onRetry={loadAccounts} />}
       <div className="focus-users-layout">
-        <AccountSidebar
-          accounts={filteredAccounts}
-          selectedAccountId={selectedAccount?.id ?? ""}
-          searchValue={query}
-          onSearchChange={setQuery}
-          onSelectAccount={handleSelectAccount}
-        />
-
-        {selectedAccount ? (
-          <section className="account-workspace" aria-label="账号详情工作区">
-            {detailLoadingAccountId === selectedAccount.id ? (
-              <div className="loading-panel account-detail-loading">
-                <LoadingState label={`正在加载${selectedAccount.name}的真实审核结果...`} />
-              </div>
-            ) : (
-              <>
-                <AccountHeader
-                  account={selectedAccount}
-                  isRefetching={isRefetching}
-                  onCopyId={(succeeded) => notify(
-                    succeeded ? "抖音号已复制" : "抖音号复制失败，请手动复制",
-                    succeeded ? "success" : "info"
-                  )}
-                  onRefetch={handleRefetch}
-                  onCancelWatch={() => notify("已提交取消持续观察申请")}
-                  onTaskView={() => handleOpenAnalysisTask(selectedAccount.sourceJobId)}
-                  onMenuAction={(label) => notify(`${label} 已触发`, "info")}
-                />
-
-                <AccountTabs activeTab={activeTab} onChange={setActiveTab} />
-
-                {activeTab === "overview" ? (
-                  <OverviewTab
-                    account={selectedAccount}
-                    isRefetching={isRefetching}
-                    onRefetch={handleRefetch}
-                    onSwitchTab={setActiveTab}
-                    onOpenDetail={handleOpenRisk}
-                    onOpenAnalysisTask={handleOpenAnalysisTask}
-                  />
-                ) : activeTab === "relations" ? (
-                  <RelatedAccountsCard
-                    accounts={selectedAccount.relatedAccounts}
-                    variant="full"
-                    onOpenAnalysisTask={handleOpenAnalysisTask}
-                  />
-                ) : activeTab === "risks" ? (
-                  <RiskHistoryPreviewCard
-                    risks={selectedAccount.riskOutputs}
-                    variant="full"
-                    onOpenRisk={handleOpenRisk}
-                  />
-                ) : activeTab === "timeline" ? (
-                  <MonitoringTimeline events={selectedAccount.timeline} />
-                ) : (
-                  <MonitoringPlanCard plan={selectedAccount.monitoringPlan} variant="full" />
-                )}
-              </>
-            )}
-          </section>
+        <AccountSidebar accounts={accounts} folders={folders} selectedAccountId={selectedId}
+          scope={user?.id || "local"} loadError={folderError} onRetry={loadAccounts} onSelectAccount={setSelectedId} />
+        {selected ? (
+          <AccountWorkspace key={selected.id} account={selected} onInvestigate={onInvestigate}
+            initialTab={selected.id === targetId && state?.focusTab === "relations" ? "relations" : "overview"}
+            listLoading={loading} onRefresh={loadAccounts}
+            notify={(message, tone = "success") => setToast({ message, tone })} />
         ) : (
           <section className="loading-panel">
-            <EmptyState
-              title="暂无重点用户"
-              description="从审核结果关联评论用户后，账号和评论关系会显示在这里。"
-            />
+            <EmptyState title="暂无重点用户" description="从审核结果关联评论用户后，账号和评论关系会显示在这里。" />
           </section>
         )}
       </div>
-
-      {toast ? <Toast message={toast.message} tone={toast.tone} /> : null}
+      {toast && <Toast message={toast.message} tone={toast.tone} />}
     </main>
+  );
+}
+
+type RiskPage = Awaited<ReturnType<typeof fetchMonitoredRiskPage>>;
+type PageRequest = { page: number; size: number; asOf?: string };
+const firstPage: PageRequest = { page: 1, size: 20 };
+
+function AccountWorkspace({ account, initialTab, listLoading, onRefresh, notify, onInvestigate }: FocusUsersPageProps & {
+  account: MonitoredAccount;
+  initialTab: AccountTabKey;
+  listLoading: boolean;
+  onRefresh: () => void;
+  notify: (message: string, tone?: "success" | "info") => void;
+}) {
+  const navigate = useNavigate();
+  const [tab, setTab] = useState<AccountTabKey>(initialTab);
+  const [summary, setSummary] = useState<RiskPage | null>(null);
+  const [history, setHistory] = useState<(PageRequest & { data: RiskPage }) | null>(null);
+  const [riskLoading, setRiskLoading] = useState(true);
+  const [failedPage, setFailedPage] = useState<PageRequest | null>(null);
+  const riskRequest = useRef(0);
+  const [sourceJob, setSourceJob] = useState<RawJob>();
+  const [sourceError, setSourceError] = useState(false);
+  const [sourceRetry, setSourceRetry] = useState(0);
+  const [timelineResults, setTimelineResults] = useState<AuditResult[]>([]);
+  const [timelineError, setTimelineError] = useState(false);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineRetry, setTimelineRetry] = useState(0);
+
+  const loadRiskPage = useCallback(async (query: PageRequest) => {
+    const request = ++riskRequest.current;
+    setRiskLoading(true);
+    setFailedPage(null);
+    try {
+      const data = await fetchMonitoredRiskPage(account, (query.page - 1) * query.size, query.size, query.asOf);
+      if (request !== riskRequest.current) return;
+      if (query.page === 1) setSummary(data);
+      setHistory({ ...query, data });
+    } catch {
+      if (request === riskRequest.current) setFailedPage(query);
+    } finally {
+      if (request === riskRequest.current) setRiskLoading(false);
+    }
+  }, [account]);
+
+  useEffect(() => {
+    void loadRiskPage(firstPage);
+    return () => { riskRequest.current++; };
+  }, [loadRiskPage]);
+
+  useEffect(() => {
+    let current = true;
+    setSourceError(false);
+    if (account.sourceJobId && !account.isDemo) {
+      void fetchJob(account.sourceJobId).then((job) => { if (current) setSourceJob(job); })
+        .catch(() => { if (current) setSourceError(true); });
+    }
+    return () => { current = false; };
+  }, [account, sourceRetry]);
+
+  useEffect(() => {
+    if (tab !== "timeline" || account.isDemo) return;
+    let current = true;
+    setTimelineLoading(true);
+    setTimelineError(false);
+    void fetchTimelineRiskResults(account).then((results) => { if (current) setTimelineResults(results); })
+      .catch(() => { if (current) setTimelineError(true); })
+      .finally(() => { if (current) setTimelineLoading(false); });
+    return () => { current = false; };
+  }, [account, tab, timelineRetry]);
+
+  const job = sourceJob?.id === account.sourceJobId ? sourceJob : undefined;
+  const detail = job ? applySourceJob(account, job) : account;
+  const view = summary ? {
+    ...detail, metrics: { ...detail.metrics, ...summary.metrics }, latestRisk: summary.latestRisk, riskOutputs: summary.items
+  } : detail;
+  const refreshBusy = listLoading || riskLoading;
+  const showRiskStatus = tab === "overview" || tab === "risks";
+  const openRisk = (risk: RiskOutput) => {
+    if (!risk.jobId || !risk.id) return notify("该产出缺少来源任务信息", "info");
+    navigate(`/tasks/${encodeURIComponent(risk.jobId)}/outputs/${encodeURIComponent(risk.id)}`);
+  };
+  const openTask = (id: string) => {
+    if (!id) return notify("该关联账号尚未创建分析任务", "info");
+    navigate(`/tasks/${encodeURIComponent(id)}/outputs`);
+  };
+
+  return (
+    <section className="account-workspace" aria-label="账号详情工作区">
+      <AccountHeader account={view} riskReady={!!summary} isRefetching={refreshBusy} onRefetch={onRefresh}
+        onCopyId={(ok) => notify(ok ? "抖音号已复制" : "抖音号复制失败，请手动复制", ok ? "success" : "info")}
+        onInvestigate={onInvestigate} />
+      <AccountTabs activeTab={tab} onChange={setTab} />
+      {showRiskStatus && riskLoading && <LoadingState label="正在加载风险产出..." />}
+      {showRiskStatus && failedPage && (tab === "risks" || failedPage.page === 1) && (
+        <ErrorState message={failedPage.page > 1 ? "历史产出分页读取失败，请重试" :
+          summary ? "风险产出刷新失败，已保留上次结果" : "风险产出读取失败，请重试"}
+          onRetry={() => void loadRiskPage(failedPage)} />
+      )}
+      {(tab === "timeline" || tab === "plan") && sourceError && (
+        <ErrorState message="来源任务详情读取失败，请重试" onRetry={() => setSourceRetry((value) => value + 1)} />
+      )}
+      {tab === "overview" ? (
+        <OverviewTab account={view} riskReady={!!summary} historyCount={summary?.total} isRefetching={refreshBusy}
+          onRefetch={onRefresh} onSwitchTab={setTab} onOpenDetail={openRisk} onOpenAnalysisTask={openTask} />
+      ) : tab === "relations" ? (
+        <RelatedAccountsCard accounts={account.relatedAccounts} variant="full" onOpenAnalysisTask={openTask} />
+      ) : tab === "risks" ? history && (
+        <>
+          <RiskHistoryPreviewCard risks={history.data.items} totalCount={history.data.total} variant="full" onOpenRisk={openRisk} />
+          {history.data.total > 0 && <OutputPagination total={history.data.total} page={history.page} pageSize={history.size}
+            onPageChange={(page) => void loadRiskPage({ page, size: history.size, asOf: history.data.asOf })}
+            onPageSizeChange={(size) => void loadRiskPage({ page: 1, size, asOf: history.data.asOf })} />}
+        </>
+      ) : tab === "timeline" ? (
+        timelineLoading ? <LoadingState label="正在加载监控时间线..." /> :
+        timelineError ? <ErrorState message="时间线读取失败，请重试" onRetry={() => setTimelineRetry((value) => value + 1)} /> :
+        <MonitoringTimeline events={account.isDemo ? account.timeline : buildTimeline(job, timelineResults, account.relatedAccounts)} />
+      ) : account.sourceJobId && !account.isDemo && !job ? (
+        !sourceError && <LoadingState label="正在加载来源任务详情..." />
+      ) : (
+        <MonitoringPlanCard plan={view.monitoringPlan} variant="full" />
+      )}
+    </section>
   );
 }

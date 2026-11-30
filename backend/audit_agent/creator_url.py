@@ -117,6 +117,49 @@ _MAX_REDIRECTS = 5
 _RESOLUTION_SECONDS = 12.0
 
 
+def account_identity_text(*values: object) -> str:
+    for value in values:
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            continue
+        text = str(value).strip()
+        if text.lower() not in {"", "0", "none", "null", "undefined"}:
+            return text
+    return ""
+
+
+def douyin_numeric_user_id(value: object) -> str:
+    identity = account_identity_text(value)
+    return identity if identity.isascii() and identity.isdigit() and identity.strip("0") else ""
+
+
+def douyin_sec_uid(value: object) -> str:
+    identity = account_identity_text(value)
+    return identity if _ACCOUNT_ID.fullmatch(identity) and not identity.isdigit() else ""
+
+
+def douyin_author_profile_url(author: dict, stored_url: str | None = None) -> str:
+    identity = douyin_sec_uid(author.get("sec_uid"))
+    if identity:
+        return f"https://www.douyin.com/user/{identity}"
+    keys = ("profile_url", "homepage_url", "homepage", "user_url", "url")
+    for value in (*(author.get(key) for key in keys), stored_url):
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed = urlsplit(value.strip())
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or parsed.netloc.lower() != "www.douyin.com":
+            continue
+        path = parsed.path.removesuffix("/")
+        if path.startswith("/user/"):
+            raw_id = path[len("/user/"):]
+            identity = douyin_sec_uid(raw_id)
+            if identity and identity == raw_id:
+                return f"https://www.douyin.com/user/{identity}"
+    return ""
+
+
 def resolve_creator_url(
     platform: str,
     creator_url: str,
@@ -221,7 +264,7 @@ def _shared_profile_url(value: str) -> str | None:
             identity = ids[0]
     else:
         return None
-    if not _ACCOUNT_ID.fullmatch(identity) or identity.isdigit():
+    if not identity or douyin_sec_uid(identity) != identity:
         raise CreatorUrlValidationError(_NOT_PROFILE)
     return f"https://www.douyin.com/user/{identity}"
 

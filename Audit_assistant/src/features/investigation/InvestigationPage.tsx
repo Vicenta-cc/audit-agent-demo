@@ -38,7 +38,7 @@ import {
   waitForInvestigationWorkspaceReportTurn,
   waitForInvestigationCreationTurn
 } from "../../services/investigationCreation";
-import type { DraftLexiconContent, PublicInvestigationDraft } from "../../types/investigationCreation";
+import type { DraftLexiconContent, InvestigationWorkspaceSession, PublicInvestigationDraft } from "../../types/investigationCreation";
 import { ApiError } from "../../services/apiClient";
 import { deleteInvestigationWorkspace } from "../../services/investigations";
 import { fetchPublishedReportVersion, fetchPublishedReportVersions } from "../../services/reports";
@@ -47,6 +47,7 @@ import { TaskSettingsPage } from "./TaskSettingsPage";
 import { InvestigationCenterArea } from "./InvestigationCenterArea";
 import { DeleteSessionDialog } from "./DeleteSessionDialog";
 import { InvestigationContextDrawer, type DrawerType } from "./InvestigationContextDrawer";
+import type { MonitoredAccount } from "../../types/focusUsers";
 import { FocusUsersPage } from "../focus-users/FocusUsersPage";
 import { KnowledgeCenterPage } from "../../pages/KnowledgeCenterPage";
 import { CrawlerAccountsPage } from "../crawler-accounts/CrawlerAccountsPage";
@@ -534,6 +535,10 @@ function restoreSessionFromAnalysisProgress(
   });
 }
 
+function initialTargetPrompt(target: NonNullable<InvestigationWorkspaceSession["monitored_target"]>) {
+  return `请调查「${target.display_name}」的抖音主页：${target.profile_url}`;
+}
+
 export function InvestigationPage({ initialSubView = null }: InvestigationPageProps) {
   const { user: applicationUser } = useApplicationAuth();
   const { investigationId } = useParams();
@@ -595,6 +600,8 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   const [historicalWorkspacesLoaded, setHistoricalWorkspacesLoaded] = useState(false);
   const [workspacesLoaded, setWorkspacesLoaded] = useState(false);
   const [workspaceLoadError, setWorkspaceLoadError] = useState("");
+  const creatingWorkspace = useRef(false);
+  const composerDrafts = useRef(new Map<string, string>());
   const subViewScrollRef = useRef<HTMLDivElement>(null);
   const loadingPublishedReportsRef = useRef(new Set<string>());
   const failedPublishedReportsRef = useRef(new Set<string>());
@@ -712,6 +719,10 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
     restoredWorkspaceIdsRef.current.add(investigationId);
     void getInvestigationWorkspaceState(investigationId).then((state) => {
       if (deletedSessionIdsRef.current.has(investigationId)) return;
+      const target = state.workspace.monitored_target;
+      if (target && !state.messages.length && !composerDrafts.current.has(investigationId)) {
+        composerDrafts.current.set(investigationId, initialTargetPrompt(target));
+      }
       const restored = restoreInvestigationWorkspace(state);
       setSessions((current) => {
         const previous = current.find((session) => (
@@ -1222,11 +1233,36 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
     navigate(`/investigation/${encodeURIComponent(id)}`);
   };
 
-  // Create new blank investigation session
-  const handleNewInvestigation = async () => {
-    let workspace;
+  const openNewWorkspace = async (account?: MonitoredAccount) => {
+    if (creatingWorkspace.current) return;
+    creatingWorkspace.current = true;
     try {
-      workspace = await createInvestigationWorkspace("");
+      const workspace = await createInvestigationWorkspace("", account?.id);
+      const newId = workspace.workspace_session_id;
+      const newSession = buildNewInvestigationWorkspaceSession(newId, workspace.updated_at);
+      if (account && !sessions.some((item) => item.id === newId)) {
+        const target = workspace.monitored_target;
+        if (!target || target.id !== account.id || !target.profile_url) {
+          throw new Error("新调查未返回当前账号的主页，请重新加载后重试。");
+        }
+        restoredWorkspaceIdsRef.current.add(newId);
+        composerDrafts.current.set(newId, initialTargetPrompt(target));
+      }
+      setSessions((prev) => prev.some((item) => item.id === newId) ? prev : sortInvestigationSessions([newSession, ...prev]));
+      setActiveSessionId(newId);
+      setActiveDrawer(null);
+      if (window.matchMedia("(max-width: 760px)").matches) {
+        setIsSidebarCollapsed(true);
+      }
+      navigate(`/investigation/${encodeURIComponent(newId)}`);
+    } finally {
+      creatingWorkspace.current = false;
+    }
+  };
+
+  const handleNewInvestigation = async () => {
+    try {
+      await openNewWorkspace();
     } catch (error) {
       const message = error instanceof Error ? error.message : "无法创建调查工作区";
       setWorkspaceLoadError(`新调查创建失败：${message}`);
@@ -1243,18 +1279,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
           }
         ]
       }));
-      return;
     }
-    const newId = workspace.workspace_session_id;
-    const newSession = buildNewInvestigationWorkspaceSession(newId, workspace.updated_at);
-
-    setSessions((prev) => sortInvestigationSessions([newSession, ...prev]));
-    setActiveSessionId(newId);
-    setActiveDrawer(null);
-    if (window.matchMedia("(max-width: 760px)").matches) {
-      setIsSidebarCollapsed(true);
-    }
-    navigate(`/investigation/${encodeURIComponent(newId)}`);
   };
 
   // Rename session
@@ -1283,6 +1308,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
       setDeletingSessionId("");
       return;
     }
+    composerDrafts.current.delete(id);
     deletedSessionIdsRef.current.add(id);
     const pending = session.reportBinding?.pendingTurn?.turnId || session.creationBinding?.pendingTurnId;
     if (pending) pendingTurnControllersRef.current.get(pending)?.abort();
@@ -2679,7 +2705,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
 
           {/* SubView Content Container */}
           <div ref={subViewScrollRef} style={{ flex: 1, overflowY: "auto" }}>
-            {activeSubView === "users" && <FocusUsersPage />}
+            {activeSubView === "users" && <FocusUsersPage onInvestigate={openNewWorkspace} />}
             {activeSubView === "crawler-accounts" && <CrawlerAccountsPage />}
             {activeSubView === "task-settings" && <TaskSettingsPage />}
             {(activeSubView === "audit-rules" || activeSubView === "slang-library") && (
@@ -2696,6 +2722,11 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
         </div>
       ) : (
         <InvestigationCenterArea
+          key={activeSession.id}
+          initialInputText={composerDrafts.current.get(activeSession.id)}
+          onInputTextChange={(text) => {
+            composerDrafts.current.set(activeSession.id, text);
+          }}
           session={activeSession}
           isSendingMessage={sendingMessageSessionId === activeSession.id}
           sendBlockedReason={sendBlockedReason}

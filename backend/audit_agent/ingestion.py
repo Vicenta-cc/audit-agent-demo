@@ -9,9 +9,10 @@ from operator import itemgetter
 from pathlib import Path
 from time import monotonic
 from typing import Callable, Iterable
-from urllib.parse import quote
 
+from . import monitored_risk
 from .config import settings
+from .creator_url import account_identity_text, douyin_author_profile_url
 
 
 def _validated_collection_source(value: dict) -> dict:
@@ -143,6 +144,7 @@ class AuditResultStore:
 
                 """
             )
+            monitored_risk.create_indexes(conn)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_results)").fetchall()}
             if "audit_config_revision_id" not in columns:
                 conn.execute("ALTER TABLE audit_results ADD COLUMN audit_config_revision_id TEXT")
@@ -302,6 +304,39 @@ class AuditResultStore:
             "next_after_id": next_after_id,
             "total": int(total_row["count"] or 0) if total_row else 0,
         }
+
+    def list_monitored_risk_outputs(
+        self,
+        account: dict,
+        *,
+        owner_user_id: str | None,
+        granted_job_ids: tuple[str, ...] = (),
+        offset: int = 0,
+        limit: int = 20,
+        as_of: datetime | None = None,
+    ) -> dict:
+        with self._connect() as conn:
+            visible, scope = self._visible_results_filter(conn, owner_user_id, granted_job_ids)
+            as_of, rows = monitored_risk.select_outputs(
+                conn, account, visible, scope, offset=max(0, offset),
+                limit=min(max(1, limit), 1000), as_of=as_of,
+            )
+
+        counts = ("total", "recent_count", "high_risk_count", "medium_risk_count", "pending_review_count")
+        items = []
+        latest = None
+        for row in rows:
+            if row["id"] is None:
+                continue
+            item = self._row_to_item(row)
+            item.update(updated_at=row["updated_at"], created_at=row["created_at"])
+            compact = self._compact_list_item(item)
+            if row["is_latest"]:
+                latest = compact
+            if row["page_id"] is not None:
+                items.append(compact)
+        return {**{key: rows[0][key] for key in counts}, "as_of": as_of.isoformat(),
+                "items": items, "latest_risk": latest}
 
     def _visible_results_filter(self, conn, owner_user_id, granted_job_ids):
         if not self._has_jobs_table(conn):
@@ -468,9 +503,11 @@ class AuditResultStore:
             # Unknown timestamps cannot be proven to belong to the recent window.
             if not (window_start <= occurred_timestamp <= window_end):
                 continue
-            sec_uid = str(raw.get("sec_uid") or "").strip()
+            profile_url = douyin_author_profile_url(raw) if platform == "dy" else ""
+            sec_uid = (profile_url.rsplit("/", 1)[-1] if platform == "dy"
+                       else account_identity_text(raw.get("sec_uid")))
             public_id = cls._comment_public_douyin_id(raw, platform)
-            internal_user_id = str(raw.get("user_id") or "").strip()
+            internal_user_id = account_identity_text(raw.get("user_id"))
             if sec_uid:
                 stable_key = f"{platform}:sec_uid:{sec_uid}"
             elif public_id:
@@ -489,11 +526,7 @@ class AuditResultStore:
                     ),
                     "public_douyin_id": public_id,
                     "sec_uid": sec_uid,
-                    "profile_url": (
-                        f"https://www.douyin.com/user/{quote(sec_uid, safe='')}"
-                        if platform == "dy" and sec_uid
-                        else ""
-                    ),
+                    "profile_url": profile_url,
                     "avatar_url": str(raw.get("avatar") or raw.get("avatar_url") or ""),
                     "_comments_by_key": {},
                 },
@@ -530,11 +563,7 @@ class AuditResultStore:
     def _comment_public_douyin_id(comment: dict, platform: str) -> str:
         if platform != "dy":
             return ""
-        for key in ("user_unique_id", "short_user_id"):
-            value = str(comment.get(key) or "").strip()
-            if value.lower() not in {"", "0", "none", "null", "undefined"}:
-                return value
-        return ""
+        return account_identity_text(comment.get("user_unique_id"), comment.get("short_user_id"))
 
     @staticmethod
     def _comment_risk_level(comment: dict) -> str:

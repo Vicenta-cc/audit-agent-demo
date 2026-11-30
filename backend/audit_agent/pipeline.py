@@ -3814,7 +3814,7 @@ class AuditPipeline:
             if creator:
                 break
 
-        return {
+        author = {
             "platform": platform,
             "user_id": str(item.get("user_id") or item.get("author_id") or ""),
             "sec_uid": str(item.get("sec_uid") or ""),
@@ -3825,6 +3825,16 @@ class AuditPipeline:
             "signature": str(item.get("user_signature") or creator.get("desc") or ""),
             "ip_location": str(item.get("ip_location") or creator.get("ip_location") or ""),
         }
+        if platform == "dy":
+            from .creator_url import account_identity_text, douyin_numeric_user_id, douyin_sec_uid
+            author.update(
+                user_id=douyin_numeric_user_id(item.get("user_id")) or douyin_numeric_user_id(item.get("author_id")),
+                sec_uid=douyin_sec_uid(item.get("sec_uid")),
+                short_user_id=account_identity_text(item.get("short_user_id")),
+                user_unique_id=account_identity_text(item.get("user_unique_id")),
+                profile_url=job_store.author_profile_url(platform, item),
+            )
+        return author
 
     def _content_url(self, item: dict, platform: str) -> str:
         url_fields = {

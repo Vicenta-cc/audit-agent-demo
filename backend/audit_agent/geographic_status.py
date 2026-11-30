@@ -83,14 +83,14 @@ def geographic_resume_blocker(job, db_path):
         return 'geographic_state_reconciliation_required'
 
 
-def classify_geographic_status(report):
+def classify_geographic_status(report, *, collection_finalized=False):
     if not isinstance(report, dict):
         return {'status':'incomplete', 'reason':'geographic_state_missing'}
     if not isinstance(report.get('unfinished_queries'), list) or not isinstance(report.get('reasons'), list):
         return {'status':'incomplete', 'reason':'geographic_state_invalid'}
     if report.get('geographic_evaluation_pending') or 'geographic_evaluation_pending' in report['reasons']:
         return {'status':'incomplete', 'reason':'geographic_evaluation_pending'}
-    if report.get('unfinished_queries'):
+    if report.get('unfinished_queries') and not collection_finalized:
         return {'status':'incomplete', 'reason':'geographic_queries_unfinished'}
     for key in ('reserved','collected','handed_off','collected_not_delivered'):
         if type(report.get(key)) is not int or report[key] < 0:
@@ -99,14 +99,21 @@ def classify_geographic_status(report):
         return {'status':'incomplete', 'reason':'geographic_receipt_pending'}
     if report['collected_not_delivered'] or report['collected'] != report['handed_off']:
         return {'status':'incomplete', 'reason':'geographic_delivery_pending'}
-    if any(r in report.get('reasons',[]) for r in ('paused','query_failed','capture_requires_reconciliation','collection_failed','auth_exhausted','auth_no_replacement','awaiting_account_resolution')):
+    reasons = report['reasons']
+    if 'capture_requires_reconciliation' in reasons or 'awaiting_account_resolution' in reasons:
+        return {'status':'incomplete', 'reason':'geographic_execution_incomplete'}
+    stopped = any(reason in reasons for reason in (
+        'paused', 'query_failed', 'collection_failed', 'auth_exhausted', 'auth_no_replacement'))
+    if stopped or report['unfinished_queries']:
+        if collection_finalized and report['handed_off'] > 0:
+            return {'status':'partial', 'reason':'collection_finalized'}
         return {'status':'incomplete', 'reason':'geographic_execution_incomplete'}
     return {'status':'ready' if report['handed_off'] else 'empty',
             'reason':'geographic_complete' if report['handed_off'] else 'no_eligible_geographic_content'}
 
 
-def geographic_completion_failure(report):
-    classification = classify_geographic_status(report)
+def geographic_completion_failure(report, *, collection_finalized=False):
+    classification = classify_geographic_status(report, collection_finalized=collection_finalized)
     if classification['status'] == 'incomplete':
         if classification['reason'] == 'geographic_evaluation_pending':
             return classification['reason'], '部分帖子地域预筛未完成，已保留待判定记录，报告暂不能完成。'
