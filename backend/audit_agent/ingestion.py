@@ -246,6 +246,7 @@ class AuditResultStore:
         limit: int = 500,
         decision: str = "",
         risk_level: str = "",
+        result_category: str = "",
         author_key: str = "",
         keyword: str = "",
         sort: str = "id",
@@ -270,6 +271,12 @@ class AuditResultStore:
         if risk_level:
             where.append("risk_level = ?")
             params.append(risk_level)
+        if result_category:
+            from .risk_summary import result_category_sql
+            if result_category not in {"high", "medium", "review", "safe"}:
+                raise ValueError("Invalid result category")
+            where.append(f"({result_category_sql()}) = ?")
+            params.append(result_category)
         if author_key:
             where.append("author_key = ?")
             params.append(author_key)
@@ -361,7 +368,7 @@ class AuditResultStore:
         self, job_ids: Iterable[str]
     ) -> dict[str, dict[str, object]]:
         """Build full-result workspace summaries in bounded batch queries."""
-        from .risk_summary import summarize_audit_results
+        from .risk_summary import effective_result_value_sql, summarize_audit_results
 
         normalized = tuple(
             dict.fromkeys(
@@ -383,8 +390,8 @@ class AuditResultStore:
                         FROM audit_results WHERE job_id IN ({placeholders})
                     )
                     SELECT job_id,
-                           COALESCE(NULLIF(risk_level, ''), json_extract(payload, '$.risk_level')) AS risk_level,
-                           COALESCE(NULLIF(decision, ''), json_extract(payload, '$.decision')) AS decision,
+                           {effective_result_value_sql('risk_level')} AS risk_level,
+                           {effective_result_value_sql('decision')} AS decision,
                            json_extract(payload, '$.audit_completion_status') AS audit_completion_status,
                            json_type(payload, '$.manual_review_required') AS review_type
                     FROM inputs ORDER BY job_id

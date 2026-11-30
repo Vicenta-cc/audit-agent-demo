@@ -1288,7 +1288,7 @@ def ensure_relation_context_matches_creator(context: dict, creator_url: str) -> 
     return next_context
 
 
-def enrich_job(job: dict) -> dict:
+def enrich_job(job: dict, *, risk_summary: dict | None = None) -> dict:
     from .investigation_creation.adapters import _public_job_logs
 
     enriched = dict(job)
@@ -1341,6 +1341,10 @@ def enrich_job(job: dict) -> dict:
         analysis_status = "idle"
 
     enriched["task_stats"] = stats
+    enriched["risk_summary"] = (
+        risk_summary if risk_summary is not None
+        else audit_result_store.risk_summaries_for_jobs((enriched["id"],))[enriched["id"]]
+    )
     if enriched.get("crawl_mode") == "creator" and not enriched.get("creator_nickname"):
         author = audit_result_store.representative_author_for_job(enriched["id"])
         nickname = str(author.get("nickname") or "").strip()
@@ -3244,12 +3248,10 @@ async def create_local_video_job(
 @app.get("/api/jobs")
 def list_jobs(principal: Principal = Depends(principal_provider)):
     owner, grants = _job_list_scope(principal)
-    return [
-        enrich_job(job)
-        for job in job_store.list_summaries(
-            owner_user_id=owner, granted_job_ids=grants
-        )
-    ]
+    jobs = job_store.list_summaries(owner_user_id=owner, granted_job_ids=grants)
+    # Only authorized jobs enter the aggregate; preview pagination never limits it.
+    summaries = audit_result_store.risk_summaries_for_jobs(job["id"] for job in jobs)
+    return [enrich_job(job, risk_summary=summaries[job["id"]]) for job in jobs]
 
 
 @app.get("/api/job-policy-references")
@@ -3638,6 +3640,7 @@ def get_job_audit_results(
     limit: int = 500,
     decision: str = "",
     risk_level: str = "",
+    result_category: Literal["", "high", "medium", "review", "safe"] = "",
     author_key: str = "",
     keyword: str = "",
     sort: str = "id",
@@ -3652,6 +3655,7 @@ def get_job_audit_results(
         limit=limit,
         decision=decision,
         risk_level=risk_level,
+        result_category=result_category,
         author_key=author_key,
         keyword=keyword,
         sort=sort,
@@ -3667,6 +3671,7 @@ def list_audit_results(
     limit: int = 500,
     decision: str = "",
     risk_level: str = "",
+    result_category: Literal["", "high", "medium", "review", "safe"] = "",
     author_key: str = "",
     keyword: str = "",
     sort: str = "latest",
@@ -3680,7 +3685,7 @@ def list_audit_results(
         account = job_store.get_monitored_user(monitored_user_id, owner_user_id=owner)
         if account is None:
             raise HTTPException(status_code=404, detail="Monitored user not found")
-        if job_id or after_id or decision or risk_level or author_key or keyword or sort != "latest":
+        if job_id or after_id or decision or risk_level or result_category or author_key or keyword or sort != "latest":
             raise HTTPException(status_code=422, detail="Incompatible monitored risk filters")
         if as_of is not None:
             earliest = datetime.min.replace(tzinfo=timezone.utc) + timedelta(days=365)
@@ -3697,6 +3702,7 @@ def list_audit_results(
         limit=limit,
         decision=decision,
         risk_level=risk_level,
+        result_category=result_category,
         author_key=author_key,
         keyword=keyword,
         sort=sort,

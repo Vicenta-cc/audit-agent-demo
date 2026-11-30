@@ -65,7 +65,7 @@ export function getReturnNavigationState(value: unknown): ReturnNavigationState 
 
 export function rememberListScroll(viewUrl: string) {
   try {
-    window.sessionStorage.setItem(`${listScrollPrefix}${viewUrl}`, String(window.scrollY));
+    window.sessionStorage.setItem(`${listScrollPrefix}${viewUrl}`, String(document.querySelector<HTMLElement>("[data-list-scroll]")?.scrollTop ?? window.scrollY));
   } catch {
     // Navigation still works when session storage is unavailable.
   }
@@ -84,7 +84,10 @@ export function useRestoreListScroll(viewUrl: string, ready: boolean) {
     if (value === null) return;
     const scrollTop = Number(value);
     if (!Number.isFinite(scrollTop) || scrollTop < 0) return;
-    const frame = window.requestAnimationFrame(() => window.scrollTo({ top: scrollTop, behavior: "auto" }));
+    const frame = window.requestAnimationFrame(() => {
+      const target = document.querySelector<HTMLElement>("[data-list-scroll]") ?? window;
+      target.scrollTo({ top: scrollTop, behavior: "auto" });
+    });
     return () => window.cancelAnimationFrame(frame);
   }, [ready, viewUrl]);
 }

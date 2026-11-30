@@ -19,6 +19,15 @@ export type TaskSourceFilter = "全部" | "平台抓取" | "直播接入" | "重
 export type TaskSortKey = "default" | "updated" | "waiting" | "high" | "outputs";
 export type MonitorTaskSource = Exclude<TaskSourceFilter, "全部">;
 
+export interface JobRiskSummary {
+  status: "risk" | "review" | "safe" | "empty";
+  risk_count: number;
+  review_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+}
+
 export interface JobTaskStats {
   ingested_count?: number;
   queued_analysis_count?: number;
@@ -223,6 +232,7 @@ export interface RawJob {
   updated_at?: string;
   logs?: JobLog[];
   task_stats?: JobTaskStats;
+  risk_summary?: JobRiskSummary | null;
   crawl_status?: string;
   analysis_status?: string;
   available_actions?: {
@@ -438,8 +448,8 @@ export interface TaskRunMetrics {
   analyzed: number;
   waiting: number;
   failed: number;
-  outputs: number;
-  highRisk: number;
+  outputs: number | null;
+  highRisk: number | null;
 }
 
 export interface MonitorTask {
@@ -464,7 +474,7 @@ export interface MonitorTask {
 
 export interface TaskStatsSummary {
   runningTasks: number;
-  recentRiskCount: number;
+  confirmedRiskCount: number | null;
   liveTaskCount: number;
   focusUserTaskCount: number;
   platformCrawlTaskCount: number;

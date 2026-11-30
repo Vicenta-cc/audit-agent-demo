@@ -51,3 +51,32 @@ def summarize_audit_results(results: Iterable[Mapping[str, Any]]) -> dict[str, A
         "risk_count": risk_count,
         "review_count": review_count,
     }
+
+
+def effective_result_value_sql(field: str, *, payload: str = "payload") -> str:
+    """A present JSON null/empty value wins, just like _row_to_item.setdefault."""
+    if field not in {"risk_level", "decision"}:
+        raise ValueError("Unsupported result field")
+    return (
+        f"CASE WHEN json_type({payload}, '$.{field}') IS NOT NULL "
+        f"THEN json_extract({payload}, '$.{field}') ELSE {field} END"
+    )
+
+
+def result_category_sql() -> str:
+    """Exclusive UI buckets, matching result JSON precedence in _row_to_item."""
+    payload = "(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END)"
+    level = f"LOWER(TRIM(COALESCE({effective_result_value_sql('risk_level', payload=payload)}, '')))"
+    decision = f"LOWER(TRIM(COALESCE({effective_result_value_sql('decision', payload=payload)}, '')))"
+    completion = f"LOWER(TRIM(COALESCE(json_extract({payload}, '$.audit_completion_status'), '')))"
+    manual = f"json_extract({payload}, '$.manual_review_required')"
+    gaps = f"COALESCE(json_array_length({payload}, '$.audit_gaps'), 0)"
+    high = ", ".join(f"'{key}'" for key, value in RISK_LEVELS.items() if value == "high")
+    medium = ", ".join(f"'{key}'" for key, value in RISK_LEVELS.items() if value == "medium")
+    return (
+        f"CASE WHEN {level} IN ({high}) THEN 'high' "
+        f"WHEN {level} IN ({medium}) THEN 'medium' "
+        f"WHEN {decision} = 'pass' AND {completion} IN ('', 'completed') "
+        f"AND ({manual} IS NULL OR {manual} IN (0, '')) AND {gaps} = 0 THEN 'safe' "
+        "ELSE 'review' END"
+    )

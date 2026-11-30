@@ -12,12 +12,12 @@ export function TaskMetrics({ metrics }: TaskMetricsProps) {
     { label: "失败", value: metrics.failed }
   ];
   const resultItems = [
-    { label: "产出", value: metrics.outputs },
+    { label: "风险内容", value: metrics.outputs },
     { label: "高危", value: metrics.highRisk }
   ];
 
   return (
-    <div className="task-metrics-cell">
+    <div className="task-metrics-cell" title="本任务全部已产出结果；未完成分析不代表无风险。风险内容按已确认风险结论统计，高危按风险等级统计。">
       <div className="metric-group">
         {progressItems.map((item) => (
           <MetricItem key={item.label} label={item.label} value={item.value} />
@@ -34,14 +34,14 @@ export function TaskMetrics({ metrics }: TaskMetricsProps) {
 
 interface MetricItemProps {
   label: string;
-  value: number;
+  value: number | null;
   danger?: boolean;
 }
 
 function MetricItem({ label, value, danger }: MetricItemProps) {
   return (
     <div className="task-metric-item">
-      <strong className={danger && value > 0 ? "is-danger" : ""}>{value}</strong>
+      <strong className={danger && value !== null && value > 0 ? "is-danger" : ""}>{value ?? "—"}</strong>
       <span>{label}</span>
     </div>
   );

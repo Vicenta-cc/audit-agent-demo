@@ -125,9 +125,9 @@ function TaskDataProgress({ task }: { task: MonitorTask }) {
 
 function TaskRiskSummary({ task }: { task: MonitorTask }) {
   return (
-    <div className="task-running-group task-risk-cell task-table-cell" role="cell">
+    <div className="task-running-group task-risk-cell task-table-cell" role="cell" title="本任务全部已产出结果；未完成分析不代表无风险。风险内容按已确认风险结论统计，高危按风险等级统计。">
       <MetricLine label="风险内容" value={task.metrics.outputs} suffix="条" />
-      <MetricLine label="高危内容" value={task.metrics.highRisk} suffix="条" danger={task.metrics.highRisk > 0} />
+      <MetricLine label="高危内容" value={task.metrics.highRisk} suffix="条" danger={(task.metrics.highRisk ?? 0) > 0} />
     </div>
   );
 }
@@ -140,7 +140,7 @@ function MetricLine({
   danger = false
 }: {
   label: string;
-  value: number;
+  value: number | null;
   suffix?: string;
   warning?: boolean;
   danger?: boolean;
@@ -150,7 +150,7 @@ function MetricLine({
   return (
     <div className="metric-line">
       <span>{label}</span>
-      <strong className={toneClass}>{value}</strong>
+      <strong className={toneClass}>{value ?? "—"}</strong>
       {suffix ? <em>{suffix}</em> : null}
     </div>
   );

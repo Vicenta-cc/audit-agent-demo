@@ -6,6 +6,7 @@ import type {
   JobLog,
   JobsSnapshot,
   JobTaskStats,
+  JobRiskSummary,
   MonitorTask,
   MonitorTaskSource,
   RawJob,
@@ -13,8 +14,7 @@ import type {
   TaskStatsSummary
 } from "../types/jobs";
 
-const riskLevelsWithoutRisk = new Set(["", "none", "safe", "pass", "unknown"]);
-const monitorSnapshotCacheKey = "saasv2:monitor-tasks:snapshot:v1";
+const monitorSnapshotCacheKey = "saasv2:monitor-tasks:snapshot:v2";
 
 export interface CachedJobsSnapshot {
   savedAt: number;
@@ -32,7 +32,7 @@ export async function fetchJobsSnapshot(): Promise<JobsSnapshot> {
     jobs,
     auditResults,
     tasks,
-    stats: computeTaskStats(tasks, auditResults)
+    stats: computeTaskStats(tasks)
   };
 }
 
@@ -124,6 +124,7 @@ export function fetchAuditResults(query: {
   sort?: string;
   decision?: string;
   riskLevel?: string;
+  resultCategory?: "high" | "medium" | "review" | "safe";
   authorKey?: string;
   keyword?: string;
   compact?: boolean;
@@ -136,6 +137,7 @@ export function fetchAuditResults(query: {
     sort: query.sort ?? "latest",
     decision: query.decision,
     risk_level: query.riskLevel,
+    result_category: query.resultCategory,
     author_key: query.authorKey,
     keyword: query.keyword,
     compact: query.compact
@@ -215,7 +217,7 @@ export function mapJobsToMonitorTasks(jobs: RawJob[], auditResults: AuditResult[
 
   return jobs.map((job) => {
     const outputs = (outputsByJob.get(job.id) || []).filter(isRiskAuditResult);
-    const metrics = buildRunMetrics(job.task_stats || {}, outputs);
+    const metrics = buildRunMetrics(job.task_stats || {}, job.risk_summary);
     const source = getTaskSource(job);
     const revision = job.current_audit_config_revision;
     const planName = [revision?.source_policy_name || "自定义审核配置", revision?.source_policy_version || ""]
@@ -245,10 +247,12 @@ export function mapJobsToMonitorTasks(jobs: RawJob[], auditResults: AuditResult[
   });
 }
 
-export function computeTaskStats(tasks: MonitorTask[], auditResults: AuditResult[]): TaskStatsSummary {
+export function computeTaskStats(tasks: MonitorTask[]): TaskStatsSummary {
   return {
     runningTasks: tasks.filter((task) => hasActivePhase(task.raw) || isRunningJobStatus(task.raw.status)).length,
-    recentRiskCount: auditResults.filter((result) => isRiskAuditResult(result) && isWithinRecentDays(getResultTime(result), 7)).length,
+    confirmedRiskCount: tasks.every((task) => task.metrics.outputs !== null)
+      ? tasks.reduce((total, task) => total + (task.metrics.outputs ?? 0), 0)
+      : null,
     liveTaskCount: tasks.filter((task) => task.source === "直播接入").length,
     focusUserTaskCount: tasks.filter((task) => task.source === "重点用户").length,
     platformCrawlTaskCount: tasks.filter((task) => task.source === "平台抓取").length
@@ -256,9 +260,7 @@ export function computeTaskStats(tasks: MonitorTask[], auditResults: AuditResult
 }
 
 export function isRiskAuditResult(result: AuditResult) {
-  const decision = String(result.decision || "").toLowerCase();
-  const riskLevel = String(result.risk_level || "").toLowerCase();
-  return decision !== "pass" && !riskLevelsWithoutRisk.has(riskLevel);
+  return String(result.decision || "").trim().toLowerCase() === "reject";
 }
 
 export function getResultTime(result: AuditResult) {
@@ -289,7 +291,7 @@ export function getPlatformLabel(platform = "", inputType = "") {
   return platform || "-";
 }
 
-function buildRunMetrics(stats: JobTaskStats, outputs: AuditResult[]): TaskRunMetrics {
+function buildRunMetrics(stats: JobTaskStats, summary?: JobRiskSummary | null): TaskRunMetrics {
   // Resumed batches may include already ingested content; only unique task
   // memberships count as collected content.
   const crawled = toNumber(stats.ingested_count);
@@ -298,8 +300,8 @@ function buildRunMetrics(stats: JobTaskStats, outputs: AuditResult[]): TaskRunMe
     analyzed: toNumber(stats.completed_analysis_count),
     waiting: toNumber(stats.queued_analysis_count) + toNumber(stats.analyzing_count),
     failed: toNumber(stats.failed_analysis_count),
-    outputs: outputs.length,
-    highRisk: outputs.filter((result) => String(result.risk_level || "").toLowerCase() === "high").length
+    outputs: summary ? summary.risk_count : null,
+    highRisk: summary ? summary.high_count : null
   };
 }
 
@@ -405,6 +407,7 @@ function compactJob(job: RawJob): RawJob {
     updated_at: job.updated_at,
     logs: (job.logs || []).slice(-8),
     task_stats: job.task_stats,
+    risk_summary: job.risk_summary,
     crawl_status: job.crawl_status,
     analysis_status: job.analysis_status,
     available_actions: job.available_actions,
@@ -478,17 +481,6 @@ function hasActivePhase(job: RawJob) {
   return [job.crawl_status, job.analysis_status].some((phase) =>
     ["queued", "running", "pausing", "stopping"].includes(phase || "")
   );
-}
-
-function isWithinRecentDays(value: string, days: number) {
-  if (!value) {
-    return true;
-  }
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) {
-    return true;
-  }
-  return time >= Date.now() - days * 24 * 60 * 60 * 1000;
 }
 
 function toNumber(value: unknown) {

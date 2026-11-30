@@ -145,9 +145,9 @@ export function RiskWorkbenchPage() {
     try {
       const [totalPayload, highPayload, mediumPayload, safePayload] = await Promise.all([
         fetchAuditResults({ limit: 1, compact: true }),
-        fetchAuditResults({ limit: 1, riskLevel: "high", compact: true }),
-        fetchAuditResults({ limit: 1, riskLevel: "medium", compact: true }),
-        fetchAuditResults({ limit: 1, decision: "pass", compact: true })
+        fetchAuditResults({ limit: 1, resultCategory: "high", compact: true }),
+        fetchAuditResults({ limit: 1, resultCategory: "medium", compact: true }),
+        fetchAuditResults({ limit: 1, resultCategory: "safe", compact: true })
       ]);
       const overallTotal = totalPayload.total ?? 0;
       const highRisk = highPayload.total ?? 0;
@@ -331,12 +331,12 @@ export function RiskWorkbenchPage() {
   );
 }
 
-function getResultQuery(filters: RiskFilters) {
+function getResultQuery(filters: RiskFilters): Parameters<typeof fetchAuditResults>[0] {
   const query = filters.query.trim();
-  if (filters.level === "高危") return { keyword: query, riskLevel: "high" };
-  if (filters.level === "中危") return { keyword: query, riskLevel: "medium" };
-  if (filters.level === "待复核") return { keyword: query, riskLevel: "low" };
-  if (filters.level === "无风险") return { keyword: query, decision: "pass" };
+  if (filters.level === "高危") return { keyword: query, resultCategory: "high" };
+  if (filters.level === "中危") return { keyword: query, resultCategory: "medium" };
+  if (filters.level === "待复核") return { keyword: query, resultCategory: "review" };
+  if (filters.level === "无风险") return { keyword: query, resultCategory: "safe" };
   return { keyword: query };
 }
 

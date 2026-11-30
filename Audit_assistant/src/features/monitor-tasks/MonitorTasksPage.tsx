@@ -36,7 +36,7 @@ const defaultSnapshot: JobsSnapshot = {
   tasks: [],
   stats: {
     runningTasks: 0,
-    recentRiskCount: 0,
+    confirmedRiskCount: 0,
     liveTaskCount: 0,
     focusUserTaskCount: 0,
     platformCrawlTaskCount: 0
@@ -170,10 +170,10 @@ export function MonitorTasksPage() {
         return b.metrics.waiting - a.metrics.waiting;
       }
       if (sortKey === "high") {
-        return b.metrics.highRisk - a.metrics.highRisk;
+        return (b.metrics.highRisk ?? -1) - (a.metrics.highRisk ?? -1);
       }
       if (sortKey === "outputs") {
-        return b.metrics.outputs - a.metrics.outputs;
+        return (b.metrics.outputs ?? -1) - (a.metrics.outputs ?? -1);
       }
       return snapshot.tasks.indexOf(a) - snapshot.tasks.indexOf(b);
     });

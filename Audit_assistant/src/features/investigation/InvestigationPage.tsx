@@ -3,7 +3,7 @@ import { InvestigationAccountTools } from "./InvestigationAccountTools";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useApplicationAuth } from "../auth/AuthBoundary";
 import { ArrowLeft, Menu } from "lucide-react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useMatch, Outlet } from "react-router-dom";
 import type {
   InvestigationSession,
   PlatformCode,
@@ -49,7 +49,6 @@ import { DeleteSessionDialog } from "./DeleteSessionDialog";
 import { InvestigationContextDrawer, type DrawerType } from "./InvestigationContextDrawer";
 import type { MonitoredAccount } from "../../types/focusUsers";
 import { FocusUsersPage } from "../focus-users/FocusUsersPage";
-import { KnowledgeCenterPage } from "../../pages/KnowledgeCenterPage";
 import { CrawlerAccountsPage } from "../crawler-accounts/CrawlerAccountsPage";
 import { buildPublishedReportSummary } from "./publishedReportSession";
 import { buildHistoricalReportSession } from "./historicalReportWorkspace";
@@ -541,7 +540,7 @@ function initialTargetPrompt(target: NonNullable<InvestigationWorkspaceSession["
 
 export function InvestigationPage({ initialSubView = null }: InvestigationPageProps) {
   const { user: applicationUser } = useApplicationAuth();
-  const { investigationId } = useParams();
+  const investigationId = useMatch("/investigation/:investigationId")?.params.investigationId;
   // Background recovery may finish after a user has selected another URL.
   const selectedInvestigationIdRef = useRef(investigationId);
   selectedInvestigationIdRef.current = investigationId;
@@ -570,22 +569,22 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   ));
   const [activeDrawer, setActiveDrawer] = useState<DrawerType>(null);
   const [drawerSnapshot, setDrawerSnapshot] = useState<import("../../types/investigation").ChatMessage | null>(null);
-  const [activeSubView, setActiveSubViewState] = useState<SubViewType>(
-    routeState.restoreInvestigationState?.activeSubView ?? initialSubView
-  );
-  useEffect(() => {
-    const view = new URLSearchParams(location.search).get("view");
-    setActiveSubViewState(view === "audit-rules" || view === "slang-library" || view === "users" || view === "crawler-accounts" || view === "task-settings"
-      ? view : routeState.restoreInvestigationState?.activeSubView ?? initialSubView);
-  }, [location.search, initialSubView, routeState.restoreInvestigationState?.activeSubView]);
+  const workspacePathname = location.pathname.replace(/\/+$/, "").toLowerCase();
+  const requestedView = new URLSearchParams(location.search).get("view");
+  const activeSubView: SubViewType = workspacePathname.startsWith("/tasks") ? "tasks"
+    : workspacePathname === "/risk" ? "risk"
+    : workspacePathname === "/users" ? "users"
+    : workspacePathname === "/crawler-accounts" ? "crawler-accounts"
+    : requestedView === "users" || requestedView === "crawler-accounts" || requestedView === "task-settings"
+      ? requestedView : initialSubView;
 
   const setActiveSubView = (view: SubViewType) => {
-    setActiveSubViewState(view);
-    const params = new URLSearchParams(location.search);
-    if (view) params.set("view", view);
-    else params.delete("view");
-    const pathname = initialSubView && !view ? "/investigation" : location.pathname;
-    navigate({ pathname, search: params.toString() }, { state: location.state });
+    setActiveDrawer(null);
+    const sessionId = sessions.find((session) => session.id === activeSessionId)?.id || sessions[0]?.id;
+    const investigationPath = sessionId ? `/investigation/${encodeURIComponent(sessionId)}` : "/investigation";
+    if (view === "tasks" || view === "risk") navigate(`/${view}`);
+    else if (view === "users" || view === "crawler-accounts") navigate(`/${view}`);
+    else navigate(view ? `${investigationPath}?view=${view}` : investigationPath);
   };
   const currentWorkspaceLocationRef = useRef(location);
   currentWorkspaceLocationRef.current = location;
@@ -600,6 +599,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   const [historicalWorkspacesLoaded, setHistoricalWorkspacesLoaded] = useState(false);
   const [workspacesLoaded, setWorkspacesLoaded] = useState(false);
   const [workspaceLoadError, setWorkspaceLoadError] = useState("");
+  const [workspaceCreationError, setWorkspaceCreationError] = useState("");
   const creatingWorkspace = useRef(false);
   const composerDrafts = useRef(new Map<string, string>());
   const subViewScrollRef = useRef<HTMLDivElement>(null);
@@ -775,9 +775,9 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   }, [investigationId]);
 
   useEffect(() => {
-    if (!activeSubView || !subViewScrollRef.current || routeState.restoreScrollTop === undefined) return;
-    subViewScrollRef.current.scrollTop = routeState.restoreScrollTop;
-  }, [activeSubView, routeState.restoreScrollTop]);
+    if (!activeSubView || !subViewScrollRef.current) return;
+    subViewScrollRef.current.scrollTop = routeState.restoreScrollTop ?? 0;
+  }, [activeSubView, location.pathname, routeState.restoreScrollTop]);
 
   useEffect(() => {
     if (
@@ -816,10 +816,11 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   }, [activeSessionId, historicalWorkspacesLoaded, investigationId, location.search, navigate, sessions]);
 
   useEffect(() => {
-    if (!applicationUser || investigationId || initialSubView || !sessions.length) return;
-    setActiveSessionId(sessions[0].id);
-    navigate(`/investigation/${encodeURIComponent(sessions[0].id)}${location.search}`, { replace: true });
-  }, [applicationUser, investigationId, initialSubView, sessions, location.search, navigate]);
+    if (!applicationUser || workspacePathname !== "/investigation" || investigationId || initialSubView || !sessions.length) return;
+    const nextId = sessions.find((session) => session.id === activeSessionId)?.id || sessions[0].id;
+    setActiveSessionId(nextId);
+    navigate(`/investigation/${encodeURIComponent(nextId)}${location.search}`, { replace: true });
+  }, [activeSessionId, applicationUser, investigationId, initialSubView, sessions, workspacePathname, location.search, navigate]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0]
     || buildNewInvestigationWorkspaceSession("empty-workspace");
@@ -1236,6 +1237,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   const openNewWorkspace = async (account?: MonitoredAccount) => {
     if (creatingWorkspace.current) return;
     creatingWorkspace.current = true;
+    setWorkspaceCreationError("");
     try {
       const workspace = await createInvestigationWorkspace("", account?.id);
       const newId = workspace.workspace_session_id;
@@ -1265,20 +1267,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
       await openNewWorkspace();
     } catch (error) {
       const message = error instanceof Error ? error.message : "无法创建调查工作区";
-      setWorkspaceLoadError(`新调查创建失败：${message}`);
-      updateActiveSession((session) => ({
-        ...session,
-        messages: [
-          ...session.messages,
-          {
-            id: `msg-workspace-error-${Date.now()}`,
-            sender: "assistant",
-            timestamp: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
-            content: `新调查创建失败：${message}`,
-            type: "text"
-          }
-        ]
-      }));
+      setWorkspaceCreationError(`新调查创建失败：${message}`);
     }
   };
 
@@ -1330,10 +1319,10 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
       const nextSession = filtered[0];
       if (nextSession) {
         setActiveSessionId(nextSession.id);
-        navigate(`/investigation/${encodeURIComponent(nextSession.id)}`);
+        if (!activeSubView) navigate(`/investigation/${encodeURIComponent(nextSession.id)}`);
       } else {
         setActiveSessionId("");
-        navigate("/investigation");
+        if (!activeSubView) navigate("/investigation");
       }
     }
   };
@@ -2615,7 +2604,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
     return true;
   };
 
-  if (investigationId?.startsWith("historical-report-") && (
+  if (!activeSubView && investigationId?.startsWith("historical-report-") && (
     !historicalWorkspacesLoaded || !sessions.some((session) => session.id === investigationId)
   )) {
     return <main className="inv-workspace-root" role="status">
@@ -2652,8 +2641,12 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
         <button type="button" aria-label="关闭删除提示" onClick={() => setDeletionNotice("")}>×</button>
       </div> : null}
 
-      {workspaceLoadError && !activeSubView ? <div role="alert" className="inv-deletion-notice">
-        <span>{workspaceLoadError}</span><button type="button" onClick={() => window.location.reload()}>重新加载</button>
+      {workspaceCreationError || (workspaceLoadError && !activeSubView) ? <div role="alert" className="inv-deletion-notice">
+        <span>{workspaceCreationError || workspaceLoadError}</span>
+        {workspaceCreationError ? <>
+          <button type="button" onClick={handleNewInvestigation}>重试</button>
+          <button type="button" aria-label="关闭新建调查错误" onClick={() => setWorkspaceCreationError("")}>×</button>
+        </> : <button type="button" onClick={() => window.location.reload()}>重新加载</button>}
       </div> : null}
 
       {/* Column 2: Center Content (Either Investigation Chat or Embedded SubView) */}
@@ -2696,28 +2689,19 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
                 {activeSubView === "users" && "重点用户管理"}
                 {activeSubView === "crawler-accounts" && "采集账号管理"}
                 {activeSubView === "task-settings" && "采集与分析设置"}
-                {activeSubView === "audit-rules" && "审核规则"}
-                {activeSubView === "slang-library" && "黑话库"}
+                {activeSubView === "tasks" && "监控任务"}
+                {activeSubView === "risk" && "风险研判"}
               </span>
             </div>
             <InvestigationAccountTools />
           </div>
 
           {/* SubView Content Container */}
-          <div ref={subViewScrollRef} style={{ flex: 1, overflowY: "auto" }}>
+          <div ref={subViewScrollRef} data-list-scroll style={{ flex: 1, overflowY: "auto" }}>
             {activeSubView === "users" && <FocusUsersPage onInvestigate={openNewWorkspace} />}
             {activeSubView === "crawler-accounts" && <CrawlerAccountsPage />}
             {activeSubView === "task-settings" && <TaskSettingsPage />}
-            {(activeSubView === "audit-rules" || activeSubView === "slang-library") && (
-              <KnowledgeCenterPage
-                key={activeSubView}
-                embedded
-                initialRuleSetId={new URLSearchParams(location.search).get("ruleSetId") || undefined}
-                initialTab={activeSubView === "audit-rules" ? "rulesets" : "recall"}
-                onBack={() => setActiveSubView(null)}
-                onOpenRuleAssistant={() => setActiveSubView(null)}
-              />
-            )}
+            {(activeSubView === "tasks" || activeSubView === "risk") && <Outlet />}
           </div>
         </div>
       ) : (
@@ -2783,7 +2767,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
 
       {/* Column 3: Right Context Drawer (Overlay/Sliding) */}
       <InvestigationContextDrawer
-        isOpen={activeDrawer !== null}
+        isOpen={!activeSubView && activeDrawer !== null}
         geographicRunId={drawerSnapshot ? undefined : activeSession.creationBinding?.run?.run_id}
         type={activeDrawer}
         onClose={() => { setActiveDrawer(null); setDrawerSnapshot(null); }}

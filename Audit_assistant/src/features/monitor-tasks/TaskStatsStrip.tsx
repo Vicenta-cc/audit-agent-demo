@@ -37,9 +37,9 @@ export function TaskStatsStrip({ stats, loading }: TaskStatsStripProps) {
       tone: "orange"
     },
     {
-      label: "新增风险",
-      value: stats.recentRiskCount,
-      helper: "近 7 天",
+      label: "已识别风险",
+      value: stats.confirmedRiskCount,
+      helper: "全部可见任务 · 已产出结果",
       icon: ShieldAlert,
       tone: "red"
     }
@@ -56,8 +56,8 @@ export function TaskStatsStrip({ stats, loading }: TaskStatsStripProps) {
             </div>
             <div>
               <div className="task-stat-label">{item.label}</div>
-              <div className={`task-stat-value${item.label === "新增风险" ? " is-danger" : ""}`}>
-                {loading ? "-" : item.value}
+              <div className={`task-stat-value${item.label === "已识别风险" ? " is-danger" : ""}`}>
+                {loading ? "-" : item.value ?? "—"}
               </div>
               <div className="task-stat-helper">{item.helper}</div>
             </div>

@@ -1,7 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { AppRouter } from "../src/app/router";
-import { TopNavigation } from "../src/components/navigation/TopNavigation";
 import { AuthBoundary } from "../src/features/auth/AuthBoundary";
 import { RuleAssistantWorkspaceProvider } from "../src/features/rule-assistant/RuleAssistantWorkspaceContext";
 import { getFocusFolders, getLinkDraft, savePreviewLink, previewJobTitle, linkSource } from "./focus-link-store";
@@ -75,7 +74,6 @@ createRoot(document.getElementById("root")!).render(
   <MemoryRouter initialEntries={[window.location.hash === "#comments" ? "/tasks/demo-job-scenic/outputs/61001#comments" : "/users"]}>
     <AuthBoundary>
       <RuleAssistantWorkspaceProvider>
-        <TopNavigation />
         <AppRouter />
       </RuleAssistantWorkspaceProvider>
     </AuthBoundary>

@@ -4,8 +4,9 @@ import {
   Search,
   Users,
   Radio,
-  BookOpen,
-  Tags,
+  Radar,
+  SlidersHorizontal,
+  ContactRound,
   PanelLeftClose,
   MoreVertical,
   ShieldAlert
@@ -13,7 +14,7 @@ import {
 import type { InvestigationSession } from "../../types/investigation";
 import { sortInvestigationSessions } from "./sessionOrdering";
 
-export type SubViewType = "users" | "crawler-accounts" | "audit-rules" | "slang-library" | "task-settings" | null;
+export type SubViewType = "users" | "crawler-accounts" | "tasks" | "risk" | "task-settings" | null;
 
 interface InvestigationSidebarProps {
   sessions: InvestigationSession[];
@@ -84,7 +85,6 @@ export function InvestigationSidebar({
           className="mt-button mt-button-primary inv-new-btn"
           style={{ width: "100%", justifyContent: "center", minHeight: "38px" }}
           onClick={() => {
-            if (onSelectSubView) onSelectSubView(null);
             onNewInvestigation();
           }}
         >
@@ -118,7 +118,6 @@ export function InvestigationSidebar({
                   key={session.id}
                   className={`inv-session-item ${isActive ? "is-active" : ""}`}
                   onClick={() => {
-                    if (onSelectSubView) onSelectSubView(null);
                     onSelectSession(session.id);
                   }}
                 >
@@ -210,8 +209,14 @@ export function InvestigationSidebar({
         <div className="inv-sidebar-section">
           <div className="inv-section-label">业务入口</div>
           <div className="inv-business-nav">
+            <button type="button" className={`inv-nav-item ${activeSubView === "tasks" ? "is-active" : ""}`}
+              aria-current={activeSubView === "tasks" ? "page" : undefined}
+              onClick={() => onSelectSubView?.("tasks")}><Radio size={15} /><span>监控任务</span></button>
+            <button type="button" className={`inv-nav-item ${activeSubView === "risk" ? "is-active" : ""}`}
+              aria-current={activeSubView === "risk" ? "page" : undefined}
+              onClick={() => onSelectSubView?.("risk")}><Radar size={15} /><span>风险研判</span></button>
             <button type="button" className={`inv-nav-item ${activeSubView === "task-settings" ? "is-active" : ""}`}
-              onClick={() => onSelectSubView?.("task-settings")}><Radio size={15} /><span>采集与分析设置</span></button>
+              onClick={() => onSelectSubView?.("task-settings")}><SlidersHorizontal size={15} /><span>采集与分析设置</span></button>
             <button
               type="button"
               className={`inv-nav-item ${activeSubView === "users" ? "is-active" : ""}`}
@@ -225,24 +230,8 @@ export function InvestigationSidebar({
               className={`inv-nav-item ${activeSubView === "crawler-accounts" ? "is-active" : ""}`}
               onClick={() => onSelectSubView && onSelectSubView("crawler-accounts")}
             >
-              <Radio size={15} />
+              <ContactRound size={15} />
               <span>采集账号</span>
-            </button>
-            <button
-              type="button"
-              className={`inv-nav-item ${activeSubView === "audit-rules" ? "is-active" : ""}`}
-              onClick={() => onSelectSubView && onSelectSubView("audit-rules")}
-            >
-              <BookOpen size={15} />
-              <span>审核规则</span>
-            </button>
-            <button
-              type="button"
-              className={`inv-nav-item ${activeSubView === "slang-library" ? "is-active" : ""}`}
-              onClick={() => onSelectSubView?.("slang-library")}
-            >
-              <Tags size={15} />
-              <span>黑话库</span>
             </button>
           </div>
         </div>

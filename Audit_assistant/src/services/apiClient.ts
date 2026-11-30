@@ -14,12 +14,12 @@ export const API_BASE = () => {
 const CSRF_STORAGE_KEY = "xhs-audit-csrf-token";
 const ACTIVE_USER_STORAGE_KEY = "xhs-audit-active-user-id:v1";
 const USER_CACHE_KEYS = new Set([
-  "saasv2:monitor-tasks:snapshot:v1",
   "saasv2:create-monitor-task:draft:v1",
   "crawler-login-control-token",
   "crawler-account-login-target"
 ]);
 const USER_CACHE_PREFIXES = [
+  "saasv2:monitor-tasks:snapshot:",
   "crawler-login-control-token:",
   "crawler-account-login-session:",
   "crawler-account-login-intent:",

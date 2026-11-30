@@ -14,7 +14,7 @@ import { EmptyState } from "../../components/feedback/EmptyState";
 import { ErrorState } from "../../components/feedback/ErrorState";
 import { LoadingState } from "../../components/feedback/LoadingState";
 import { Toast } from "../../components/feedback/Toast";
-import { fetchAuditResults, fetchJob, mapJobsToMonitorTasks } from "../../services/jobs";
+import { fetchJob, mapJobsToMonitorTasks } from "../../services/jobs";
 import type { AuditResult, MonitorTask } from "../../types/jobs";
 import type { OutputFiltersValue, TaskDrawerType, TaskOutputItem } from "../../types/taskOutputs";
 import { OutputFilters } from "./OutputFilters";
@@ -28,6 +28,7 @@ import {
   buildOutputSummary,
   buildTaskConfig,
   buildTaskLogs,
+  fetchAllTaskOutputs,
   getOutputSearchText,
   getRiskLibraries,
   hasEvidenceType,
@@ -59,7 +60,6 @@ export function TaskOutputsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [task, setTask] = useState<MonitorTask | null>(null);
   const [rawOutputs, setRawOutputs] = useState<AuditResult[]>([]);
-  const [apiTotal, setApiTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [activeDrawer, setActiveDrawer] = useState<TaskDrawerType>(null);
@@ -100,14 +100,13 @@ export function TaskOutputsPage() {
     }
     setError("");
     try {
-      const [targetJob, outputPayload] = await Promise.all([
+      const [targetJob, allOutputs] = await Promise.all([
         fetchJob(taskId),
-        fetchAuditResults({ jobId: taskId, limit: 1000, sort: "latest", compact: true })
+        fetchAllTaskOutputs(taskId)
       ]);
-      const [mappedTask] = mapJobsToMonitorTasks([targetJob], outputPayload.items || []);
+      const [mappedTask] = mapJobsToMonitorTasks([targetJob], allOutputs);
       setTask(mappedTask);
-      setRawOutputs(outputPayload.items || []);
-      setApiTotal(outputPayload.total ?? outputPayload.items?.length ?? 0);
+      setRawOutputs(allOutputs);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载任务产出失败");
     } finally {
@@ -124,7 +123,7 @@ export function TaskOutputsPage() {
 
   const outputs = useMemo(() => rawOutputs.map(mapAuditResultToTaskOutput), [rawOutputs]);
   const riskLibraries = useMemo(() => getRiskLibraries(outputs), [outputs]);
-  const summary = useMemo(() => buildOutputSummary(outputs, apiTotal || outputs.length), [apiTotal, outputs]);
+  const summary = useMemo(() => buildOutputSummary(outputs), [outputs]);
   const taskConfig = useMemo(() => task ? buildTaskConfig(task, riskLibraries) : null, [riskLibraries, task]);
   const configHistory = useMemo(() => task ? buildConfigHistory(task) : [], [task]);
   const logs = useMemo(() => task ? buildTaskLogs(task) : [], [task]);
@@ -189,6 +188,11 @@ export function TaskOutputsPage() {
         activeRiskLevel={filters.riskLevel}
         onRiskLevelChange={(riskLevel) => updateView({ filters: { ...filters, riskLevel }, page: 1 })}
       />
+      <p className="task-output-statistics-scope" role="note">
+        本次统计覆盖该任务全部 {outputs.length.toLocaleString()} 条已产出结果；
+        当前筛选 {filteredOutputs.length.toLocaleString()} 条，本页展示 {visibleOutputs.length} 条。
+        待处理、失败及分析未完成不代表无风险；历史报告以生成时的结果快照为准。
+      </p>
       <section className="task-output-content-panel" aria-label="内容分析结果">
         <OutputFilters
           value={filters}

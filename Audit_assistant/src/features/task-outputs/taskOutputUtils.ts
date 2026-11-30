@@ -1,4 +1,4 @@
-import { formatDateTime, getPlatformLabel, getResultTime } from "../../services/jobs";
+import { fetchAuditResults, formatDateTime, getPlatformLabel, getResultTime } from "../../services/jobs";
 import type { AuditMediaAsset, AuditResult, MonitorTask } from "../../types/jobs";
 import type {
   ConfigHistoryItem,
@@ -13,9 +13,37 @@ import type {
   TaskOutputSummary
 } from "../../types/taskOutputs";
 
-const highRiskValues = new Set(["high", "高", "高危"]);
-const mediumRiskValues = new Set(["medium", "mid", "中", "中危"]);
-const noRiskValues = new Set(["", "none", "safe", "pass", "unknown", "无", "无风险"]);
+const highRiskValues = new Set(["high", "高", "高危", "高风险"]);
+const mediumRiskValues = new Set(["medium", "mid", "中", "中危", "中风险"]);
+
+// Keep the existing client-side evidence/library filters, but read every page.
+// Freeze the upper ID so a running task cannot extend this read indefinitely.
+export async function fetchAllTaskOutputs(taskId: string): Promise<AuditResult[]> {
+  const latest = await fetchAuditResults({ jobId: taskId, limit: 1, sort: "latest", compact: true });
+  if (!latest.items.length) {
+    if (latest.total) throw new Error("任务结果读取不完整，请重试。");
+    return [];
+  }
+  const upperId = Number(latest.items[0].id);
+  if (!Number.isSafeInteger(upperId) || upperId <= 0) throw new Error("任务结果缺少有效标识，请重试。");
+  const outputs: AuditResult[] = [];
+  let afterId = 0;
+  while (afterId < upperId) {
+    const page = await fetchAuditResults({ jobId: taskId, afterId, limit: 1000, sort: "id", compact: true });
+    if (!page.items.length) {
+      if (page.total) throw new Error("任务结果读取不完整，请重试。");
+      break;
+    }
+    for (const item of page.items) {
+      const id = Number(item.id);
+      if (!Number.isSafeInteger(id) || id <= afterId) throw new Error("任务结果分页顺序异常，请重试。");
+      afterId = id;
+      if (id <= upperId) outputs.push(item);
+    }
+  }
+  // Preserve the previous latest-first tie order for equal timestamps.
+  return outputs.reverse();
+}
 
 // Explicit timezones represent instants; legacy timezone-free values keep their display.
 export function formatDetailDateTime(value: string) {
@@ -77,7 +105,7 @@ export function getAuthorName(output: AuditResult) {
 }
 
 export function getRiskLevel(output: AuditResult): RiskLevel {
-  const value = String(output.risk_level || "").toLowerCase();
+  const value = String(output.risk_level || "").trim().toLowerCase();
   if (highRiskValues.has(value)) {
     return "高危";
   }
@@ -91,10 +119,10 @@ export function getRiskLevel(output: AuditResult): RiskLevel {
 }
 
 export function isNoRiskOutput(output: AuditResult) {
-  if (output.audit_gaps?.length) return false;
-  const decision = String(output.decision || "").toLowerCase();
-  const riskLevel = String(output.risk_level || "").toLowerCase();
-  return decision === "pass" || noRiskValues.has(riskLevel);
+  if (output.audit_gaps?.length || output.manual_review_required) return false;
+  const completion = String(output.audit_completion_status || "").trim().toLowerCase();
+  if (completion && completion !== "completed") return false;
+  return String(output.decision || "").trim().toLowerCase() === "pass";
 }
 
 export function getRiskLibrary(output: AuditResult): RiskLibrary | null {
