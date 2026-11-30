@@ -1,3 +1,4 @@
+import type { OpenProfileInvestigation } from "../../services/investigationCreation";
 import type { AccountTabKey } from "./AccountTabs";
 import { LatestRiskCard } from "./LatestRiskCard";
 import { RelatedAccountsCard } from "./RelatedAccountsCard";
@@ -12,7 +13,7 @@ interface OverviewTabProps {
   onRefetch: () => void;
   onSwitchTab: (tab: AccountTabKey) => void;
   onOpenDetail: (risk: RiskOutput) => void;
-  onOpenAnalysisTask: (taskId: string) => void;
+  onInvestigate: OpenProfileInvestigation;
 }
 
 export function OverviewTab({
@@ -23,7 +24,7 @@ export function OverviewTab({
   onRefetch,
   onSwitchTab,
   onOpenDetail,
-  onOpenAnalysisTask
+  onInvestigate
 }: OverviewTabProps) {
   return (
     <div className="overview-tab-wrapper">
@@ -48,7 +49,7 @@ export function OverviewTab({
           totalCount={account.relatedAccounts.length}
           variant="preview"
           onViewAll={() => onSwitchTab("relations")}
-          onOpenAnalysisTask={onOpenAnalysisTask}
+          onInvestigate={onInvestigate}
         />
       </div>
     </div>

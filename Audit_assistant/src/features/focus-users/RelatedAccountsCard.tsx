@@ -1,4 +1,6 @@
-import { ChevronRight, ExternalLink, UsersRound } from "lucide-react";
+import { ProfileInvestigationButton } from "../investigation/ProfileInvestigationButton";
+import type { OpenProfileInvestigation } from "../../services/investigationCreation";
+import { ExternalLink, UsersRound } from "lucide-react";
 import { Badge } from "../../components/common/Badge";
 import { AccountAvatar } from "./AccountAvatar";
 import type { RelatedAccount } from "../../types/focusUsers";
@@ -8,7 +10,7 @@ interface RelatedAccountsCardProps {
   totalCount?: number;
   variant?: "preview" | "full";
   onViewAll?: () => void;
-  onOpenAnalysisTask: (taskId: string) => void;
+  onInvestigate: OpenProfileInvestigation;
 }
 
 export function RelatedAccountsCard({
@@ -16,7 +18,7 @@ export function RelatedAccountsCard({
   totalCount = accounts.length,
   variant = "full",
   onViewAll,
-  onOpenAnalysisTask
+  onInvestigate
 }: RelatedAccountsCardProps) {
   return (
     <article className={`dashboard-card related-card is-${variant}`}>
@@ -60,6 +62,9 @@ export function RelatedAccountsCard({
                       </a>
                     ) : <strong>{account.name}</strong>}
                     <Badge tone={status.tone}>{status.label}</Badge>
+                    <ProfileInvestigationButton className="text-link" onInvestigate={() => onInvestigate({
+                      name: account.name, platform: account.platform, profileUrl: account.profileUrl
+                    })} />
                   </div>
                   {account.platform === "抖音" ? <div className="related-account-identity">
                     <span>抖音号：{account.publicDouyinId || "未提供"}</span>

@@ -85,3 +85,49 @@ const retriedCreate = await window.fetch("https://preview.invalid/api/investigat
 assert.equal(retriedCreate.ok, true);
 assert.match((await retriedCreate.json()).workspace_session_id, /^investigation-session:/);
 console.log("PASS: failed creation fixture recovers on retry");
+
+const publisherResult = fixture.previewOutputs[0];
+const savePublisher = () => window.fetch("https://preview.invalid/api/monitored-users/from-audit-result", {
+  method: "POST", body: JSON.stringify({ audit_result_id: publisherResult.id })
+});
+const savedPublisher = await (await savePublisher()).json();
+assert.equal((await (await savePublisher()).json()).item.id, savedPublisher.item.id);
+const focused = await (await window.fetch("https://preview.invalid/api/monitored-users")).json();
+assert.equal(focused.items.length, 1);
+assert.equal(focused.items[0].display_name, publisherResult.author.nickname);
+assert.deepEqual(focused.items[0].suspected_related_accounts, []);
+const folders = await (await window.fetch("https://preview.invalid/api/monitored-user-folders")).json();
+assert.deepEqual(folders.items[0].members, [savedPublisher.item.id]);
+console.log("PASS: direct publisher preview saves without comment relations and avoids duplicates");
+
+const topic = "共同调查主题";
+const grouped = await (await window.fetch("https://preview.invalid/api/monitored-users/from-audit-result", {
+  method: "POST", body: JSON.stringify({ audit_result_id: publisherResult.id, topic_title: topic })
+})).json();
+assert.equal(grouped.folder.title, topic);
+const defaults = await (await window.fetch(`https://preview.invalid/api/monitored-user-folders?source_job_id=${publisherResult.job_id}`)).json();
+assert.equal(defaults.default_title, topic);
+const linked = await (await window.fetch("https://preview.invalid/api/monitored-users/comment-relation", {
+  method: "POST", body: JSON.stringify({ topic_title: topic, relation_context: {
+    parent_audit_result_id: publisherResult.id, source_comment_id: publisherResult.comments[0].comment_id
+  } })
+})).json();
+assert.deepEqual(linked.folder, grouped.folder);
+assert.equal(linked.monitored_user_id, grouped.item.id);
+const linkedAccounts = await (await window.fetch("https://preview.invalid/api/monitored-users")).json();
+assert.equal(linkedAccounts.items.length, 1);
+assert.equal(linkedAccounts.items[0].suspected_related_accounts.length, 1);
+console.log("PASS: publisher and comment preview share topic defaults, existing folders and parent account");
+
+const profileTarget = { display_name: "示例关联账号", profile_url: "https://www.douyin.com/user/preview-related-account" };
+const profileWorkspace = await (await window.fetch("https://preview.invalid/api/investigation-workspaces", {
+  method: "POST", body: JSON.stringify({ profile_target: profileTarget })
+})).json();
+const profileState = await (await window.fetch(`https://preview.invalid/api/investigation-workspaces/${encodeURIComponent(profileWorkspace.workspace_session_id)}/state`)).json();
+assert.equal(profileState.workspace.monitored_target.profile_url, profileTarget.profile_url);
+assert.deepEqual(profileState.messages, []);
+const focusWorkspace = await (await window.fetch("https://preview.invalid/api/investigation-workspaces", {
+  method: "POST", body: JSON.stringify({ monitored_user_id: savedPublisher.item.id })
+})).json();
+assert.equal(focusWorkspace.monitored_target.id, savedPublisher.item.id);
+console.log("PASS: all profile entries reuse workspace creation and preserve target without auto-submitting turns");

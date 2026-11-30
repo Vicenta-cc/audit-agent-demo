@@ -852,6 +852,7 @@ class AuditConfigRevisionRequest(BaseModel):
 
 class MonitoredUserFromAuditResultRequest(BaseModel):
     audit_result_id: int
+    topic_title: str | None = None
 
 
 class CrawlerAccountCreateRequest(BaseModel):
@@ -2339,11 +2340,12 @@ def create_monitored_user_from_audit_result(
     result = _require_result(request.audit_result_id, principal)
     try:
         item = job_store.upsert_monitored_user_from_audit_result(
-            result, owner_user_id=principal.id
+            result, owner_user_id=principal.id, topic_title=request.topic_title
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"item": item}
+    folder = item.pop("folder")
+    return {"item": item, "folder": folder}
 
 
 @app.post("/api/monitored-users/comment-relation")

@@ -70,7 +70,7 @@ function FolderList({ accounts, selectedAccountId, onSelectAccount, folders: foc
   folderId?: string; accountId?: string;
 }) {
   const storageKey = "focus-folder-sidebar:v1:" + scope;
-  const destination = focusFolders.find((group) => group.id === folderId && accountId && group.members.includes(accountId));
+  const destination = focusFolders.find((group) => (!folderId || group.id === folderId) && accountId && group.members.includes(accountId));
   const targetRow = useRef<HTMLButtonElement>(null);
   const scrolled = useRef(false);
   const [search, setSearch] = useState("");

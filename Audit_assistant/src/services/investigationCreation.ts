@@ -1,3 +1,4 @@
+import { safeDouyinProfileUrl } from "./focusUsers";
 import { apiRequest, withQuery } from "./apiClient";
 import { waitForTurn, type InvestigationTurnWaitOptions } from "./investigations";
 import type { InvestigationRiskSummary } from "../types/investigation";
@@ -40,11 +41,48 @@ export async function listInvestigationWorkspaces() {
   return items;
 }
 
-export function createInvestigationWorkspace(workspaceKey: string, monitoredUserId?: string) {
+export function createInvestigationWorkspace(workspaceKey: string, monitoredUserId?: string, profileTarget?: { display_name: string; profile_url: string }) {
   return apiRequest<InvestigationWorkspaceSession>("/api/investigation-workspaces", {
     method: "POST",
-    body: JSON.stringify({ workspace_key: workspaceKey, monitored_user_id: monitoredUserId })
+    body: JSON.stringify({ workspace_key: workspaceKey, monitored_user_id: monitoredUserId, profile_target: profileTarget })
   });
+}
+
+export interface ProfileInvestigationTarget {
+  name: string;
+  platform: string;
+  profileUrl: string;
+  monitoredUserId?: string;
+}
+
+export type OpenProfileInvestigation = (target: ProfileInvestigationTarget) => Promise<void>;
+
+export function initialTargetPrompt(target: { display_name: string; profile_url: string }) {
+  return `请调查「${target.display_name}」的抖音主页：${target.profile_url}`;
+}
+
+// All account entry points use the same workspace API and editable first message.
+export async function createProfileInvestigation(target?: ProfileInvestigationTarget) {
+  const profileUrl = target ? safeDouyinProfileUrl(target.profileUrl) : "";
+  if (target && !["抖音", "dy", "douyin"].includes(target.platform)) {
+    throw new Error("当前仅支持从抖音账号主页发起调查。");
+  }
+  if (target && !profileUrl) {
+    throw new Error("当前账号缺少可用的抖音主页链接，无法发起调查。");
+  }
+  const workspace = await createInvestigationWorkspace("", target?.monitoredUserId,
+    target && !target.monitoredUserId ? { display_name: target.name, profile_url: profileUrl } : undefined);
+  let prompt = "";
+  if (target) {
+    // Keep the server's ownership check and canonical identity for monitored accounts.
+    const verified = workspace.monitored_target;
+    if (!verified || !safeDouyinProfileUrl(verified.profile_url) || (target.monitoredUserId
+      ? verified.id !== target.monitoredUserId : safeDouyinProfileUrl(verified.profile_url) !== profileUrl)) {
+      throw new Error("新调查未返回当前账号的主页，请重新加载后重试。");
+    }
+    prompt = initialTargetPrompt(verified);
+  }
+  return { workspace, prompt };
 }
 
 export function getInvestigationWorkspace(workspaceSessionId: string) {

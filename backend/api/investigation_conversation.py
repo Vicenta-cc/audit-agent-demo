@@ -5,7 +5,7 @@ import sqlite3
 
 from fastapi import APIRouter, Depends, Header, Query, Request, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.api.contracts import (
     AuditRiskSummaryResponse,
@@ -40,6 +40,7 @@ from backend.investigation_creation.principal import (
 )
 from backend.api.reporting import published_report_detail_response
 from backend.audit_agent.config import settings
+from backend.audit_agent.creator_url import douyin_author_profile_url
 
 
 from backend.resource_management.edit_entry import EditTarget
@@ -49,11 +50,27 @@ class CreateWorkspaceTurnRequest(CreateInvestigationTurnRequest):
     resource_edit: EditTarget | None = None
 
 
+class InvestigationProfileTargetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    display_name: str = Field(min_length=1, max_length=200)
+    profile_url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("profile_url")
+    @classmethod
+    def canonical_profile_url(cls, value: str) -> str:
+        canonical = douyin_author_profile_url({"profile_url": value})
+        if not canonical:
+            raise ValueError("请提供有效的抖音用户主页链接。")
+        return canonical
+
+
 class CreateInvestigationWorkspaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     workspace_key: str = Field(default="", max_length=200)
     monitored_user_id: str | None = Field(default=None, min_length=1, max_length=200)
+    profile_target: InvestigationProfileTargetRequest | None = None
 
 
 class ReportSourceRequest(BaseModel):
@@ -147,11 +164,12 @@ def create_investigation_conversation_router(
         principal: Principal = Depends(provide_principal),
     ) -> InvestigationWorkspaceSessionResponse:
         try:
-            if request.monitored_user_id is None:
-                session = service.create_session(principal=principal, workspace_key=request.workspace_key)
-            else:
-                if request.workspace_key.strip():
-                    raise HTTPException(422, detail="从重点用户发起调查时请创建独立工作区。")
+            if request.monitored_user_id is not None and request.profile_target is not None:
+                raise HTTPException(422, detail="重点用户与主页目标不能同时指定。")
+            if (request.monitored_user_id is not None or request.profile_target is not None) and request.workspace_key.strip():
+                raise HTTPException(422, detail="从账号主页发起调查时请创建独立工作区。")
+            target = None
+            if request.monitored_user_id is not None:
                 account = visible_monitored_user(request.monitored_user_id, principal) if visible_monitored_user else None
                 if not account:
                     raise HTTPException(404, detail="找不到该重点用户。")
@@ -160,7 +178,12 @@ def create_investigation_conversation_router(
                     raise HTTPException(422, detail="该重点用户缺少可用于调查的抖音主页。")
                 target = MonitoredInvestigationTarget(id=account["id"], display_name=account["display_name"],
                                                       profile_url=account["profile_url"])
-                session = service.create_session(principal=principal, monitored_target=target)
+            elif request.profile_target is not None:
+                profile = request.profile_target
+                target = MonitoredInvestigationTarget(id=profile.profile_url,
+                    display_name=profile.display_name, profile_url=profile.profile_url)
+            session = service.create_session(principal=principal, workspace_key=request.workspace_key,
+                                             monitored_target=target)
             return _workspace_response(session)
         except Exception as exc:
             _raise_public_error(exc)

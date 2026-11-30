@@ -1,6 +1,9 @@
+import { commentProfileUrl } from "../../services/focusUsers";
+import { ProfileInvestigationButton } from "../investigation/ProfileInvestigationButton";
+import type { OpenProfileInvestigation } from "../../services/investigationCreation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchReportAuditDetail } from "../../services/reports";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useOutletContext } from "react-router-dom";
 import { getReturnNavigationState } from "../../app/listNavigation";
 import {
   ArrowLeft,
@@ -22,8 +25,8 @@ import {
   ScanEye,
   ShieldAlert,
   ShieldCheck,
+  UserPlus,
   UserRound,
-  UserSearch,
   X
 } from "lucide-react";
 import { Button } from "../../components/common/Button";
@@ -31,7 +34,7 @@ import { DropdownMenu } from "../../components/common/DropdownMenu";
 import { IconButton } from "../../components/common/IconButton";
 import { ErrorState } from "../../components/feedback/ErrorState";
 import { LoadingState } from "../../components/feedback/LoadingState";
-import { CommentLinkDialog, CommentLinkNotice, type CommentLinkDraft, type SavedCommentLink } from "../focus-users/CommentLinkDialog";
+import { FocusUserDialog, FocusUserNotice, type FocusUserDraft, type SavedFocusUser } from "../focus-users/FocusUserDialog";
 import { Toast } from "../../components/feedback/Toast";
 import {
   fetchAuditResultDetail,
@@ -103,6 +106,7 @@ const INITIAL_COMMENT_RENDER_COUNT = 20;
 export function TaskOutputDetailPage() {
   const { taskId = "", outputId = "" } = useParams();
   const navigate = useNavigate();
+  const { openProfileInvestigation } = useOutletContext<{ openProfileInvestigation: OpenProfileInvestigation }>();
   const location = useLocation();
   const returnNavigation = getReturnNavigationState(location.state);
   const reportVersion = new URLSearchParams(location.search).get("report_version") || "";
@@ -119,8 +123,8 @@ export function TaskOutputDetailPage() {
   const [activeEvidenceType, setActiveEvidenceType] = useState<EvidenceType>("text");
   const [contentDialogOpen, setContentDialogOpen] = useState(false);
   const [commentsDrawerOpen, setCommentsDrawerOpen] = useState(false);
-  const [linkDraft, setLinkDraft] = useState<CommentLinkDraft | null>(null);
-  const [savedLink, setSavedLink] = useState<SavedCommentLink | null>(null);
+  const [linkDraft, setLinkDraft] = useState<FocusUserDraft | null>(null);
+  const [savedLink, setSavedLink] = useState<SavedFocusUser | null>(null);
   useEffect(() => { setLinkDraft(null); setSavedLink(null); }, [taskId, outputId, reportVersion, postRef]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [pendingSeek, setPendingSeek] = useState<number | null>(null);
@@ -282,21 +286,17 @@ export function TaskOutputDetailPage() {
   };
 
   const handleLinkComment = async (comment: DetailComment) => {
-    if (detail.report_snapshot) {
+    if (loading || reportVersion || postRef || detail.report_snapshot) {
       setToast({ message: "历史报告中的账号可在报告问答中继续查询", tone: "info" });
       return;
     }
     setSavedLink(null);
-    setLinkDraft({ context: buildCommentRelationContext(result, comment), accountName: item.author, commentName: comment.name });
+    setLinkDraft({ kind: "comment", context: buildCommentRelationContext(result, comment), accountName: item.author, commentName: comment.name });
   };
 
-  const handleAnalyzeCommentUser = (comment: DetailComment) => {
-    if (comment.profileUrl) {
-      void navigator.clipboard?.writeText(comment.profileUrl);
-      setToast({ message: "已复制评论用户主页，可在新建监控任务中使用", tone: "info" });
-      return;
-    }
-    setToast({ message: "该评论缺少可分析的主页链接", tone: "info" });
+  const handleAnalyzeCommentUser = async (comment: DetailComment) => {
+    if (loading) throw new Error("详情正在加载，请稍后重试。");
+    await openProfileInvestigation({ name: comment.name, platform: result.platform || "", profileUrl: comment.profileUrl });
   };
 
   const scrollComments = (direction: -1 | 1) => {
@@ -351,6 +351,11 @@ export function TaskOutputDetailPage() {
             <div className="detail-compact-meta">
               <span className="detail-platform-tag">{getPlatformLabel(result.platform, job?.input_type)}</span>
               <span>作者：{item.author}</span>
+              {!loading && !reportVersion && !postRef && !detail.report_snapshot && <Button type="button" size="small" onClick={() => {
+                setSavedLink(null);
+                setLinkDraft({ kind: "publisher", accountName: item.author,
+                  context: { source_job_id: String(result.job_id || taskId), audit_result_id: Number(result.audit_result_id || result.id) } });
+              }}><UserPlus size={15} />加入重点用户</Button>}
               <span>发布时间：{publishedAt}</span>
             </div>
           </div>
@@ -695,10 +700,7 @@ export function TaskOutputDetailPage() {
                       <Link2 size={13} />
                       关联
                     </button>
-                    <button type="button" onClick={() => handleAnalyzeCommentUser(comment)}>
-                      <UserSearch size={13} />
-                      分析该用户主页
-                    </button>
+                    <ProfileInvestigationButton onInvestigate={() => handleAnalyzeCommentUser(comment)} />
                   </span>
                 </footer>
               </article>
@@ -722,9 +724,9 @@ export function TaskOutputDetailPage() {
         />
       ) : null}
 
-      {linkDraft && <CommentLinkDialog key={linkDraft.context.source_comment_id} draft={linkDraft} onCancel={() => setLinkDraft(null)}
+      {!loading && !reportVersion && !postRef && !detail.report_snapshot && linkDraft && <FocusUserDialog key={`${getOutputKey(result)}:${linkDraft.kind}:${linkDraft.kind === "comment" ? linkDraft.context.source_comment_id : "publisher"}`} draft={linkDraft} onCancel={() => setLinkDraft(null)}
         onSaved={(saved) => { setLinkDraft(null); setCommentsDrawerOpen(false); setSavedLink(saved); }} />}
-      {savedLink && <CommentLinkNotice saved={savedLink} onClose={() => setSavedLink(null)} />}
+      {savedLink && <FocusUserNotice saved={savedLink} onClose={() => setSavedLink(null)} />}
       {toast ? <Toast message={toast.message} tone={toast.tone} /> : null}
     </main>
   );
@@ -777,7 +779,7 @@ function CommentReviewDrawer({
   total: number;
   onClose: () => void;
   onLinkComment: (comment: DetailComment) => Promise<void>;
-  onAnalyzeCommentUser: (comment: DetailComment) => void;
+  onAnalyzeCommentUser: (comment: DetailComment) => Promise<void>;
 }) {
   const [query, setQuery] = useState("");
   const [riskFilter, setRiskFilter] = useState<CommentRiskFilter>("all");
@@ -861,10 +863,7 @@ function CommentReviewDrawer({
                       <Link2 size={13} />
                       关联
                     </button>
-                    <button type="button" onClick={() => onAnalyzeCommentUser(comment)}>
-                      <UserSearch size={13} />
-                      分析该用户主页
-                    </button>
+                    <ProfileInvestigationButton onInvestigate={() => onAnalyzeCommentUser(comment)} />
                   </div>
                 </div>
               </article>
@@ -895,7 +894,7 @@ function EvidenceDetail({
   jobId: string;
   comment: DetailComment | null;
   onLinkComment: (comment: DetailComment) => Promise<void>;
-  onAnalyzeCommentUser: (comment: DetailComment) => void;
+  onAnalyzeCommentUser: (comment: DetailComment) => Promise<void>;
   onPlayAt: (seconds: number) => void;
   hasVideo: boolean;
 }) {
@@ -935,10 +934,7 @@ function EvidenceDetail({
                 <Link2 size={13} />
                 关联
               </button>
-              <button type="button" onClick={() => onAnalyzeCommentUser(comment)}>
-                <UserSearch size={13} />
-                分析该用户主页
-              </button>
+              <ProfileInvestigationButton onInvestigate={() => onAnalyzeCommentUser(comment)} />
             </>
           ) : null}
           <span className={`detail-evidence-status status-${status.tone}`}>{status.label}</span>
@@ -1217,7 +1213,7 @@ function normalizeComments(comments: AuditComment[]): DetailComment[] {
         region: firstText(comment.ip_location, "未知地区"),
         content,
         time: formatCommentTime(comment.create_time || comment.created_at || comment.time || ""),
-        profileUrl: firstText(comment.profile_url, comment.user_url),
+        profileUrl: commentProfileUrl(comment),
         rawIdentity,
         translation,
         pictures,

@@ -190,6 +190,17 @@ export function linkCommentUserRelation(relationContext: Record<string, unknown>
   });
 }
 
+export async function addPublisherToFocusUsers(resultId: number, topicTitle: string) {
+  if (!Number.isSafeInteger(resultId) || resultId <= 0) throw new Error("缺少有效的审核结果编号，无法加入重点用户");
+  const response = await apiRequest<{ item: { id: string }; folder: { id: string; title: string } }>("/api/monitored-users/from-audit-result", {
+    method: "POST",
+    body: JSON.stringify({ audit_result_id: resultId, topic_title: topicTitle })
+  });
+  if (!response.item?.id) throw new Error("未取得重点用户编号，请重试");
+  if (!response.folder?.id || !response.folder.title) throw new Error("未取得归入主题，请重试");
+  return { monitored_user_id: response.item.id, folder: response.folder };
+}
+
 export function controlJob(jobId: string, action: string) {
   return apiRequest<RawJob>(`/api/jobs/${encodeURIComponent(jobId)}/control`, {
     method: "POST",

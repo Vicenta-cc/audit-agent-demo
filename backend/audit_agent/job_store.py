@@ -893,7 +893,8 @@ class JobStore:
             return recovered
 
     def upsert_monitored_user_from_audit_result(
-        self, audit_result: dict, *, owner_user_id: str = LEGACY_OWNER_ID
+        self, audit_result: dict, *, owner_user_id: str = LEGACY_OWNER_ID,
+        topic_title: str | None = None,
     ) -> dict:
         owner = str(owner_user_id or "").strip()
         if not owner:
@@ -950,9 +951,9 @@ class JobStore:
                 author=author,
                 now=now,
             )
-            self._save_topic_source(conn, owner, monitored_id, source_job_id, result_id, "", None)
+            folder = self._save_topic_source(conn, owner, monitored_id, source_job_id, result_id, "", topic_title)
             row = conn.execute("SELECT * FROM monitored_users WHERE id = ?", (monitored_id,)).fetchone()
-            return self._row_to_monitored_user(conn, row)
+            return {**self._row_to_monitored_user(conn, row), "folder": folder}
 
     def upsert_comment_user_relation(
         self,

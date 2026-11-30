@@ -12,7 +12,7 @@ import type {
   RiskOutput,
   TimelineEvent
 } from "../types/focusUsers";
-import type { AuditResult, RawJob } from "../types/jobs";
+import type { AuditComment, AuditResult, RawJob } from "../types/jobs";
 
 interface ApiMonitoredUser {
   id?: unknown;
@@ -915,7 +915,13 @@ function toText(...values: unknown[]): string {
   return "";
 }
 
-function safeDouyinProfileUrl(value: unknown): string {
+export function commentProfileUrl(comment: Pick<AuditComment, "sec_uid" | "profile_url" | "user_url">): string {
+  const secUid = toText(comment.sec_uid);
+  const identityUrl = /^[A-Za-z0-9_-]{1,256}$/.test(secUid) ? `https://www.douyin.com/user/${secUid}` : "";
+  return safeDouyinProfileUrl(identityUrl) || safeDouyinProfileUrl(comment.profile_url) || safeDouyinProfileUrl(comment.user_url);
+}
+
+export function safeDouyinProfileUrl(value: unknown): string {
   const text = toText(value);
   if (!text) return "";
   try {

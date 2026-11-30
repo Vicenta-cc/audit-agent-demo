@@ -1,6 +1,7 @@
 import type { InvestigationWorkspaceSession, InvestigationWorkspaceMessage, InvestigationWorkspaceState } from "../src/types/investigationCreation";
 import type { InvestigationTurnResponse } from "../src/types/investigations";
 
+import { safeDouyinProfileUrl } from "../src/services/focusUsers";
 import { previewAccounts } from "./focus-preview-data";
 
 interface PreviewWorkspace {
@@ -65,7 +66,7 @@ function postMessage(session: PreviewWorkspace, body: string) {
   return json({ session_id: session.workspace.workspace_session_id, turn_id: turnId, status: "running", updated_at: now }, 202);
 }
 
-export function handlePreviewInvestigation(url: URL, method: string, body: string): Response | undefined {
+export function handlePreviewInvestigation(url: URL, method: string, body: string, accounts: Array<{ id: string; name: string; profileUrl: string }> = previewAccounts): Response | undefined {
   const path = decodeURIComponent(url.pathname);
   if (path === "/api/investigation-workspaces") {
     if (method === "GET") {
@@ -79,15 +80,16 @@ export function handlePreviewInvestigation(url: URL, method: string, body: strin
       return json({ items: items.slice(offset, offset + limit), has_more: offset + limit < items.length });
     }
     if (method === "POST") {
-      const { monitored_user_id: targetId } = JSON.parse(body || "{}");
-      const account = previewAccounts.find(item => item.id === targetId);
+      const { monitored_user_id: targetId, profile_target: profileTarget } = JSON.parse(body || "{}");
+      const account = accounts.find(item => item.id === targetId);
       if (targetId && !account) return json({ detail: "找不到该重点用户。" }, 404);
       if (account && !account.profileUrl) return json({ detail: "该重点用户缺少可用于调查的抖音主页。" }, 422);
+      if (profileTarget && (targetId || !safeDouyinProfileUrl(profileTarget.profile_url))) return json({ detail: "主页目标无效。" }, 422);
       const key = "investigation-session:" + crypto.randomUUID();
       const now = new Date().toISOString();
       const workspace: InvestigationWorkspaceSession = {
         workspace_session_id: key, status: "active", created_at: now, updated_at: now,
-        monitored_target: account ? { id: account.id, display_name: account.name, profile_url: account.profileUrl } : null
+        monitored_target: account ? { id: account.id, display_name: account.name, profile_url: account.profileUrl } : profileTarget ? { id: safeDouyinProfileUrl(profileTarget.profile_url), display_name: profileTarget.display_name, profile_url: safeDouyinProfileUrl(profileTarget.profile_url) } : null
       };
       sessions.set(key, { workspace, messages: [] });
       persist();

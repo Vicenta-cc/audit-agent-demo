@@ -3502,6 +3502,73 @@ def test_creation_business_mentions_still_reach_conversation_agent(creation_stac
     assert len(executed["agent"].conversation_histories) == 1
 
 
+def test_profile_target_new_workspace_is_private_persisted_and_does_not_start_work(creation_stack: dict) -> None:
+    client = creation_stack["client"]
+    url = "/api/investigation-workspaces"
+    profile = {"display_name": "  评论账号  ",
+               "profile_url": "https://www.douyin.com/user/comment-account/?from_tab_name=main#profile"}
+    response = client.post(url, json={"profile_target": profile})
+    assert response.status_code == 201, response.text
+    ws_id = response.json()["workspace_session_id"]
+    canonical = "https://www.douyin.com/user/comment-account"
+    target = {"id": canonical, "display_name": "评论账号", "profile_url": canonical}
+    assert response.json()["monitored_target"] == target
+    reopened = InvestigationStore(creation_stack["conversation"].store.db_path)
+    assert reopened.get_session(ws_id).monitored_target.model_dump() == target
+    state = client.get(f"{url}/{ws_id}/state").json()
+    assert state["workspace"]["monitored_target"] == target
+    assert state["messages"] == []
+    assert client.get(f"{url}/{ws_id}/messages").json() == []
+    assert _run_count(creation_stack["creation_store"]) == 0
+    with creation_stack["jobs"]._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM monitored_users").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM suspected_related_accounts").fetchone()[0] == 0
+    again = client.post(url, json={"profile_target": profile})
+    assert again.status_code == 201
+    assert again.json()["workspace_session_id"] != ws_id
+    assert again.json()["monitored_target"] == target
+    creation_stack["principals"].current = Principal("principal-b")
+    assert client.get(url).json()["items"] == []
+    assert client.get(f"{url}/{ws_id}").status_code == 404
+    assert client.get(f"{url}/{ws_id}/state").status_code == 404
+    assert client.get(f"{url}/{ws_id}/messages").status_code == 404
+
+
+@pytest.mark.parametrize("profile", [
+    {"display_name": "账号", "profile_url": "https://www.douyin.com/user/123456"},
+    {"display_name": "账号", "profile_url": "https://www.douyin.com/user/undefined"},
+    {"display_name": "账号", "profile_url": "https://www.douyin.com/user/NULL"},
+    {"display_name": "账号", "profile_url": "https://example.com/user/account"},
+    {"display_name": "账号", "profile_url": "https://www.douyin.com.evil.example/user/account"},
+    {"display_name": "账号", "profile_url": "https://name:password@www.douyin.com/user/account"},
+    {"display_name": "账号", "profile_url": "http://www.douyin.com/user/account"},
+    {"display_name": "账号", "profile_url": "https://www.douyin.com/video/account"},
+    {"display_name": "账号", "profile_url": "https://www.douyin.com/user/bad%2Fid"},
+    {"display_name": "账号", "profile_url": ""},
+    {"display_name": "  ", "profile_url": "https://www.douyin.com/user/account"},
+    {"display_name": 123, "profile_url": "https://www.douyin.com/user/account"},
+    {"display_name": "账号", "profile_url": True},
+    {"display_name": "账号", "profile_url": "https://www.douyin.com/user/account", "id": "forged"},
+])
+def test_profile_target_rejects_invalid_input_without_creating_workspace(creation_stack, profile):
+    client = creation_stack["client"]
+    url = "/api/investigation-workspaces"
+    assert client.post(url, json={"profile_target": profile}).status_code == 422
+    assert client.get(url).json()["items"] == []
+
+
+@pytest.mark.parametrize("extra", [
+    {"monitored_user_id": "a-monitored-user"},
+    {"workspace_key": "existing-workspace"},
+])
+def test_profile_target_rejects_ambiguous_or_reused_workspace(creation_stack, extra):
+    client = creation_stack["client"]
+    url = "/api/investigation-workspaces"
+    profile = {"display_name": "账号", "profile_url": "https://www.douyin.com/user/account"}
+    assert client.post(url, json={"profile_target": profile, **extra}).status_code == 422
+    assert client.get(url).json()["items"] == []
+
+
 def test_monitored_target_new_workspace_is_authorized_and_stored(creation_stack: dict) -> None:
     jobs = creation_stack["jobs"]
     account = jobs.upsert_monitored_user_from_audit_result(

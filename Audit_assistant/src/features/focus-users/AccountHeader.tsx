@@ -1,10 +1,10 @@
-import { useRef, useState } from "react";
+import { ProfileInvestigationButton } from "../investigation/ProfileInvestigationButton";
+import type { OpenProfileInvestigation } from "../../services/investigationCreation";
 import {
   ClipboardCopy,
   Clock3,
   ExternalLink,
   Loader2,
-  UserSearch,
   RefreshCw,
   UsersRound,
   AlertTriangle
@@ -19,7 +19,7 @@ interface AccountHeaderProps {
   isRefetching: boolean;
   onCopyId: (succeeded: boolean) => void;
   onRefetch: () => void;
-  onInvestigate: (account: MonitoredAccount) => Promise<void>;
+  onInvestigate: OpenProfileInvestigation;
 }
 
 export function AccountHeader({
@@ -30,9 +30,6 @@ export function AccountHeader({
   onRefetch,
   onInvestigate
 }: AccountHeaderProps) {
-  const [opening, setOpening] = useState(false);
-  const [openError, setOpenError] = useState("");
-  const openingRef = useRef(false);
   const isDouyin = account.platform === "抖音";
   const profileUrl = isDouyin ? account.profileUrl : "";
 
@@ -46,25 +43,6 @@ export function AccountHeader({
       onCopyId(true);
     } catch {
       onCopyId(false);
-    }
-  };
-
-  const startInvestigation = async () => {
-    if (openingRef.current) return;
-    if (!profileUrl) {
-      setOpenError(isDouyin ? "当前账号缺少可用的抖音主页链接，无法发起调查。" : "当前仅支持从抖音账号主页发起调查。");
-      return;
-    }
-    openingRef.current = true;
-    setOpening(true);
-    setOpenError("");
-    try {
-      await onInvestigate(account);
-    } catch (error) {
-      setOpenError(error instanceof Error && error.message ? error.message : "新调查创建失败，请重试。");
-    } finally {
-      openingRef.current = false;
-      setOpening(false);
     }
   };
 
@@ -111,19 +89,13 @@ export function AccountHeader({
             <span>刷新数据</span>
           </button>
 
-          <button
+          <ProfileInvestigationButton
             className="mt-button mt-button-primary mt-button-small btn-compressed"
-            type="button"
-            onClick={startInvestigation}
-            disabled={opening}
-            aria-busy={opening}
-          >
-            {opening ? <Loader2 className="spin" size={15} /> : <UserSearch size={15} />}
-            <span>{opening ? "正在创建调查…" : "调查该重点用户"}</span>
-          </button>
+            label="调查该重点用户"
+            onInvestigate={() => onInvestigate({ ...account, monitoredUserId: account.id })}
+          />
         </div>
       </div>
-      {openError && <p role="alert" className="card-heading-helper">{openError}</p>}
 
       <div className="account-summary-metrics">
         <div className="acc-metric-item">

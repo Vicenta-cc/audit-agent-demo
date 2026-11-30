@@ -20,7 +20,6 @@ import {
 } from "../../services/historicalReports";
 import {
   confirmAndQueueInvestigation,
-  createInvestigationWorkspace,
   generateInvestigationConfirmationPreview,
   getConfirmationPreview,
   getInvestigationDraft,
@@ -47,7 +46,7 @@ import { TaskSettingsPage } from "./TaskSettingsPage";
 import { InvestigationCenterArea } from "./InvestigationCenterArea";
 import { DeleteSessionDialog } from "./DeleteSessionDialog";
 import { InvestigationContextDrawer, type DrawerType } from "./InvestigationContextDrawer";
-import type { MonitoredAccount } from "../../types/focusUsers";
+import { createProfileInvestigation, initialTargetPrompt, type ProfileInvestigationTarget } from "../../services/investigationCreation";
 import { FocusUsersPage } from "../focus-users/FocusUsersPage";
 import { CrawlerAccountsPage } from "../crawler-accounts/CrawlerAccountsPage";
 import { buildPublishedReportSummary } from "./publishedReportSession";
@@ -532,10 +531,6 @@ function restoreSessionFromAnalysisProgress(
 
     return restoredSession;
   });
-}
-
-function initialTargetPrompt(target: NonNullable<InvestigationWorkspaceSession["monitored_target"]>) {
-  return `请调查「${target.display_name}」的抖音主页：${target.profile_url}`;
 }
 
 export function InvestigationPage({ initialSubView = null }: InvestigationPageProps) {
@@ -1234,21 +1229,17 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
     navigate(`/investigation/${encodeURIComponent(id)}`);
   };
 
-  const openNewWorkspace = async (account?: MonitoredAccount) => {
+  const openNewWorkspace = async (target?: ProfileInvestigationTarget) => {
     if (creatingWorkspace.current) return;
     creatingWorkspace.current = true;
     setWorkspaceCreationError("");
     try {
-      const workspace = await createInvestigationWorkspace("", account?.id);
+      const { workspace, prompt } = await createProfileInvestigation(target);
       const newId = workspace.workspace_session_id;
       const newSession = buildNewInvestigationWorkspaceSession(newId, workspace.updated_at);
-      if (account && !sessions.some((item) => item.id === newId)) {
-        const target = workspace.monitored_target;
-        if (!target || target.id !== account.id || !target.profile_url) {
-          throw new Error("新调查未返回当前账号的主页，请重新加载后重试。");
-        }
+      if (prompt && !sessions.some((item) => item.id === newId)) {
         restoredWorkspaceIdsRef.current.add(newId);
-        composerDrafts.current.set(newId, initialTargetPrompt(target));
+        composerDrafts.current.set(newId, prompt);
       }
       setSessions((prev) => prev.some((item) => item.id === newId) ? prev : sortInvestigationSessions([newSession, ...prev]));
       setActiveSessionId(newId);
@@ -2701,7 +2692,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
             {activeSubView === "users" && <FocusUsersPage onInvestigate={openNewWorkspace} />}
             {activeSubView === "crawler-accounts" && <CrawlerAccountsPage />}
             {activeSubView === "task-settings" && <TaskSettingsPage />}
-            {(activeSubView === "tasks" || activeSubView === "risk") && <Outlet />}
+            {(activeSubView === "tasks" || activeSubView === "risk") && <Outlet context={{ openProfileInvestigation: openNewWorkspace }} />}
           </div>
         </div>
       ) : (

@@ -1,3 +1,4 @@
+import type { OpenProfileInvestigation } from "../../services/investigationCreation";
 import { useApplicationAuth } from "../auth/AuthBoundary";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -20,7 +21,7 @@ import type { MonitoredAccount, RiskOutput } from "../../types/focusUsers";
 import type { AuditResult, RawJob } from "../../types/jobs";
 
 interface FocusUsersPageProps {
-  onInvestigate: (account: MonitoredAccount) => Promise<void>;
+  onInvestigate: OpenProfileInvestigation;
 }
 
 export function FocusUsersPage({ onInvestigate }: FocusUsersPageProps) {
@@ -185,10 +186,6 @@ function AccountWorkspace({ account, initialTab, listLoading, onRefresh, notify,
     if (!risk.jobId || !risk.id) return notify("该产出缺少来源任务信息", "info");
     navigate(`/tasks/${encodeURIComponent(risk.jobId)}/outputs/${encodeURIComponent(risk.id)}`);
   };
-  const openTask = (id: string) => {
-    if (!id) return notify("该关联账号尚未创建分析任务", "info");
-    navigate(`/tasks/${encodeURIComponent(id)}/outputs`);
-  };
 
   return (
     <section className="account-workspace" aria-label="账号详情工作区">
@@ -207,9 +204,9 @@ function AccountWorkspace({ account, initialTab, listLoading, onRefresh, notify,
       )}
       {tab === "overview" ? (
         <OverviewTab account={view} riskReady={!!summary} historyCount={summary?.total} isRefetching={refreshBusy}
-          onRefetch={onRefresh} onSwitchTab={setTab} onOpenDetail={openRisk} onOpenAnalysisTask={openTask} />
+          onRefetch={onRefresh} onSwitchTab={setTab} onOpenDetail={openRisk} onInvestigate={onInvestigate} />
       ) : tab === "relations" ? (
-        <RelatedAccountsCard accounts={account.relatedAccounts} variant="full" onOpenAnalysisTask={openTask} />
+        <RelatedAccountsCard accounts={account.relatedAccounts} variant="full" onInvestigate={onInvestigate} />
       ) : tab === "risks" ? history && (
         <>
           <RiskHistoryPreviewCard risks={history.data.items} totalCount={history.data.total} variant="full" onOpenRisk={openRisk} />

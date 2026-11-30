@@ -23,9 +23,9 @@ export const previewOutputs: AuditResult[] = previewJobs.flatMap((job, taskIndex
       title: `${titles[index % titles.length]} · 示例 ${index + 1}`, desc: "此内容为导航与统计口径演示数据，不对应真实账号或真实审核结论。", summary: risk ? "评论区存在需进一步核验的表达，建议结合原始上下文研判。" : "结合当前示例中的已分析内容展示结果。",
       risk_level: level, decision: risk ? "reject" : level === "low" ? "review" : "pass", audit_completion_status: "completed", manual_review_required: level === "low",
       risk_score: level === "high" ? 86 : level === "medium" ? 58 : level === "low" ? 25 : 0,
-      analyzed_at: previewTime, created_at: previewTime, author: { nickname: `示例创作者 ${index % 16 + 1}` },
+      analyzed_at: previewTime, created_at: previewTime, author: { nickname: `示例创作者 ${index % 16 + 1}`, sec_uid: `preview-author-${id}` },
       evidence_items: risk ? [{ evidence_id: `text-${id}`, primary_modality: "text", text: "示例证据：需结合完整语境核验的评论表达。", reason: "本地模拟内容，用于预览既有证据面板。", risk_library_id: "demo-comment", risk_library_label: "评论表达" }] : [],
-      comments: [{ comment_id: `comment-${id}`, nickname: "示例用户", content: "希望分享更多真实体验，也欢迎补充完整背景。", audit_status: "completed", risk_level: "none" }], comments_count: 1
+      comments: [{ comment_id: `comment-${id}`, nickname: "示例用户", profile_url: `https://www.douyin.com/user/preview-comment-${id}`, content: "希望分享更多真实体验，也欢迎补充完整背景。", audit_status: "completed", risk_level: "none" }], comments_count: 1
     };
   })
 );
@@ -60,6 +60,13 @@ export async function seedPreviewInvestigations() {
 }
 
 export function installPreviewApi({ failWorkspaceCreationOnce = false } = {}) {
+  const focusedPublishers = new Map<string, AuditResult>();
+  const focusTopics = new Map<string, { id: string; title: string; region: string; members: string[] }>();
+  const taskTopics = new Map<string, string>();
+  const relations = new Map<string, Record<string, unknown>[]>();
+  const focusAccount = (id: string, result: AuditResult) => ({ id, platform: result.platform,
+    display_name: result.author?.nickname, profile_url: result.platform === "dy" ? `https://www.douyin.com/user/${result.author?.sec_uid}` : "", author: result.author, source_job_id: result.job_id,
+    source_audit_result_id: result.id, suspected_related_accounts: relations.get(id) || [] });
   // This standalone preview uses a dedicated origin; discard only its monitor snapshots.
   try {
     for (const key of ["saasv2:monitor-tasks:snapshot:v1", "saasv2:monitor-tasks:snapshot:v2", "saasv2:monitor-tasks:snapshot:v3"]) window.sessionStorage.removeItem(key);
@@ -76,23 +83,65 @@ export function installPreviewApi({ failWorkspaceCreationOnce = false } = {}) {
       failWorkspaceCreationOnce = false;
       return json({ detail: "模拟服务暂不可用" }, 503);
     }
-    const conversation = handlePreviewInvestigation(url, method, body);
+    const conversation = handlePreviewInvestigation(url, method, body, [...focusedPublishers].map(([id, result]) => {
+      const account = focusAccount(id, result);
+      return { id, name: account.display_name || "示例创作者", profileUrl: account.profile_url };
+    }));
     if (conversation) return conversation;
-    if (method !== "GET") return json({ detail: "模拟预览不执行真实任务操作。" }, 403);
     const path = decodeURIComponent(url.pathname);
+    if (method === "POST" && ["/api/monitored-users/from-audit-result", "/api/monitored-users/comment-relation"].includes(path)) {
+      const payload = JSON.parse(body);
+      const context = payload.relation_context;
+      const result = previewOutputs.find(item => item.id === (context?.parent_audit_result_id || payload.audit_result_id));
+      if (!result) return json({ detail: "结果不存在" }, 404);
+      const comment = context && result.comments?.find(item => item.comment_id === context.source_comment_id);
+      if (context && !comment) return json({ detail: "评论不存在" }, 404);
+      const id = `preview-publisher-${result.id}`;
+      focusedPublishers.set(id, result);
+      const taskTitle = previewJobs.find(job => job.id === result.job_id)?.display_name || "未命名任务";
+      const title = payload.topic_title == null ? taskTopics.get(result.job_id!) || taskTitle : payload.topic_title.trim() || taskTitle;
+      const folder = focusTopics.get(title) || { id: `preview-folder-${encodeURIComponent(title)}`, title, region: "", members: [] };
+      if (!folder.members.includes(id)) folder.members.push(id);
+      focusTopics.set(title, folder);
+      taskTopics.set(result.job_id!, title);
+      if (comment) {
+        const relation = { id: `preview-relation-${comment.comment_id}`, monitored_user_id: id, platform: result.platform,
+          display_name: comment.nickname, profile_url: comment.profile_url, source_comment_id: comment.comment_id, source_comment_text: comment.content,
+          source_audit_result_id: result.id, analysis_job_id: "", analysis_status: "linked" };
+        const existing = relations.get(id) || [];
+        relations.set(id, [...existing.filter(item => item.id !== relation.id), relation]);
+        return json({ relation, monitored_user_id: id, folder: { id: folder.id, title } });
+      }
+      return json({ item: focusAccount(id, result), folder: { id: folder.id, title } });
+    }
+    if (method !== "GET") return json({ detail: "模拟预览不执行真实任务操作。" }, 403);
     if (path === "/api/auth/config") return json({ enabled: true });
     if (path === "/api/auth/me") return json({ user: { id: "navigation-preview-user", username: "模拟预览 · 示例数据", role: "admin", status: "active", expires_at: null } });
     if (path === "/api/auth/csrf") return json({ csrf_token: "navigation-preview-only" });
     if (path === "/api/config") return json({ supported_platforms: ["dy", "xhs"], activity_stream_enabled: false, answer_stream_enabled: false, creation_answer_stream_enabled: false });
     if (path === "/api/historical-report-workspaces") return json({ items: [], has_more: false });
     if (path === "/api/crawler-accounts") return json({ items: [] });
-    if (path === "/api/monitored-users" || path === "/api/monitored-user-folders" || path === "/api/comment-risk-users") return json({ items: [] });
+    if (path === "/api/monitored-users") return json({ items: [...focusedPublishers].map(([id, result]) => focusAccount(id, result)) });
+    if (path === "/api/monitored-user-folders") {
+      const sourceJobId = url.searchParams.get("source_job_id") || "";
+      const taskTitle = previewJobs.find(job => job.id === sourceJobId)?.display_name || "未命名任务";
+      return json({ items: [...focusTopics.values()], task_title: taskTitle, default_title: taskTopics.get(sourceJobId) || taskTitle });
+    }
+    if (path === "/api/comment-risk-users") return json({ items: [] });
     if (path === "/api/task-settings") return json({ revision: 1, max_post_limit: 5, max_comment_limit: 10, parameters: { crawler_account_id: null, search_sort: "general", start_page: 1, max_notes: 5, max_total_notes: 5, max_comments: 10, collect_comments: true, get_sub_comment: false, collect_media: true, max_items_per_minute: 5, max_concurrency: 1, auto_analyze: true, analyze_limit: 5, analysis_batch_size: 1 } });
     if (path === "/api/me/task-quota") return json({ enabled: true, unlimited: true, legacy_record_count: 0, used: 0, limit: null, remaining: null, active_task: null });
     if (path === "/api/jobs") return json(previewJobs);
     const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(path);
     if (jobMatch) return json(previewJobs.find(job => job.id === jobMatch[1]) || {}, 200);
     if (path === "/api/audit-results") {
+      if (url.searchParams.has("monitored_user_id")) {
+        const result = focusedPublishers.get(url.searchParams.get("monitored_user_id")!);
+        const items = result && getRiskLevel(result) !== "无风险" ? [result] : [];
+        const summary = summarize(items);
+        return json({ items, total: items.length, recent_count: items.length,
+          high_risk_count: summary.high_count, medium_risk_count: summary.medium_count,
+          pending_review_count: summary.review_count, latest_risk: items[0] || null, as_of: previewTime });
+      }
       let items = previewOutputs.filter(item => !url.searchParams.get("job_id") || item.job_id === url.searchParams.get("job_id"));
       const level = url.searchParams.get("risk_level"), decision = url.searchParams.get("decision"), keyword = url.searchParams.get("keyword");
       const category = url.searchParams.get("result_category");
