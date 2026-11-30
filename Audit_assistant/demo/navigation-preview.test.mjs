@@ -8,7 +8,7 @@ const fixture = await import(`data:text/javascript;base64,${Buffer.from(fixtureC
 const removedCacheKeys = [];
 globalThis.window = { sessionStorage: { removeItem: key => removedCacheKeys.push(key) } };
 fixture.installPreviewApi();
-assert.deepEqual(removedCacheKeys, ["saasv2:monitor-tasks:snapshot:v1", "saasv2:monitor-tasks:snapshot:v2"]);
+assert.deepEqual(removedCacheKeys, ["saasv2:monitor-tasks:snapshot:v1", "saasv2:monitor-tasks:snapshot:v2", "saasv2:monitor-tasks:snapshot:v3"]);
 const quota = await (await window.fetch("https://preview.invalid/api/me/task-quota")).json();
 assert.equal(quota.unlimited, true);
 assert.equal(quota.active_task, null);

@@ -14,7 +14,7 @@ import type {
   TaskStatsSummary
 } from "../types/jobs";
 
-const monitorSnapshotCacheKey = "saasv2:monitor-tasks:snapshot:v2";
+const monitorSnapshotCacheKey = "saasv2:monitor-tasks:snapshot:v3";
 
 export interface CachedJobsSnapshot {
   savedAt: number;
@@ -259,8 +259,18 @@ export function computeTaskStats(tasks: MonitorTask[]): TaskStatsSummary {
   };
 }
 
+const highRiskValues = new Set(["high", "高", "高危", "高风险"]);
+const mediumRiskValues = new Set(["medium", "mid", "中", "中危", "中风险"]);
+
+export function getRiskSeverity(result: AuditResult): "high" | "medium" | null {
+  const value = String(result.risk_level || "").trim().toLowerCase();
+  if (highRiskValues.has(value)) return "high";
+  if (mediumRiskValues.has(value)) return "medium";
+  return null;
+}
+
 export function isRiskAuditResult(result: AuditResult) {
-  return String(result.decision || "").trim().toLowerCase() === "reject";
+  return getRiskSeverity(result) !== null;
 }
 
 export function getResultTime(result: AuditResult) {
@@ -300,7 +310,9 @@ function buildRunMetrics(stats: JobTaskStats, summary?: JobRiskSummary | null): 
     analyzed: toNumber(stats.completed_analysis_count),
     waiting: toNumber(stats.queued_analysis_count) + toNumber(stats.analyzing_count),
     failed: toNumber(stats.failed_analysis_count),
-    outputs: summary ? summary.risk_count : null,
+    // Match the high/medium buckets in task outputs and the risk workbench.
+    // A review decision can still carry an identified high/medium risk.
+    outputs: summary ? summary.high_count + summary.medium_count : null,
     highRisk: summary ? summary.high_count : null
   };
 }
@@ -408,6 +420,7 @@ function compactJob(job: RawJob): RawJob {
     logs: (job.logs || []).slice(-8),
     task_stats: job.task_stats,
     risk_summary: job.risk_summary,
+    investigation: job.investigation,
     crawl_status: job.crawl_status,
     analysis_status: job.analysis_status,
     available_actions: job.available_actions,

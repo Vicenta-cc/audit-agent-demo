@@ -17,7 +17,7 @@ export function TaskMetrics({ metrics }: TaskMetricsProps) {
   ];
 
   return (
-    <div className="task-metrics-cell" title="本任务全部已产出结果；未完成分析不代表无风险。风险内容按已确认风险结论统计，高危按风险等级统计。">
+    <div className="task-metrics-cell" title="本任务全部已产出结果；未完成分析不代表无风险。风险内容为高危与中危之和，高危内容为其中的高危部分。">
       <div className="metric-group">
         {progressItems.map((item) => (
           <MetricItem key={item.label} label={item.label} value={item.value} />

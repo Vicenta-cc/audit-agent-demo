@@ -1,8 +1,13 @@
+import { Fragment } from "react";
+import { ChevronDown, ChevronRight, Layers } from "lucide-react";
+import type { MonitorTaskGroup } from "./taskGroups";
 import type { MonitorTask } from "../../types/jobs";
 import { TaskRow } from "./TaskRow";
 
 interface TaskTableProps {
-  tasks: MonitorTask[];
+  groups: MonitorTaskGroup[];
+  expandedGroups: Set<string>;
+  onToggleGroup: (id: string) => void;
   openMenuId: string | null;
   onMenuChange: (taskId: string | null) => void;
   onOpenDetail: (task: MonitorTask, mode?: "detail" | "outputs") => void;
@@ -11,7 +16,9 @@ interface TaskTableProps {
 }
 
 export function TaskTable({
-  tasks,
+  groups,
+  expandedGroups,
+  onToggleGroup,
   openMenuId,
   onMenuChange,
   onOpenDetail,
@@ -34,18 +41,36 @@ export function TaskTable({
           操作
         </span>
       </div>
-      {tasks.map((task) => (
-        <TaskRow
-          key={task.id}
-          task={task}
-          menuOpen={openMenuId === task.id}
-          onMenuToggle={() => onMenuChange(openMenuId === task.id ? null : task.id)}
-          onMenuClose={() => onMenuChange(null)}
-          onOpenDetail={onOpenDetail}
-          onControl={onControl}
-          onDelete={onDelete}
-        />
-      ))}
+      {groups.map((group) => {
+        const rows = group.tasks.map((task) => (
+          <TaskRow key={task.id} task={task}
+            menuOpen={openMenuId === task.id}
+            onMenuToggle={() => onMenuChange(openMenuId === task.id ? null : task.id)}
+            onMenuClose={() => onMenuChange(null)} onOpenDetail={onOpenDetail}
+            onControl={onControl} onDelete={onDelete} />
+        ));
+        if (!group.workspaceId || group.totalTasks < 2) return <Fragment key={group.id}>{rows}</Fragment>;
+        const expanded = expandedGroups.has(group.id);
+        const childrenId = `task-group-${encodeURIComponent(group.id)}`;
+        return <Fragment key={group.id}>
+          <div className="task-session-header" role="row">
+            <div role="cell" aria-colspan={6}>
+              <button type="button" className="task-session-toggle" aria-expanded={expanded}
+                aria-controls={childrenId} onClick={() => onToggleGroup(group.id)}>
+                {expanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                <Layers size={20} aria-hidden="true" />
+                <strong>{group.title}</strong>
+                <span>{group.tasks.length === group.totalTasks ? `${group.totalTasks} 个子调查`
+                  : `匹配 ${group.tasks.length} / ${group.totalTasks} 个子调查`}</span>
+                <span className="task-session-toggle-hint">{expanded ? "收起" : "展开"}</span>
+              </button>
+            </div>
+          </div>
+          <div id={childrenId} role="rowgroup" className="task-session-children" hidden={!expanded}>
+            {rows}
+          </div>
+        </Fragment>;
+      })}
     </div>
   );
 }

@@ -52,13 +52,17 @@ export async function seedPreviewInvestigations() {
     activeId = created.workspace_session_id;
     handlePreviewInvestigation(new URL(`/api/investigation-workspaces/${encodeURIComponent(activeId)}/turns`, base), "POST", JSON.stringify({ content: title, client_message_id: `navigation-seed:${activeId}` }));
   }
+  previewJobs[0].investigation = { workspace_session_id: activeId, workspace_title: "城市文旅内容专项调查（模拟示例）",
+    round_number: 2, round_title: "城市文旅内容补充调查" };
+  previewJobs[2].investigation = { workspace_session_id: activeId, workspace_title: "城市文旅内容专项调查（模拟示例）",
+    round_number: 1, round_title: "城市文旅内容第一轮调查" };
   return activeId;
 }
 
 export function installPreviewApi({ failWorkspaceCreationOnce = false } = {}) {
   // This standalone preview uses a dedicated origin; discard only its monitor snapshots.
   try {
-    for (const key of ["saasv2:monitor-tasks:snapshot:v1", "saasv2:monitor-tasks:snapshot:v2"]) window.sessionStorage.removeItem(key);
+    for (const key of ["saasv2:monitor-tasks:snapshot:v1", "saasv2:monitor-tasks:snapshot:v2", "saasv2:monitor-tasks:snapshot:v3"]) window.sessionStorage.removeItem(key);
   } catch { /* File previews may not provide sessionStorage. */ }
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
   window.XHS_AUDIT_API_BASE = "https://preview.invalid";

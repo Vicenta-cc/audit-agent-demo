@@ -795,6 +795,17 @@ class InvestigationCreationConversationService:
             "presentation_stage": stage if draft else "",
         }, run.job_id if run else "")
 
+    def job_investigations(self, job_ids, *, principal: Principal) -> dict[str, dict[str, Any]]:
+        """Read grouping metadata only for active workspaces owned by this user."""
+        from .rounds import job_investigations
+
+        job_ids = tuple(job_ids)
+        if not job_ids:
+            return {}
+        sessions = self.store.list_active_workspace_keys(principal.id)
+        with self.tool_service.application_service.store._connect() as connection:
+            return job_investigations(connection, (session.id for session in sessions), principal.id, job_ids)
+
     def list_workspaces(self, *, principal: Principal, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         items = []
         item_job_ids: dict[str, str] = {}

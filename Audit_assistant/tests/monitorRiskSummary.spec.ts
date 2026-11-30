@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { computeTaskStats, mapJobsToMonitorTasks } from "../src/services/jobs";
+import { computeTaskStats, isRiskAuditResult, mapJobsToMonitorTasks } from "../src/services/jobs";
 import type { AuditResult, RawJob } from "../src/types/jobs";
 import { activateAuthenticatedUser } from "../src/services/apiClient";
 
@@ -28,7 +28,7 @@ test("missing aggregate remains unknown instead of taking zero or sampled risks"
 
 });
 
-test("review-only results are not confirmed risks and empty jobs have known zero", () => {
+test("review-only results without high or medium severity are not identified risks", () => {
   const [task] = mapJobsToMonitorTasks([{ ...oldJob, risk_summary: {
     status: "review", risk_count: 0, review_count: 1, high_count: 0, medium_count: 0, low_count: 0
   } }], [{ job_id: "old", decision: "review", risk_level: "low" }]);
@@ -39,12 +39,31 @@ test("review-only results are not confirmed risks and empty jobs have known zero
 });
 
 
+test("identified risk totals include high and medium results even without reject decisions", () => {
+  const outputs: AuditResult[] = [
+    { id: 1, job_id: "old", decision: "review", risk_level: "高风险", audit_completion_status: "partial" },
+    { id: 2, job_id: "old", decision: "review", risk_level: " medium " },
+    { id: 3, job_id: "old", risk_level: "MID" },
+    { id: 4, job_id: "old", decision: "review", risk_level: "low" }
+  ];
+  const [task] = mapJobsToMonitorTasks([{ ...oldJob, risk_summary: {
+    status: "review", risk_count: 0, review_count: 4, high_count: 1, medium_count: 2, low_count: 1
+  } }], outputs);
+  expect(task.metrics.outputs).toBe(3);
+  expect(task.metrics.highRisk).toBe(1);
+  expect(task.recentOutputs.map(item => item.id)).toEqual([1, 2, 3]);
+  expect(computeTaskStats([task]).confirmedRiskCount).toBe(3);
+  expect(isRiskAuditResult({ decision: "reject", risk_level: "low" })).toBe(false);
+});
+
+
 test("account changes clear both old and current monitor caches", () => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const values = new Map<string, string>([
     ["xhs-audit-active-user-id:v1", "alice"],
     ["saasv2:monitor-tasks:snapshot:v1", "old"],
-    ["saasv2:monitor-tasks:snapshot:v2", "current"],
+    ["saasv2:monitor-tasks:snapshot:v2", "old-semantics"],
+    ["saasv2:monitor-tasks:snapshot:v3", "current"],
     ["unrelated", "preserve"]
   ]);
   const storage = {
@@ -59,6 +78,7 @@ test("account changes clear both old and current monitor caches", () => {
     activateAuthenticatedUser("bob");
     expect(values.has("saasv2:monitor-tasks:snapshot:v1")).toBe(false);
     expect(values.has("saasv2:monitor-tasks:snapshot:v2")).toBe(false);
+    expect(values.has("saasv2:monitor-tasks:snapshot:v3")).toBe(false);
     expect(values.get("unrelated")).toBe("preserve");
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);

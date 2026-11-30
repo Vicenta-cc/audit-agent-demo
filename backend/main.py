@@ -3251,7 +3251,16 @@ def list_jobs(principal: Principal = Depends(principal_provider)):
     jobs = job_store.list_summaries(owner_user_id=owner, granted_job_ids=grants)
     # Only authorized jobs enter the aggregate; preview pagination never limits it.
     summaries = audit_result_store.risk_summaries_for_jobs(job["id"] for job in jobs)
-    return [enrich_job(job, risk_summary=summaries[job["id"]]) for job in jobs]
+    investigations = investigation_creation_conversation_service.job_investigations(
+        (job["id"] for job in jobs), principal=principal,
+    )
+    result = []
+    for job in jobs:
+        enriched = enrich_job(job, risk_summary=summaries[job["id"]])
+        if job["id"] in investigations:
+            enriched["investigation"] = investigations[job["id"]]
+        result.append(enriched)
+    return result
 
 
 @app.get("/api/job-policy-references")
@@ -3271,7 +3280,13 @@ def get_job(
     job_id: str, principal: Principal = Depends(principal_provider)
 ):
     _require_job(job_id, principal)
-    return enrich_job(job_store.get_summary(job_id))
+    enriched = enrich_job(job_store.get_summary(job_id))
+    investigation = investigation_creation_conversation_service.job_investigations(
+        (job_id,), principal=principal,
+    ).get(job_id)
+    if investigation:
+        enriched["investigation"] = investigation
+    return enriched
 
 
 @app.get("/api/jobs/{job_id}/audit-config-revisions")

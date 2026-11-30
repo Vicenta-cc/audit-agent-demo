@@ -104,7 +104,7 @@ export function TaskDetailDrawer({ task, mode, onClose, onControl }: TaskDetailD
               </div>
             ) : (
               <div className="drawer-empty">
-                {task.metrics.outputs === 0 ? "全部已产出结果中暂无已确认风险" : "本次预览未加载该任务的风险内容，请从任务列表查看全部产出。"}
+                {task.metrics.outputs === 0 ? "全部已产出结果中暂无高危或中危内容" : "本次预览未加载该任务的风险内容，请从任务列表查看全部产出。"}
               </div>
             )}
           </section>

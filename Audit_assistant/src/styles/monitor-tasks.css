@@ -1919,3 +1919,14 @@
     min-width: 1040px;
   }
 }
+
+/* Conversation groups reuse the existing table and per-task controls. */
+.task-session-header { border-top: 1px solid var(--color-border); background: #f8fafc; }
+.task-session-toggle { display: flex; align-items: center; gap: 12px; width: 100%; padding: 16px 18px; border: 0; background: transparent; color: var(--color-text-primary); text-align: left; cursor: pointer; }
+.task-session-toggle strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-session-toggle > svg { flex-shrink: 0; color: #64748b; }
+.task-session-toggle > span, .task-round-label { color: #64748b; font-size: 12px; }
+.task-session-toggle:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
+.task-session-children .task-info-cell { padding-left: 34px; }
+.task-round-label { display: block; margin-bottom: 3px; }
+@media (max-width: 1100px) { .task-session-header { min-width: 1040px; } }

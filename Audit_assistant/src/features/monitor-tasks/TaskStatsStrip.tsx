@@ -39,7 +39,7 @@ export function TaskStatsStrip({ stats, loading }: TaskStatsStripProps) {
     {
       label: "已识别风险",
       value: stats.confirmedRiskCount,
-      helper: "全部可见任务 · 已产出结果",
+      helper: "全部可见任务 · 高危 + 中危",
       icon: ShieldAlert,
       tone: "red"
     }

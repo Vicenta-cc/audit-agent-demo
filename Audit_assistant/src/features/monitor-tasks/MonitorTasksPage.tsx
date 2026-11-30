@@ -27,6 +27,7 @@ import { MonitorPageHeader } from "./MonitorPageHeader";
 import { TaskStatsStrip } from "./TaskStatsStrip";
 import { TaskToolbar } from "./TaskToolbar";
 import { TaskTable } from "./TaskTable";
+import { groupMonitorTasks } from "./taskGroups";
 import { TaskPagination } from "./TaskPagination";
 import { TaskDetailDrawer } from "./TaskDetailDrawer";
 
@@ -153,7 +154,8 @@ export function MonitorTasksPage() {
     const matched = snapshot.tasks.filter((task) => {
       const matchesKeyword =
         !keyword ||
-        [task.name, task.id, task.objectLabel, task.referencePlan, task.platformLabel, task.sourceLabel]
+        [task.name, task.id, task.objectLabel, task.referencePlan, task.platformLabel, task.sourceLabel,
+          task.raw.investigation?.workspace_title, task.raw.investigation?.round_title]
           .join(" ")
           .toLowerCase()
           .includes(keyword);
@@ -179,9 +181,23 @@ export function MonitorTasksPage() {
     });
   }, [query, snapshot.tasks, sortKey, sourceFilter, statusFilter]);
 
-  const pageCount = Math.max(1, Math.ceil(filteredTasks.length / pageSize));
+  const taskGroups = useMemo(() => groupMonitorTasks(filteredTasks, snapshot.tasks), [filteredTasks, snapshot.tasks]);
+  const expandedGroups = new Set(searchParams.getAll("expanded"));
+  const toggleGroup = (id: string) => {
+    setOpenMenuId(null);
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      const expanded = new Set(next.getAll("expanded"));
+      if (expanded.has(id)) expanded.delete(id);
+      else expanded.add(id);
+      next.delete("expanded");
+      expanded.forEach((value) => next.append("expanded", value));
+      return next;
+    }, { replace: true, state: location.state });
+  };
+  const pageCount = Math.max(1, Math.ceil(taskGroups.length / pageSize));
   const safePage = Math.min(page, pageCount);
-  const visibleTasks = filteredTasks.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const visibleGroups = taskGroups.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   useEffect(() => {
     if (!loading && page !== safePage) updateView({ page: safePage });
@@ -261,9 +277,11 @@ export function MonitorTasksPage() {
           <LoadingState label="正在加载监控任务..." />
         ) : error && !snapshot.tasks.length ? (
           <ErrorState message={error} onRetry={() => void loadData("initial")} />
-        ) : visibleTasks.length ? (
+        ) : visibleGroups.length ? (
           <TaskTable
-            tasks={visibleTasks}
+            groups={visibleGroups}
+            expandedGroups={expandedGroups}
+            onToggleGroup={toggleGroup}
             openMenuId={openMenuId}
             onMenuChange={setOpenMenuId}
             onOpenDetail={openDetail}
@@ -278,7 +296,8 @@ export function MonitorTasksPage() {
         )}
 
         <TaskPagination
-          total={filteredTasks.length}
+          total={taskGroups.length}
+          taskCount={filteredTasks.length}
           page={safePage}
           pageSize={pageSize}
           onPageChange={(value) => updateView({ page: value })}

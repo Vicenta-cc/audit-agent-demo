@@ -196,6 +196,12 @@ export interface AuditResultDetail {
 }
 
 export interface RawJob {
+  investigation?: {
+    workspace_session_id: string;
+    workspace_title: string;
+    round_number: number;
+    round_title: string;
+  } | null;
   id: string;
   status: JobStatus;
   platform?: string;

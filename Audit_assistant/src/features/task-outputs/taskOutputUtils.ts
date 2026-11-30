@@ -1,4 +1,4 @@
-import { fetchAuditResults, formatDateTime, getPlatformLabel, getResultTime } from "../../services/jobs";
+import { fetchAuditResults, formatDateTime, getPlatformLabel, getResultTime, getRiskSeverity } from "../../services/jobs";
 import type { AuditMediaAsset, AuditResult, MonitorTask } from "../../types/jobs";
 import type {
   ConfigHistoryItem,
@@ -12,9 +12,6 @@ import type {
   TaskOutputItem,
   TaskOutputSummary
 } from "../../types/taskOutputs";
-
-const highRiskValues = new Set(["high", "高", "高危", "高风险"]);
-const mediumRiskValues = new Set(["medium", "mid", "中", "中危", "中风险"]);
 
 // Keep the existing client-side evidence/library filters, but read every page.
 // Freeze the upper ID so a running task cannot extend this read indefinitely.
@@ -105,11 +102,11 @@ export function getAuthorName(output: AuditResult) {
 }
 
 export function getRiskLevel(output: AuditResult): RiskLevel {
-  const value = String(output.risk_level || "").trim().toLowerCase();
-  if (highRiskValues.has(value)) {
+  const severity = getRiskSeverity(output);
+  if (severity === "high") {
     return "高危";
   }
-  if (mediumRiskValues.has(value)) {
+  if (severity === "medium") {
     return "中危";
   }
   if (isNoRiskOutput(output)) {

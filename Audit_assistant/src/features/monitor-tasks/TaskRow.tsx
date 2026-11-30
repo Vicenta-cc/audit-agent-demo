@@ -45,7 +45,8 @@ export function TaskRow({
           <SourceIcon size={22} />
         </span>
         <span className="task-info-text task-info-content">
-          <strong className="task-name">{task.name}</strong>
+          {task.raw.investigation && <span className="task-round-label">第 {task.raw.investigation.round_number} 次调查</span>}
+          <strong className="task-name">{task.raw.investigation?.round_title || task.name}</strong>
           <span className="task-description">
             {task.sourceLabel} · {formatTaskObjectLabel(task)}
           </span>
@@ -125,7 +126,7 @@ function TaskDataProgress({ task }: { task: MonitorTask }) {
 
 function TaskRiskSummary({ task }: { task: MonitorTask }) {
   return (
-    <div className="task-running-group task-risk-cell task-table-cell" role="cell" title="本任务全部已产出结果；未完成分析不代表无风险。风险内容按已确认风险结论统计，高危按风险等级统计。">
+    <div className="task-running-group task-risk-cell task-table-cell" role="cell" title="本任务全部已产出结果；未完成分析不代表无风险。风险内容为高危与中危之和，高危内容为其中的高危部分。">
       <MetricLine label="风险内容" value={task.metrics.outputs} suffix="条" />
       <MetricLine label="高危内容" value={task.metrics.highRisk} suffix="条" danger={(task.metrics.highRisk ?? 0) > 0} />
     </div>

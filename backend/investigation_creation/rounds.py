@@ -3,28 +3,80 @@
 Use the existing transactional draft/receipt relationship as the single source of
 membership. Reading an older draft never changes which round is current.
 """
+import json
+
 from .errors import ConfigurationValidationError, PrincipalAccessDeniedError
 
 TOOL_NAMES = frozenset({'copy_investigation_draft', 'list_investigation_rounds'})
 
 
+# Both round projection and monitor grouping use this same committed membership.
+# Legacy receipts count only successful revision-one creations.
+_MEMBERSHIPS = """
+    WITH memberships AS (
+        SELECT session_id, draft_id FROM draft_creation_operations
+        WHERE principal=:principal AND state='CREATED'
+          AND session_id IN (SELECT value FROM json_each(:session_ids))
+        UNION
+        SELECT session_id,
+               CASE WHEN json_valid(response_json)
+                    THEN json_extract(response_json, '$.data.draft.id') END
+        FROM investigation_creation_tool_receipts
+        WHERE principal=:principal AND status='SUCCEEDED'
+          AND session_id IN (SELECT value FROM json_each(:session_ids))
+          AND tool_name IN ('create_investigation_draft','use_ruleset_proposal')
+          AND CASE WHEN json_valid(response_json) THEN
+              json_extract(response_json,'$.status')='ok' AND
+              json_extract(response_json,'$.data.draft.current_revision')=1 END
+    )
+"""
+
+
 def draft_ids(connection, session_id, principal):
-    # Include legacy creations only when a successful receipt records revision one.
-    rows = connection.execute("""
-        SELECT d.id FROM investigation_drafts d WHERE d.owner_principal=? AND d.id IN (
-            SELECT draft_id FROM draft_creation_operations
-            WHERE session_id=? AND principal=? AND state='CREATED'
-            UNION
-            SELECT json_extract(response_json, '$.data.draft.id')
-            FROM investigation_creation_tool_receipts
-            WHERE session_id=? AND principal=? AND status='SUCCEEDED'
-              AND tool_name IN ('create_investigation_draft','use_ruleset_proposal')
-              AND CASE WHEN json_valid(response_json) THEN
-                  json_extract(response_json,'$.status')='ok' AND
-                  json_extract(response_json,'$.data.draft.current_revision')=1 END
-        ) ORDER BY d.rowid
-    """, (principal, session_id, principal, session_id, principal))
+    rows = connection.execute(_MEMBERSHIPS + """
+        SELECT d.id FROM investigation_drafts d
+        JOIN memberships m ON m.draft_id=d.id
+        WHERE d.owner_principal=:principal AND m.session_id=:session_id
+        ORDER BY d.rowid
+    """, {'principal': principal, 'session_id': session_id, 'session_ids': json.dumps((session_id,))})
     return [row[0] for row in rows]
+
+
+def job_investigations(connection, session_ids, principal, job_ids):
+    """Project authorized jobs into active, owned workspaces without loading runs.
+
+    Number all committed drafts before filtering jobs, so an unstarted round or
+    an inaccessible job cannot renumber the remaining child investigations.
+    """
+    session_ids, job_ids = tuple(session_ids), tuple(job_ids)
+    if not session_ids or not job_ids:
+        return {}
+    rows = connection.execute(_MEMBERSHIPS + """
+        , ordered_rounds AS (
+            SELECT m.session_id, d.id, d.title,
+                ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY d.rowid) AS round_number,
+                FIRST_VALUE(d.title) OVER (PARTITION BY m.session_id ORDER BY d.rowid) AS workspace_title
+            FROM memberships m JOIN investigation_drafts d ON d.id=m.draft_id
+            WHERE d.owner_principal=:principal
+              AND m.session_id IN (SELECT value FROM json_each(:session_ids))
+        )
+        SELECT r.job_id, o.session_id, o.workspace_title, o.round_number, o.title
+        FROM ordered_rounds o JOIN investigation_runs r ON r.draft_id=o.id
+        WHERE r.owner_principal=:principal
+          AND r.job_id IN (SELECT value FROM json_each(:job_ids))
+        ORDER BY o.session_id, o.round_number
+    """, {'principal': principal, 'session_ids': json.dumps(session_ids),
+          'job_ids': json.dumps(job_ids)})
+    result, ambiguous = {}, set()
+    for job_id, session_id, workspace_title, number, title in rows:
+        metadata = {'workspace_session_id': session_id,
+                    'workspace_title': workspace_title or '调查会话',
+                    'round_number': number, 'round_title': title}
+        if job_id in result and result[job_id] != metadata:
+            # Inconsistent historical links cannot establish one parent group.
+            ambiguous.add(job_id)
+        result[job_id] = metadata
+    return {job_id: metadata for job_id, metadata in result.items() if job_id not in ambiguous}
 
 
 def require_member(connection, session_id, principal, draft_id):
