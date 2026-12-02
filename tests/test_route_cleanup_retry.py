@@ -136,14 +136,35 @@ def test_route_ending_busy_is_bounded_and_retry_is_idempotent(tmp_path):
     try:
         start = time.monotonic()
         with pytest.raises(sqlite3.OperationalError):
-            routes._poll_end_route_operation(bundle)
+            routes.end_route_operation(bundle, cleanup_retry=True)
         assert time.monotonic() - start < .5
     finally:
         release_writer(child)
-    assert routes._poll_end_route_operation(bundle)
-    assert routes._poll_end_route_operation(bundle)
+    routes.end_route_operation(bundle, cleanup_retry=True)
+    routes.end_route_operation(bundle, cleanup_retry=True)
     with closing(sqlite3.connect(store.db_path)) as db:
         assert db.execute('SELECT state FROM route_operations').fetchone() == ('ended',)
+
+
+@pytest.mark.parametrize('conflict', ['context', 'owner', 'child', 'ack'])
+def test_unpublished_cleanup_refuses_conflicting_issue_evidence(tmp_path, conflict):
+    from dataclasses import replace
+    store = routes.RouteOperationStore(str(tmp_path / 'routes.sqlite3'))
+    expected = routes.RouteOperation.create(owner_id='owner', account_id='account', profile_key='profile',
+        route_mode='legacy_direct', expires_at=time.time() + 100, context_id='context', snapshot_digest='a' * 64)
+    operation = {'context': replace(expected, context_id='different'),
+                 'owner': replace(expected, owner_id='other')}.get(conflict, expected)
+    store.issue(operation)
+    if conflict == 'child':
+        store.record_child(operation.operation_id, owner_id=operation.owner_id, lease_version=1, child_pgid=123)
+    if conflict == 'ack':
+        store.ack(operation.operation_id, owner_id=operation.owner_id, lease_version=1,
+                  snapshot_digest=operation.snapshot_digest, context_id=operation.context_id)
+    with closing(sqlite3.connect(store.db_path)) as db:
+        before = db.execute('SELECT * FROM route_operations').fetchone()
+        with pytest.raises(routes.CollectionRouteError, match='PROXY_BUSY'):
+            store.end_unpublished(expected, cleanup_retry=True)
+        assert db.execute('SELECT * FROM route_operations').fetchone() == before
 
 
 def test_route_ending_does_not_wait_for_store_mutex(tmp_path):

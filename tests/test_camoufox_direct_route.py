@@ -511,3 +511,105 @@ def test_direct_investigation_rejects_residual_account_binding(direct, monkeypat
     with pytest.raises(app.CollectionRouteError, match='PROXY_CONFIG_INVALID'):
         app.acquire_route_execution(account['id'], 'job', 'owner', account_store=accounts,
                                     direct_egress_pin=pin, investigation_collection=True)
+
+
+@pytest.mark.parametrize('secondary', [False, True], ids=['acquire', 'renew_phase'])
+@pytest.mark.parametrize('committed', [False, True], ids=['before_commit', 'after_commit'])
+def test_route_issue_failure_before_child_releases_only_its_route(direct, monkeypatch, tmp_path,
+                                                                  secondary, committed):
+    accounts, account = direct
+    monkeypatch.setattr(app.settings, 'task_resource_lock_dir', tmp_path / 'locks')
+    accounts.save_auth_state(account['id'], 'fixture-encrypted-state')
+    accounts.observe_shared_exit('203.0.113.9', service_exit=True)
+
+    def acquire():
+        return app.acquire_route_execution(account['id'], 'crawl', 'owner', account_store=accounts)
+
+    bundle = acquire() if secondary else None
+    issue = app.RouteOperationStore.issue
+
+    def fail_issue(store, operation):
+        if committed:
+            issue(store, operation)
+        raise RuntimeError('issue result lost')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.RouteOperationStore, 'issue', fail_issue)
+        if secondary:
+            try:
+                with pytest.raises(RuntimeError, match='issue result lost'):
+                    app.renew_same_route_phase(bundle)
+            finally:
+                bundle.close()
+        else:
+            with pytest.raises(app.CollectionRouteError):
+                acquire()
+    with sqlite3.connect(app.settings.request_scheduler_db) as conn:
+        assert conn.execute('SELECT state FROM route_operations').fetchall() == [('ended',)] * (secondary + committed)
+    acquire().close()
+
+
+def test_owner_retries_lost_issue_readback_before_unlocking(direct, monkeypatch, tmp_path):
+    from backend.task_admission.resources import account_lock_path, file_lease
+    accounts, account = direct
+    monkeypatch.setattr(app.settings, 'task_resource_lock_dir', tmp_path / 'locks')
+    accounts.save_auth_state(account['id'], 'fixture-encrypted-state')
+    accounts.observe_shared_exit('203.0.113.9', service_exit=True)
+    bundle = app.acquire_route_execution(account['id'], 'crawl', 'owner', account_store=accounts)
+    store = bundle.route_operation_store
+    issue = store.issue
+
+    def lose_issue_result(operation):
+        issue(operation)
+        raise RuntimeError('issue result lost')
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError('database busy')
+
+    lock_path = account_lock_path('dy', account['id'])
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, 'issue', lose_issue_result)
+            patch.setattr(store, 'end_unpublished', unavailable)
+            with pytest.raises(RuntimeError, match='issue result lost'):
+                app.renew_same_route_phase(bundle)
+            with pytest.raises(sqlite3.OperationalError):
+                bundle.close()
+            with file_lease(lock_path) as acquired:
+                assert not acquired
+        deadline = time.monotonic() + 3
+        while bundle.pass_fds and time.monotonic() < deadline:
+            time.sleep(.01)
+        with file_lease(lock_path) as acquired:
+            assert acquired
+        with sqlite3.connect(store.db_path) as conn:
+            assert conn.execute('SELECT state FROM route_operations').fetchall() == [('ended',), ('ended',)]
+    finally:
+        bundle.close()
+
+
+def test_cancel_after_issue_closes_route_and_manual_login_claim(direct, monkeypatch, tmp_path):
+    from asyncio import CancelledError
+    from backend.task_admission.resources import account_lock_path, file_lease
+    accounts, account = direct
+    monkeypatch.setattr(app.settings, 'task_resource_lock_dir', tmp_path / 'locks')
+    accounts.observe_shared_exit('203.0.113.9', service_exit=True)
+    cancelled = CancelledError('login cancelled')
+    issue = app.RouteOperationStore.issue
+
+    def cancel_after_commit(store, operation):
+        issue(store, operation)
+        raise cancelled
+
+    monkeypatch.setattr(app.RouteOperationStore, 'issue', cancel_after_commit)
+    with pytest.raises(CancelledError) as error:
+        app.acquire_route_execution(account['id'], 'login', 'owner', account_store=accounts,
+                                    human_login_operation_id='login', allow_probe=True)
+    assert error.value is cancelled
+    with sqlite3.connect(app.settings.request_scheduler_db) as db:
+        assert db.execute('SELECT state FROM route_operations').fetchall() == [('ended',)]
+    with accounts._connect() as db:
+        claim = db.execute('SELECT state,result FROM crawler_manual_recovery_operations').fetchone()
+        assert tuple(claim) == ('finished', 'uncertain')
+    with file_lease(account_lock_path('dy', account['id'])) as acquired:
+        assert acquired

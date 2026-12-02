@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass, asdict, replace
 from functools import lru_cache
 from pathlib import Path
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 from .config import settings
 
@@ -196,6 +196,25 @@ class RouteOperationStore:
                 VALUES(?,?,?,?,?,?,?, ?,?,?)''', (operation.operation_id, operation.lease_id, operation.lease_version,
                 operation.owner_id, operation.account_id, 'issued', payload, operation.expires_at, now, now))
             return self._row(conn.execute('SELECT * FROM route_operations WHERE operation_id=?', (operation.operation_id,)).fetchone())
+
+    def end_unpublished(self, operation, *, cleanup_retry=False):
+        """The issuing parent never passed this snapshot to a child."""
+        import sqlite3
+        with _route_store_lock(self._lock, cleanup_retry=cleanup_retry), closing(
+                sqlite3.connect(self.db_path, timeout=.05 if cleanup_retry else 5)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = self._row(conn.execute('SELECT * FROM route_operations WHERE operation_id=?',
+                                         (operation.operation_id,)).fetchone())
+            if row is None:
+                return
+            if (row['request'] != operation.to_dict() or row['owner_id'] != operation.owner_id
+                    or row['account_id'] != operation.account_id or row['lease_id'] != operation.lease_id
+                    or row['lease_version'] != operation.lease_version or row['ack'] is not None
+                    or row['child_pgid'] is not None or row['state'] not in ('issued', 'ended')):
+                raise CollectionRouteError('PROXY_BUSY')
+            if row['state'] == 'issued':
+                conn.execute("UPDATE route_operations SET state='ended',updated_at=? WHERE operation_id=?",
+                             (time.time(), operation.operation_id))
 
     def ack(self, operation_id, *, owner_id, lease_version, snapshot_digest='', context_id=''):
         import sqlite3
@@ -583,7 +602,7 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
         if interactive_login and (account_store.direct_exit_paused()
                 or fresh.observed_exit_ip != snapshot.observed_exit_ip or fresh.exit_generation != snapshot.exit_generation):
             raise CollectionRouteError('PROXY_REVISION_MISMATCH')
-    except Exception:
+    except BaseException:
         bundle.close()
         raise
     if snapshot is not None and (getattr(settings, 'crawler_safety_enabled', False) or snapshot.route_mode == 'legacy_direct'):
@@ -646,23 +665,21 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
                 exit_generation=managed.exit_generation, expires_at=expiry, context_id=managed.context_id,
                 scope_ids=managed.scope_ids, snapshot_digest=managed.snapshot_digest, proxy_expires_at=managed.expires_at or 0)
             bundle.route_operation_store = RouteOperationStore(str(settings.request_scheduler_db.resolve()))
+            token = bundle.account_store.admit_route(account_id, managed.observed_exit_ip, managed.exit_generation, managed.operation_id, recovery_claim=recovery_claim, login_bootstrap=managed.login_bootstrap,
+                require_healthy_exit=interactive_login, **_pinned_admission(managed))
+            bundle.add_closer(lambda: bundle.account_store.release_route_admission(token),
+                retry=lambda: _poll_release_admission(bundle.account_store, token))
+            _issue_route_operation(bundle, managed, operation)
+        except BaseException as exc:
             try:
-                token = bundle.account_store.admit_route(account_id, managed.observed_exit_ip, managed.exit_generation, managed.operation_id, recovery_claim=recovery_claim, login_bootstrap=managed.login_bootstrap,
-                    require_healthy_exit=interactive_login, **_pinned_admission(managed))
-                bundle.add_closer(lambda: bundle.account_store.release_route_admission(token),
-                    retry=lambda: _poll_release_admission(bundle.account_store, token))
-                bundle.route_operation_store.issue(operation)
-                bundle.add_closer(lambda: end_route_operation(bundle),
-                    retry=lambda: _poll_end_route_operation(bundle))
-            except Exception:
-                bundle.close()
-                raise
-            bundle.snapshot = managed
-        except Exception as exc:
-            bundle.close()
-            if acquired_claim:
-                bundle.account_store.finish_manual_recovery(account_id, human_login_operation_id,
-                    acquired_claim, 'uncertain', owner_id=owner_id)
+                with ExitStack() as cleanup:
+                    if acquired_claim:
+                        cleanup.callback(bundle.account_store.finish_manual_recovery, account_id,
+                            human_login_operation_id, acquired_claim, 'uncertain', owner_id=owner_id)
+                    bundle.close()
+            finally:
+                if not isinstance(exc, Exception):
+                    raise exc
             raise _safe_error(exc) from None
     return bundle
 
@@ -757,12 +774,37 @@ def _route_operation_row(store, snapshot, *, cleanup_retry=False):
     return row
 
 
-def end_route_operation(bundle, *, cleanup_retry=False):
+def _issue_route_operation(bundle, snapshot, operation):
+    store = bundle.route_operation_store
+    issue_state = 'issuing'
+
+    def close(*, cleanup_retry=False):
+        if issue_state == 'issuing':
+            return False
+        if issue_state == 'unpublished':
+            store.end_unpublished(operation, cleanup_retry=cleanup_retry)
+        else:
+            end_route_operation(bundle, snapshot=snapshot, cleanup_retry=cleanup_retry)
+        return True
+
+    # Register before issue: a commit can succeed even if its result is lost.
+    # Each phase keeps its own identity when the bundle later changes snapshots.
+    bundle.add_closer(close, retry=lambda: close(cleanup_retry=True))
+    try:
+        store.issue(operation)
+        bundle.snapshot = snapshot
+    except BaseException:
+        issue_state = 'unpublished'
+        raise
+    issue_state = 'published'
+
+
+def end_route_operation(bundle, *, snapshot=None, cleanup_retry=False):
     """End only after later-registered child/browser drain callbacks succeeded."""
     store = getattr(bundle, 'route_operation_store', None)
     if store is None:
         return
-    snapshot = bundle.snapshot
+    snapshot = snapshot or bundle.snapshot
     row = _route_operation_row(store, snapshot, cleanup_retry=cleanup_retry)
     if row['state'] == 'ended':
         return
@@ -770,11 +812,6 @@ def end_route_operation(bundle, *, cleanup_retry=False):
                      lease_version=row['lease_version'], cleanup_retry=cleanup_retry)
     store.transition(snapshot.operation_id, state='ended', owner_id=snapshot.owner_id,
                      lease_version=row['lease_version'], cleanup_retry=cleanup_retry)
-
-
-def _poll_end_route_operation(bundle):
-    end_route_operation(bundle, cleanup_retry=True)
-    return True
 
 
 class RouteConfigPipe:
@@ -1534,8 +1571,7 @@ def renew_same_route_phase(bundle, *, allowed_borrowers=1):
         **_pinned_admission(new))
     bundle.add_closer(lambda:bundle.account_store.release_route_admission(token),
         retry=lambda: _poll_release_admission(bundle.account_store, token))
-    bundle.route_operation_store.issue(operation)
-    bundle.snapshot=new
+    _issue_route_operation(bundle, new, operation)
     bundle.route_error=None
 
 

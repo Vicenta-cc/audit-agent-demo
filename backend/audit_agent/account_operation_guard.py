@@ -66,6 +66,15 @@ def register_account_operation_borrower(borrower):
         value[1]['_borrowed_routes'].append(borrower)
 
 
+def _account_stopped(account_id):
+    from .crawler_route import assert_fresh_account_stopped, CollectionRouteError
+    try:
+        assert_fresh_account_stopped(account_id, timeout=.05)
+    except CollectionRouteError:
+        return False
+    return True
+
+
 def account_operation_drain_check():
     """Capture operation-local references for later bounded owner polling."""
     value = _operation.get()
@@ -75,11 +84,7 @@ def account_operation_drain_check():
     owned, borrowed = intent['_owned_bundles'], intent['_borrowed_routes']
     def drained():
         if not owned and not borrowed:
-            from .crawler_route import assert_fresh_account_stopped, CollectionRouteError
-            try:
-                assert_fresh_account_stopped(intent['account_id'], timeout=.05)
-            except CollectionRouteError:
-                return False
+            return _account_stopped(intent['account_id'])
         return (all(not bundle.pass_fds for bundle in owned)
                 and all(not borrower._active and not borrower._bundle.pass_fds
                         for borrower in borrowed))
@@ -176,9 +181,11 @@ def protected_account_operation(accounts, account_id, *, token, job_id, owner_id
             outcome, message = 'non_auth_error', ''
         elif handle.outcome is None:
             # The original call must still report pending. Only its cleanup poll
-            # can release the FD; ordinary collection remains fenced by the row.
+            # can release the FD. Closed local handles do not prove that a
+            # durable route or the profile browser has stopped.
             return (maintenance and current['state'] == 'pending' and state['check'] is not None
-                    and cancelled_check is not None and cancelled_check() is True)
+                    and cancelled_check is not None and cancelled_check() is True
+                    and _account_stopped(account_id))
         else:
             outcome, message = handle.outcome, handle.message
         if current['state'] != 'pending':

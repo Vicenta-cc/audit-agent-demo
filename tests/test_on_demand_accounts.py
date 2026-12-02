@@ -1,6 +1,7 @@
 """Real account flocks/authorization/ledger; Route probes and platform are absent."""
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+import fcntl
 import selectors
 import sqlite3
 import subprocess
@@ -12,7 +13,9 @@ import pytest
 from cryptography.fernet import Fernet
 
 from backend.audit_agent import on_demand_accounts as module
-from backend.audit_agent.account_operation_guard import register_account_operation_borrower
+from backend.audit_agent.account_operation_guard import (
+    register_account_operation_borrower, register_account_operation_bundle,
+)
 from backend.audit_agent.account_operation_store import AccountOperationPending, AccountOperationStore
 from backend.audit_agent.auth_state_cipher import AuthStateCipher
 from backend.audit_agent.collection_recovery import BudgetPlan
@@ -153,6 +156,61 @@ def test_cancelled_drained_claim_hands_pending_to_verified_login(pool_setup):
         handle = login_handle()
         assert handle is not None
     assert s.accounts.get_account_operation(token)['state'] == 'recovered'
+
+
+@pytest.mark.parametrize('remaining', ['issued_route', 'open_browser'])
+def test_cancelled_claim_keeps_physical_lock_until_route_and_browser_stop(pool_setup, remaining, monkeypatch):
+    s = pool_setup
+    account = s.ids[0]
+    # Drive this owner's maintenance polls explicitly so the background thread
+    # cannot race the independent flock observation.
+    held_bundles = set()
+    retain = resources._retain_failed_drain
+
+    def retain_for_poll(bundle):
+        if bundle.account_id == account:
+            held_bundles.add(bundle)
+        else:
+            retain(bundle)
+
+    monkeypatch.setattr(resources, '_retain_failed_drain', retain_for_poll)
+    with ExitStack() as active:
+        with pytest.raises(AccountOperationPending):
+            with s.pool.claim('detail') as claimed:
+                route = resources.ExecutionLeaseBundle('job', s.owners[0], account)
+                route.account_store = s.accounts
+                assert route.acquire()
+                register_account_operation_bundle(route)
+                assert route.close()
+
+                if remaining == 'issued_route':
+                    db = active.enter_context(closing(sqlite3.connect(resources.settings.request_scheduler_db,
+                                                                      isolation_level=None)))
+                    db.execute('CREATE TABLE route_operations(account_id TEXT, state TEXT, child_pgid INTEGER)')
+                    db.execute("INSERT INTO route_operations VALUES (?, 'issued', NULL)", (account,))
+                    active.callback(db.execute, "UPDATE route_operations SET state='ended' WHERE account_id=?", (account,))
+                else:
+                    profile = resources.settings.crawler_camoufox_state_root / 'profiles' / resources.digest('dy:' + account)
+                    profile.mkdir(parents=True, exist_ok=True)
+                    browser_lock = active.enter_context((profile / 'adapter.lock').open('a+b'))
+                    fcntl.flock(browser_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise RuntimeError('detail outcome unknown')
+
+        s.admission.cancel('run', s.owners[0])
+        assert s.admission.settle('run', stopped=True)
+        # A poll accepts at most one closer. A second poll can release the FD.
+        owner_bundle, = held_bundles
+        for _ in range(2):
+            owner_bundle.poll_close()
+        with resources.account_lock_path('dy', account).open('a+b') as observer:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    owner_bundle.poll_close()
+    assert owner_bundle.poll_close()
+    with resources.account_lock_path('dy', account).open('a+b') as observer:
+        fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert s.accounts.get_account_operation(claimed.operation.token)['state'] == 'pending'
 
 
 def test_failure_without_user_cancellation_retains_unknown_claim(pool_setup):
