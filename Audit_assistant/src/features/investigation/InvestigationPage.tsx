@@ -47,6 +47,7 @@ import { InvestigationCenterArea } from "./InvestigationCenterArea";
 import { DeleteSessionDialog } from "./DeleteSessionDialog";
 import { InvestigationContextDrawer, type DrawerType } from "./InvestigationContextDrawer";
 import { createProfileInvestigation, initialTargetPrompt, type ProfileInvestigationTarget } from "../../services/investigationCreation";
+import { KnowledgeCenterPage } from "../../pages/KnowledgeCenterPage";
 import { FocusUsersPage } from "../focus-users/FocusUsersPage";
 import { CrawlerAccountsPage } from "../crawler-accounts/CrawlerAccountsPage";
 import { buildPublishedReportSummary } from "./publishedReportSession";
@@ -565,12 +566,15 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   const [activeDrawer, setActiveDrawer] = useState<DrawerType>(null);
   const [drawerSnapshot, setDrawerSnapshot] = useState<import("../../types/investigation").ChatMessage | null>(null);
   const workspacePathname = location.pathname.replace(/\/+$/, "").toLowerCase();
-  const requestedView = new URLSearchParams(location.search).get("view");
+  const searchParams = new URLSearchParams(location.search);
+  const requestedView = searchParams.get("view");
+  const ruleSetId = searchParams.get("ruleSetId") || undefined;
   const activeSubView: SubViewType = workspacePathname.startsWith("/tasks") ? "tasks"
     : workspacePathname === "/risk" ? "risk"
     : workspacePathname === "/users" ? "users"
     : workspacePathname === "/crawler-accounts" ? "crawler-accounts"
-    : requestedView === "users" || requestedView === "crawler-accounts" || requestedView === "task-settings"
+    : requestedView === "audit-rules" || requestedView === "slang-library"
+      || requestedView === "users" || requestedView === "crawler-accounts" || requestedView === "task-settings"
       ? requestedView : initialSubView;
 
   const setActiveSubView = (view: SubViewType) => {
@@ -2680,6 +2684,8 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
                 {activeSubView === "users" && "重点用户管理"}
                 {activeSubView === "crawler-accounts" && "采集账号管理"}
                 {activeSubView === "task-settings" && "采集与分析设置"}
+                {activeSubView === "audit-rules" && "审核规则"}
+                {activeSubView === "slang-library" && "黑话库"}
                 {activeSubView === "tasks" && "监控任务"}
                 {activeSubView === "risk" && "风险研判"}
               </span>
@@ -2692,6 +2698,16 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
             {activeSubView === "users" && <FocusUsersPage onInvestigate={openNewWorkspace} />}
             {activeSubView === "crawler-accounts" && <CrawlerAccountsPage />}
             {activeSubView === "task-settings" && <TaskSettingsPage />}
+            {(activeSubView === "audit-rules" || activeSubView === "slang-library") && (
+              <KnowledgeCenterPage
+                key={`${activeSubView}:${ruleSetId || ""}`}
+                embedded
+                initialRuleSetId={ruleSetId}
+                initialTab={activeSubView === "audit-rules" ? "rulesets" : "recall"}
+                onBack={() => setActiveSubView(null)}
+                onOpenRuleAssistant={() => setActiveSubView(null)}
+              />
+            )}
             {(activeSubView === "tasks" || activeSubView === "risk") && <Outlet context={{ openProfileInvestigation: openNewWorkspace }} />}
           </div>
         </div>

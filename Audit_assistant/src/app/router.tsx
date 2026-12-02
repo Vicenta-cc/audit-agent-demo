@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useParams } from "react-router-dom";
 import { AdminUsersPage } from "../features/auth/AdminUsersPage";
 import { MonitorTasksPage } from "../features/monitor-tasks/MonitorTasksPage";
 import { AnalysisRecordsPage } from "../features/investigation/AnalysisRecordsPage";
@@ -11,6 +11,12 @@ import { LexiconCandidatePreviewPage } from "../features/rule-assistant/LexiconC
 import { TaskOutputDetailPage } from "../features/task-outputs/TaskOutputDetailPage";
 import { TaskOutputsPage } from "../features/task-outputs/TaskOutputsPage";
 
+function RuleStructureRedirect() {
+  const { ruleSetId } = useParams();
+  const search = new URLSearchParams({ view: "audit-rules", ruleSetId: ruleSetId! });
+  return <Navigate to={`/investigation?${search}`} replace />;
+}
+
 export function AppRouter() {
   return (
     <Routes>
@@ -19,6 +25,10 @@ export function AppRouter() {
       <Route path="/investigation/:investigationId/report" element={<InvestigationReportPage />} />
       <Route path="/investigation/:investigationId/report/evidence" element={<InvestigationEvidenceAppendixPage />} />
       <Route path="/investigation/:investigationId/analysis-records" element={<AnalysisRecordsPage />} />
+      <Route path="/knowledge-center" element={<Navigate to="/investigation?view=audit-rules" replace />} />
+      <Route path="/rule-assistant/rulesets" element={<Navigate to="/investigation?view=audit-rules" replace />} />
+      <Route path="/rule-assistant/lexicons" element={<Navigate to="/investigation?view=slang-library" replace />} />
+      <Route path="/rule-assistant/structure/:ruleSetId" element={<RuleStructureRedirect />} />
       <Route path="/rule-assistant/import-preview/:previewId" element={<RuleCandidatePreviewPage />} />
       <Route path="/rule-assistant/lexicon-preview/:conversationId" element={<LexiconCandidatePreviewPage />} />
       <Route element={<InvestigationPage />}>
