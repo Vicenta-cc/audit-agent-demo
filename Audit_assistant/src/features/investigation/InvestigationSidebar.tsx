@@ -7,6 +7,8 @@ import {
   Radar,
   SlidersHorizontal,
   ContactRound,
+  BookOpen,
+  Tags,
   PanelLeftClose,
   MoreVertical,
   ShieldAlert
@@ -14,7 +16,7 @@ import {
 import type { InvestigationSession } from "../../types/investigation";
 import { sortInvestigationSessions } from "./sessionOrdering";
 
-export type SubViewType = "users" | "crawler-accounts" | "tasks" | "risk" | "task-settings" | null;
+export type SubViewType = "users" | "crawler-accounts" | "tasks" | "risk" | "task-settings" | "audit-rules" | "slang-library" | null;
 
 interface InvestigationSidebarProps {
   sessions: InvestigationSession[];
@@ -233,6 +235,12 @@ export function InvestigationSidebar({
               <ContactRound size={15} />
               <span>采集账号</span>
             </button>
+            <button type="button" className={`inv-nav-item ${activeSubView === "audit-rules" ? "is-active" : ""}`}
+              aria-current={activeSubView === "audit-rules" ? "page" : undefined}
+              onClick={() => onSelectSubView?.("audit-rules")}><BookOpen size={15} /><span>审核规则</span></button>
+            <button type="button" className={`inv-nav-item ${activeSubView === "slang-library" ? "is-active" : ""}`}
+              aria-current={activeSubView === "slang-library" ? "page" : undefined}
+              onClick={() => onSelectSubView?.("slang-library")}><Tags size={15} /><span>黑话库</span></button>
           </div>
         </div>
       </div>
