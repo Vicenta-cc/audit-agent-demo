@@ -5,16 +5,20 @@ import selectors
 import sqlite3
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
 
 from backend.audit_agent import on_demand_accounts as module
+from backend.audit_agent.account_operation_guard import register_account_operation_borrower
+from backend.audit_agent.account_operation_store import AccountOperationPending, AccountOperationStore
 from backend.audit_agent.auth_state_cipher import AuthStateCipher
 from backend.audit_agent.collection_recovery import BudgetPlan
 from backend.audit_agent.collection_recovery_store import CollectionRecoveryStore
 from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+from backend.audit_agent.crawler_login_operation_store import CrawlerLoginOperationStore
 from backend.audit_agent.crawler_route import CollectionRouteError
 from backend.application_auth.store import AuthStore
 from backend.investigation_creation.errors import LeaseLostError
@@ -104,6 +108,65 @@ print('ready',flush=True);sys.stdin.read()
         yield release
     finally:
         release()
+
+
+def test_cancelled_drained_claim_hands_pending_to_verified_login(pool_setup):
+    s = pool_setup
+    account = s.ids[0]
+    owner = s.owners[0]
+    borrower = SimpleNamespace(account_id=account, _active=True, _bundle=SimpleNamespace(pass_fds=()))
+    with pytest.raises(AccountOperationPending):
+        with s.pool.claim('detail') as claimed:
+            token = claimed.operation.token
+            register_account_operation_borrower(borrower)
+            raise RuntimeError('detail outcome unknown')
+
+    def login_handle():
+        return resources.acquire_account_handle('dy', account, account_store=s.accounts,
+                                                auth_recovery=True, recover_stopped=True)
+
+    s.admission.cancel('run', owner)
+    borrower._active = False
+    assert login_handle() is None  # Cancellation requested; execution is still reserved.
+    borrower._active = True
+    assert s.admission.settle('run', stopped=True)
+    assert login_handle() is None  # Terminal task, but an operation still borrows the route.
+    borrower._active = False
+    deadline = time.monotonic() + 3
+    while (handle := login_handle()) is None:
+        assert time.monotonic() < deadline, 'the drained account is still locked'
+        time.sleep(.02)
+
+    logins = CrawlerLoginOperationStore(s.accounts, s.pool.cipher)
+    for stage in ('cancelled', 'failed', 'committed'):
+        with handle:
+            login = logins.begin(account_id=account, owner_user_id=owner, application_session_id='session',
+                                 owner_token_hash='owner', request_key_hash=stage, request_fingerprint=stage)
+            AccountOperationStore(s.accounts).record_stopped(account, login['id'], handle)
+            if stage == 'committed':
+                logins.mark_stage(login['id'], 'profile_ready', profile_authority_established=1)
+                logins.commit_auth(login['id'], 'new-offline-state', 'identity-A')
+                break
+            logins.mark_stage(login['id'], stage)
+        assert s.accounts.get_account_operation(token)['state'] == 'pending'
+        assert resources.acquire_account_handle('dy', account, account_store=s.accounts) is None
+        handle = login_handle()
+        assert handle is not None
+    assert s.accounts.get_account_operation(token)['state'] == 'recovered'
+
+
+def test_failure_without_user_cancellation_retains_unknown_claim(pool_setup):
+    s = pool_setup
+    with pytest.raises(AccountOperationPending):
+        with s.pool.claim('detail') as claimed:
+            raise RuntimeError('unknown')
+    assert s.admission.settle('run', stopped=True, reason='interrupted')
+    try:
+        assert resources.acquire_account_handle('dy', claimed.account['id'], account_store=s.accounts,
+                                                auth_recovery=True, recover_stopped=True) is None
+        assert s.accounts.get_account_operation(claimed.operation.token)['state'] == 'pending'
+    finally:
+        claimed.operation.confirm_non_auth_failure()
 
 
 @pytest.mark.parametrize('occupied', [1, 2])

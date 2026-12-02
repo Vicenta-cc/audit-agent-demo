@@ -1,6 +1,7 @@
 """Local operation identity for pending-result checks, never an authorization grant."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 
 _operation = ContextVar('account_operation_identity', default=None)
@@ -133,12 +134,12 @@ class AccountOperationHandle:
 
 @contextmanager
 def protected_account_operation(accounts, account_id, *, token, job_id, owner_id,
-                                stopped_check=None):
+                                stopped_check=None, cancelled_check=None):
     """Use inside an account FD lease. Never infer an outcome from exceptions.
 
-    The original owner retains a duplicate FD until drain AND settlement. An
-    unknown begin is read back with its original token; collection never starts
-    before begin confirmation. Maintenance can only settle, never launch work.
+    The owner retains a duplicate FD until drain. A confirmed cancellation can
+    release a drained FD for login recovery while the durable intent stays pending.
+    An unknown begin is read back before collection can start.
     """
     from backend.task_admission.resources import ExecutionLeaseBundle, _held, account_lock_path
     from .account_operation_store import AccountOperationPending, AccountOperationConflict
@@ -156,7 +157,7 @@ def protected_account_operation(accounts, account_id, *, token, job_id, owner_id
     begin_nonce = uuid4().hex
     state = {'handle': None, 'begin_confirmed': False, 'check': stopped_check}
 
-    def settle():
+    def settle(*, maintenance=False):
         current = accounts.get_account_operation(token, timeout=.05)
         if current is None:
             return not state['begin_confirmed']
@@ -174,7 +175,10 @@ def protected_account_operation(accounts, account_id, *, token, job_id, owner_id
             # Begin's reply was lost, but no body ran. Reconcile that fact only.
             outcome, message = 'non_auth_error', ''
         elif handle.outcome is None:
-            return False
+            # The original call must still report pending. Only its cleanup poll
+            # can release the FD; ordinary collection remains fenced by the row.
+            return (maintenance and current['state'] == 'pending' and state['check'] is not None
+                    and cancelled_check is not None and cancelled_check() is True)
         else:
             outcome, message = handle.outcome, handle.message
         if current['state'] != 'pending':
@@ -182,7 +186,7 @@ def protected_account_operation(accounts, account_id, *, token, job_id, owner_id
         accounts.settle_account_operation(token, outcome=outcome, message=message, begin_nonce=begin_nonce, timeout=.05)
         return True
 
-    bundle.add_closer(settle, retry=settle)
+    bundle.add_closer(settle, retry=partial(settle, maintenance=True))
     try:
         intent = accounts.begin_account_operation(account_id, token, job_id=job_id, owner_id=owner_id, begin_nonce=begin_nonce)
         state['begin_confirmed'] = True

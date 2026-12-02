@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -403,6 +403,17 @@ class AdmissionStore:
                 (task_id, task_id),
             ).fetchone()
         return dict(row) if row else None
+
+    def released_after_user_cancel(self, admission_id, task_id, job_id, owner_id):
+        """Original-owner cleanup proof. Other releases can still be resumed."""
+        uri = self.db_path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as db:
+            return db.execute(
+                """SELECT 1 FROM task_admissions
+                   WHERE id=? AND task_id=? AND job_id=? AND owner_id=?
+                     AND state='RELEASED' AND decision='CANCELLED' AND end_requested_at<>''""",
+                (admission_id, task_id, job_id, owner_id),
+            ).fetchone() is not None
 
     def summary(self, owner):
         now = self.clock().astimezone(ZoneInfo("Asia/Shanghai"))

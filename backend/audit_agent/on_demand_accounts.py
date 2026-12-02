@@ -6,6 +6,7 @@ It never marks task failure or creates a Run/admission/resume command.
 """
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import math
@@ -44,7 +45,8 @@ class OnDemandAccountPool:
 
     A caller closes its actual Route inside claim(), confirms the typed result
     on operation, then leaves the context. Unknown results retain the original
-    intent and FD. Run attempt preparation and platform requests remain the
+    intent. The FD can be handed to login recovery after cancellation and drain.
+    Run attempt preparation and platform requests remain the
     executor's responsibility, with their original payload/receipt identities.
     """
     def __init__(self, *, accounts, cipher, recovery, execution, health, job_id, ledger_write,
@@ -313,8 +315,10 @@ class OnDemandAccountPool:
                     intent_token = hashlib.sha256(json.dumps([
                         self.recovery.run_id, self.job_id, token, account_id],
                         separators=(',', ':')).encode()).hexdigest()
+                    cancelled = partial(self.execution[0].released_after_user_cancel,
+                        row['id'], row['task_id'], self.job_id, row['owner_id'])
                     with protected_account_operation(self.accounts, account_id, token=intent_token,
-                            job_id=self.job_id, owner_id=row['owner_id']) as operation:
+                            job_id=self.job_id, owner_id=row['owner_id'], cancelled_check=cancelled) as operation:
                         try:
                             self._check()
                             permitted = self._authorized(account_id, row['owner_id'])
