@@ -120,7 +120,7 @@ class QwenClient:
         compress_image: bool = True,
         image_max_side: int | None = None,
         image_quality: int | None = None,
-        enable_thinking: bool | None = None,
+        enable_thinking: bool | None = False,
     ) -> dict:
         if str(image_path).startswith(("http://", "https://")) and getattr(settings, "crawler_proxy_enabled", False):
             from .crawler_route import CollectionRouteError
@@ -202,7 +202,7 @@ class QwenClient:
         *,
         max_tokens: int | None = None,
         model: str | None = None,
-        enable_thinking: bool | None = None,
+        enable_thinking: bool | None = False,
         request_timeout: int | float | None = None,
     ) -> dict:
         if not hasattr(self, "_response_capture"):
