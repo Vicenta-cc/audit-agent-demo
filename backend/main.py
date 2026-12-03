@@ -3360,16 +3360,19 @@ def control_job(
             if blocker:
                 raise HTTPException(409, detail={"code": blocker, "message": geographic_resume_message(blocker)})
 
-    if _authz_enabled() and request.action in {'resume_crawl', 'resume_analysis', 'backfill_analysis', 'finish_collection'}:
+    if request.action in {'resume_crawl', 'resume_analysis', 'backfill_analysis', 'finish_collection'}:
+        from backend.task_admission.execution import collection_recovery_protocol
         bound_run = investigation_creation_store.get_run_for_job(job_id)
-        row = investigation_creation_store.admission.for_task(bound_run.id) if bound_run else None
+        admission = investigation_creation_store.admission
+        row = admission.for_task(bound_run.id) if bound_run and admission.enabled else None
         payload = json.loads(row['payload_json']) if row else {}
-        protocol = payload.get('collection_recovery_protocol')
         marked = (row is not None and row['kind'] == 'investigation'
-            and type(protocol) is int and protocol in {1, 2}
-            and (protocol == 2) == bool(payload.get('geographic_plan'))
-            and payload.get('platform') == 'dy' and payload.get('crawl_mode') == 'search')
-        if marked:
+            and collection_recovery_protocol(payload) is not None)
+        detail = (job.get('crawl_mode') == 'detail' or payload.get('crawl_mode') == 'detail'
+            or (bound_run is not None and bound_run.confirmed_configuration.get('execution', {}).get('crawl_mode') == 'detail'))
+        if detail and (not marked or payload.get('crawl_mode') != 'detail'):
+            raise HTTPException(409, detail='单帖恢复合同无效，不能使用旧任务恢复入口。')
+        if marked and (_authz_enabled() or detail):
             if not isinstance(idempotency_key, str) or not idempotency_key.strip():
                 raise HTTPException(400, detail='恢复任务需要请求标识。')
             if request.action == 'resume_crawl' and (job.get('control') or {}).get('collection_finalized'):

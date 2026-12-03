@@ -57,6 +57,8 @@ class HistoricalConfigurationDetail(PublicApiModel):
 
 
 class HistoricalDraftResponse(PublicApiModel):
+    mode: Literal["search", "creator", "detail"] | None = None
+    post_url: str = ""
     task_name: str
     subject: str
     platform: str

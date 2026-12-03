@@ -53,6 +53,8 @@ export function buildDraftSuggestionPlanView(
   suggestion: InvestigationDraftSuggestion
 ) {
   return {
+    mode: suggestion.mode,
+    postUrl: suggestion.post_url,
     ruleSetName: suggestion.temporary_ruleset ? `本次使用临时规则：${suggestion.temporary_ruleset.content.name}` : suggestion.ruleset_revision?.name || "尚未绑定审核规则",
     ruleSetVersion: suggestion.temporary_ruleset?.proposal_version || suggestion.ruleset_revision?.version || null,
     ruleSetDomain: suggestion.temporary_ruleset?.content.domain || suggestion.ruleset_revision?.domain || "",
@@ -158,8 +160,8 @@ export function InvestigationContextDrawer({
             </div>
 
             <div>
-              <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>{draft.historicalConfiguration?.length ? "实际返回内容的来源词" : "本次搜索词"}</div>
-              <div style={{ color: "#334155", fontSize: "13px", lineHeight: "1.65" }}>{draft.keywords.join("、")}</div>
+              <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>{(confirmationPreview?.mode || draft.mode) === "detail" ? "目标作品 URL" : draft.historicalConfiguration?.length ? "实际返回内容的来源词" : "本次搜索词"}</div>
+              <div style={{ color: "#334155", fontSize: "13px", lineHeight: "1.65", overflowWrap: "anywhere" }}>{(confirmationPreview?.mode || draft.mode) === "detail" ? confirmationPreview?.post_url || draft.postUrl || "目标作品未加载" : draft.keywords.join("、")}</div>
               {confirmationPreview?.search_terms_notice ? (
                 <p style={{ fontSize: "12px", lineHeight: "1.7", color: "#64748b", marginTop: "6px" }}>{confirmationPreview.search_terms_notice}</p>
               ) : null}
@@ -391,7 +393,7 @@ export function InvestigationContextDrawer({
               </div>
             </div>
 
-            <div>
+            {draftSuggestionPlan.mode !== "detail" ? <div>
               <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>推荐黑话库 ({draftSuggestionPlan.recallLexicons.length} 个)</div>
               {draftSuggestionPlan.recallLexicons.map((lexicon) => (
                 <div key={lexicon.id} style={{ background: "#f8fafc", border: "1px solid #e2e8f0", padding: "8px 10px", borderRadius: "6px", marginBottom: "6px", fontSize: "12px" }}>
@@ -399,12 +401,12 @@ export function InvestigationContextDrawer({
                   <div style={{ color: "#475569" }}>{lexicon.riskLabel} · 实际搜索词 {lexicon.enabledMainTermCount} 条</div>
                 </div>
               ))}
-            </div>
+            </div> : null}
 
             <div>
-              <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>本次临时搜索词</div>
-              <div style={{ color: "#334155", fontSize: "13px", lineHeight: "1.65" }}>
-                {draftSuggestionPlan.searchTerms.join("、")}
+              <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>{draftSuggestionPlan.mode === "detail" ? "目标作品 URL" : "本次临时搜索词"}</div>
+              <div style={{ color: "#334155", fontSize: "13px", lineHeight: "1.65", overflowWrap: "anywhere" }}>
+                {draftSuggestionPlan.mode === "detail" ? draftSuggestionPlan.postUrl : draftSuggestionPlan.searchTerms.join("、")}
               </div>
             </div>
           </div>

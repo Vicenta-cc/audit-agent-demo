@@ -207,8 +207,12 @@ def dispatch_one(worker, task_id=None):
                                 report_version_id=version_id,
                             )
 
+                        from backend.investigation_creation.contracts import parse_confirmed_configuration_snapshot
+                        snapshot = parse_confirmed_configuration_snapshot(run.confirmed_configuration)
                         report_id = worker.report_adapter.resume(
-                            job["id"], on_generation_started=bind
+                            job["id"], on_generation_started=bind,
+                            **({'verified_configuration': adapter.verify_run_job(run)}
+                               if snapshot.execution.crawl_mode == 'detail' else {}),
                         )
                         worker._complete_published_report(run, report_id)
                     else:

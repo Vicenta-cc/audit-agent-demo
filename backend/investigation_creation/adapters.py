@@ -81,6 +81,8 @@ class InvestigationConfigurationResolver:
         collection = validated.collection
         analysis = validated.analysis
         crawl_mode = collection.crawl_mode.value
+        if crawl_mode == "detail":
+            raise ConfigurationValidationError("Single-post configuration requires the current draft confirmation flow")
         policy_id = analysis.policy_id
         policy = (
             self.policy_store.get(policy_id, connection=resource_connection)
@@ -448,6 +450,8 @@ class InvestigationConfigurationResolver:
             "policy_id": "",
             "audit_config_revision": revision_payload,
         }
+        if crawl_mode == "detail":
+            resolved["post_url"] = collection.post_url
         return ResolvedExecutionConfiguration.model_validate(resolved).model_dump(
             mode="json"
         )
@@ -544,6 +548,8 @@ class AuditPipelineExecutionAdapter:
                     "analysis_batch_size",
                 )
             }
+            if configuration["crawl_mode"] == "detail":
+                frozen_task_config["post_url"] = configuration["post_url"]
             frozen_task_config["auto_analyze"] = bool(
                 int(configuration.get("analyze_limit") or 0) > 0
             )
@@ -693,7 +699,7 @@ class AuditPipelineExecutionAdapter:
         """Verified, read-only completion evidence; no account or platform work."""
         from pathlib import Path
         from .execution_health import current_health
-        from backend.task_admission.execution import current_execution, assert_collection_task
+        from backend.task_admission.execution import current_execution, assert_collection_task, collection_recovery_protocol
         from backend.audit_agent.collection_recovery_store import CollectionRecoveryStore
         from backend.audit_agent.collection_recovery_runner import RecoveryDeferred
         from backend.audit_agent.collection_recovery_reporting import read_recovery_summary
@@ -702,6 +708,9 @@ class AuditPipelineExecutionAdapter:
         payload = json.loads(row['payload_json']) if row else {}
         protocol = payload.get('collection_recovery_protocol')
         if type(protocol) is not int or protocol not in {1, 2}:
+            if (run.confirmed_configuration.get('execution', {}).get('crawl_mode') == 'detail'
+                    or payload.get('crawl_mode') == 'detail'):
+                raise RecoveryDeferred('recovery_summary_reconciliation_required')
             return None
         health, execution = current_health(), current_execution()
         if (health is None or execution is None or health.run_id != run.id
@@ -714,18 +723,39 @@ class AuditPipelineExecutionAdapter:
         try:
             verified = self.verify_run_job(run)
             if (row['kind'] != 'investigation' or row['owner_id'] != run.owner_principal
-                    or payload.get('platform') != 'dy'
-                    or payload.get('crawl_mode') != 'search'
+                    or collection_recovery_protocol(payload) != protocol
+                    or payload.get('crawl_mode') != verified.get('crawl_mode')
                     or (protocol == 2) != bool(verified.get('geographic_plan'))
-                    or verified.get('platform') != 'dy' or verified.get('crawl_mode') != 'search'):
+                    or verified.get('platform') != 'dy'):
                 raise ValueError('recovery protocol and frozen Job differ')
             recovery = CollectionRecoveryStore(store.db_path, run.id, run.claim_token,
                 local_health_check=health.check)
             def validate_state(state):
                 contract = state['works']['geographic-contract' if protocol == 2 else 'ordinary-contract']['descriptor']['contract']
                 if protocol == 1:
-                    if (contract['budget_plan'] != state['plan']
-                            or contract['terms'] != list(dict.fromkeys(word.strip() for word in verified['keyword'].split(',') if word.strip()))
+                    if contract['budget_plan'] != state['plan']:
+                        raise ValueError('ordinary recovery budget differs from ledger')
+                    if verified.get('crawl_mode') == 'detail':
+                        from backend.audit_agent.ordinary_collection_recovery import _requested_contract
+                        expected = _requested_contract(SimpleNamespace(**verified),
+                            verified['start_page'], verified['max_total_notes'], verified['max_concurrency'])
+                        admitted = _requested_contract(SimpleNamespace(**payload),
+                            payload.get('start_page'), payload.get('max_total_notes'), payload.get('max_concurrency'))
+                        if (admitted != expected
+                                or any(contract.get(key) != value for key, value in expected.items())
+                                or state['plan']['work_units'] != 1
+                                or contract['startup_retries'] != state['plan']['short_retry_limit']):
+                            raise ValueError('single-post recovery contract differs from frozen Job')
+                        work_id = 'single-post:detail:' + expected['content_key']
+                        descriptor = dict(phase='detail', input=dict(platform='dy', crawl_mode='detail',
+                            content_key=expected['content_key'], configuration=contract))
+                        for key, work in state['works'].items():
+                            if key != 'ordinary-contract' and (key != work_id or work['descriptor'] != descriptor):
+                                raise ValueError('single-post recovery work differs from frozen target')
+                        if any(a.get('work_id') != work_id or a.get('phase') != 'detail'
+                               for a in state['attempts'].values()):
+                            raise ValueError('single-post recovery attempt differs from frozen target')
+                    elif (contract['terms'] != list(dict.fromkeys(word.strip() for word in verified['keyword'].split(',') if word.strip()))
                             or contract['per_keyword'] != max(1, int(verified.get('max_notes') or 1))):
                         raise ValueError('ordinary recovery contract differs from frozen Job')
                 else:
@@ -816,8 +846,18 @@ class AuditPipelineExecutionAdapter:
             "audit_results": _public_audit_results(self.audit_result_store, job_id),
         }
 
-    def validate_selected_content_payloads(self, job_id: str) -> None:
-        self.ingestion_store.validated_selection_for_task(job_id)
+    def validate_selected_content_payloads(self, job_id: str):
+        store = getattr(self, "creation_store", None)
+        run = store.get_run_for_job(job_id) if store is not None else None
+        job = self.job_store.get(job_id) or {}
+        if (job.get("crawl_mode") == "detail" or (run is not None
+                and run.confirmed_configuration.get("execution", {}).get("crawl_mode") == "detail")):
+            if run is None:
+                raise ValueError("single-post evidence requires its frozen Run")
+            verified = self.verify_run_job(run)
+            self.ingestion_store.bind_task_scope(job_id, verified["platform"],
+                verified["post_url"].rsplit("/", 1)[-1])
+        return self.ingestion_store.validated_selection_for_task(job_id)
 
     @staticmethod
     def job_id_for_run(run_id: str) -> str:
@@ -885,17 +925,19 @@ class AuditPipelineExecutionAdapter:
         # Only the server-owned protocol and current task authority may defer
         # account availability to the on-demand pool. Provider/config checks stay.
         recovery = False
-        from backend.task_admission.execution import current_execution, assert_collection_task
+        from backend.task_admission.execution import current_execution, assert_collection_task, collection_recovery_protocol
         execution = current_execution()
         if execution and job_id:
             row = execution[0].for_task(execution[1])
             payload = json.loads(row["payload_json"]) if row else {}
-            protocol = payload.get("collection_recovery_protocol")
+            protocol = collection_recovery_protocol(payload)
             recovery = bool(row and row["job_id"] == job_id and row["kind"] == "investigation"
-                and type(protocol) is int and protocol in {1, 2}
-                and (protocol == 2) == bool(payload.get("geographic_plan"))
-                and payload.get("platform") == "dy" and payload.get("crawl_mode") == "search")
+                and protocol is not None)
             if recovery:
+                if (payload.get('crawl_mode') == 'detail' or configuration.get('crawl_mode') == 'detail') and (
+                        payload.get('crawl_mode') != configuration.get('crawl_mode')
+                        or payload.get('post_url') != configuration.get('post_url')):
+                    raise ValueError('single-post admission differs from frozen configuration')
                 assert_collection_task(job_id, execution)
         account_id = str(configuration.get("crawler_account_id") or "").strip()
         if job_id:
@@ -1245,6 +1287,7 @@ class R31ReportAdapter:
         task_id: str,
         *,
         on_generation_started: Callable[[str, str], None],
+        verified_configuration: dict[str, Any] | None = None,
     ) -> str:
         if self.store.get_latest_run_for_task(task_id) is not None:
             raise RuntimeError(
@@ -1258,22 +1301,34 @@ class R31ReportAdapter:
             )
 
         from backend.task_admission.resources import report_capacity
+        source_options = self._verified_source_options(task_id, verified_configuration)
         with report_capacity(task_id):
-            result = self.runtime.generate(task_id, on_generation_created=bind)
+            result = self.runtime.generate(task_id, on_generation_created=bind, **source_options)
         report_version_id = str(result.report_version_id)
         self.verify_published(report_version_id, task_id=task_id)
         return report_version_id
 
-    def resume(self, task_id: str, *, on_generation_started) -> str:
+    def resume(self, task_id: str, *, on_generation_started, verified_configuration=None) -> str:
         generation = self.store.get_latest_run_for_task(task_id)
         if generation is None:
-            return self.generate(task_id,on_generation_started=on_generation_started)
+            return self.generate(task_id,on_generation_started=on_generation_started,
+                verified_configuration=verified_configuration)
         on_generation_started(str(generation['id']),str(generation['report_version_id']))
         from backend.task_admission.resources import report_capacity
+        source_options = self._verified_source_options(task_id, verified_configuration)
         with report_capacity(task_id):
-            result = self.runtime.resume(str(generation['id']))
+            result = self.runtime.resume(str(generation['id']), **source_options)
         self.verify_published(str(result.report_version_id),task_id=task_id)
         return str(result.report_version_id)
+
+    def _verified_source_options(self, task_id, configuration):
+        if configuration is None:
+            return {}
+        if configuration.get("crawl_mode") != "detail":
+            raise ValueError("task-scoped report source requires a single-post configuration")
+        from backend.reporting.integration_source import CanonicalReportSource
+        return {"source": CanonicalReportSource(self.store.db_path, settings.outputs_dir,
+            task_id=task_id, verified_execution=configuration)}
 
     def verify_published(self, report_version_id: str, *, task_id: str) -> None:
         version = self.store.get_version(report_version_id)

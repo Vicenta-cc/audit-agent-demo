@@ -78,7 +78,7 @@ class ExecutionAdapter(Protocol):
 
     def get_job_state(self, job_id: str) -> dict[str, Any] | None: ...
 
-    def validate_selected_content_payloads(self, job_id: str) -> None: ...
+    def validate_selected_content_payloads(self, job_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]: ...
 
 
 class ReportAdapter(Protocol):
@@ -91,6 +91,15 @@ class ReportAdapter(Protocol):
         task_id: str,
         *,
         on_generation_started: Callable[[str, str], None],
+        verified_configuration: dict[str, Any] | None = None,
+    ) -> str: ...
+
+    def resume(
+        self,
+        task_id: str,
+        *,
+        on_generation_started: Callable[[str, str], None],
+        verified_configuration: dict[str, Any] | None = None,
     ) -> str: ...
 
     def verify_published(self, report_version_id: str, *, task_id: str) -> None: ...

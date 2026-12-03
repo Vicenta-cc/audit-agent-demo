@@ -288,6 +288,8 @@ class AccountEntryReportGraph(RiskFindingReportGraph):
                     "audit_finding_ref": finding_refs[finding.ref],
                     **({"selection_basis": deepcopy(post.payload["selection_basis"])}
                        if "selection_basis" in post.payload else {}),
+                    **({'investigation_evidence': deepcopy(post.payload['investigation_evidence'])}
+                       if 'investigation_evidence' in post.payload else {}),
                 }
             )
 

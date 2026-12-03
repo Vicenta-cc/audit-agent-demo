@@ -1,0 +1,14 @@
+{
+  "fixture_kind": "synthetic offline examples; IDs and user-supplied share link only, no captured personal comments",
+  "share_text": "调查：2.51 复制打开抖音，看看【不忘初心的作品】# 人类幼儿 # 家有萌娃 # 守护宝宝 # 被宝... https://v.douyin.com/VdcX9bpXN-g/ eOX:/ :2pm 05/28 x@s.EU",
+  "short_url": "https://v.douyin.com/VdcX9bpXN-g/",
+  "redirect": "https://www.iesdouyin.com/share/video/7713537910259250825/?from=share",
+  "target_a": "https://www.douyin.com/video/7713537910259250825",
+  "target_b": "https://www.douyin.com/video/7713537910259250826",
+  "homepage": "https://www.douyin.com/user/MS4wLjABAAAA-fixture-user",
+  "expired": "https://v.douyin.com/expired-fixture/",
+  "independent_collections": [
+    {"task": "first", "video_id": "7713537910259250825", "description": "old fixture caption", "likes": 10, "comments": [{"id": "fixture-old", "text": "旧评论样例"}], "media_request": "first/video.mp4"},
+    {"task": "second", "video_id": "7713537910259250825", "description": "new fixture caption", "likes": 20, "comments": [{"id": "fixture-new", "text": "新评论样例"}], "media_request": "second/video.mp4"}
+  ]
+}

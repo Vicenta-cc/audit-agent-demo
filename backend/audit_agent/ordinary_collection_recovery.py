@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 
 def _startup_retries(crawler_root):
@@ -23,6 +24,28 @@ def _startup_retries(crawler_root):
 
 
 def _requested_contract(request, start_page, max_total_notes, crawler_concurrency):
+    if getattr(request, 'crawl_mode', None) == 'detail':
+        from .creator_url import validate_post_url
+        post_url = validate_post_url(getattr(request, 'platform', None), getattr(request, 'post_url', None))
+        if (post_url != request.post_url or type(max_total_notes) is not int or max_total_notes != 1
+                or any(type(getattr(request, key, None)) is not int or getattr(request, key) != 1
+                       for key in ('max_notes', 'max_total_notes', 'analyze_limit'))):
+            raise ValueError('invalid single-post target or limits')
+        result = dict(platform='dy', crawl_mode='detail', post_url=post_url,
+            content_key=post_url.rsplit('/', 1)[-1], max_total_notes=1,
+            detail_comments=getattr(request, 'max_comments', 300),
+            collect_comments=getattr(request, 'collect_comments', True),
+            collect_media=getattr(request, 'collect_media', True),
+            get_sub_comment=getattr(request, 'get_sub_comment', False),
+            crawler_concurrency=crawler_concurrency,
+            max_items_per_minute=getattr(request, 'max_items_per_minute', 5))
+        if (any(type(result[key]) is not int or result[key] < minimum for key, minimum in
+                (('detail_comments', 0), ('crawler_concurrency', 1), ('max_items_per_minute', 1)))
+                or any(type(result[key]) is not bool for key in
+                       ('collect_comments', 'collect_media', 'get_sub_comment'))
+                or getattr(request, 'max_concurrency', crawler_concurrency) != crawler_concurrency):
+            raise ValueError('invalid single-post collection contract')
+        return result
     terms = list(dict.fromkeys(word.strip() for word in str(getattr(request, 'keyword', '') or '').split(',') if word.strip()))
     if not terms:
         raise ValueError('at least one keyword required')
@@ -46,6 +69,8 @@ def _requested_contract(request, start_page, max_total_notes, crawler_concurrenc
 
 
 def _work_units(contract):
+    if contract.get('crawl_mode') == 'detail':
+        return 1
     # Each keyword selects at most this many details. Empty detail results do
     # not consume max_total_notes, so later keywords retain their full allowance.
     return len(contract['terms']) * (1 + min(contract['per_keyword'], contract['max_total_notes']))
@@ -61,7 +86,7 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
     from .collection_recovery_runner import CollectionRecoveryRunner, RecoveryDeferred
     from .ordinary_recovery_progress import OrdinaryRecoveryProgress
     from .on_demand_accounts import OnDemandAccountPool
-    from backend.task_admission.execution import assert_collection_task
+    from backend.task_admission.execution import assert_collection_task, collection_recovery_protocol
     from backend.task_admission.store import AdmissionError
 
     execution = getattr(pipeline, '_admission_execution', None)
@@ -85,16 +110,24 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
     runner.retry_check(health.checkpoint)
     row = runner.retry_check(lambda: assert_collection_task(pipeline.job_id, execution))
     payload = json.loads(row['payload_json'])
-    if (row['kind'] != 'investigation' or type(payload.get('collection_recovery_protocol')) is not int
-            or payload['collection_recovery_protocol'] != 1 or payload.get('platform') != 'dy'
-            or payload.get('crawl_mode') != 'search' or payload.get('geographic_plan')
-            or getattr(request, 'platform', None) != 'dy' or getattr(request, 'crawl_mode', None) != 'search'
+    detail = payload.get('crawl_mode') == 'detail'
+    if (row['kind'] != 'investigation' or collection_recovery_protocol(payload) != 1
+            or payload.get('platform') != 'dy' or payload.get('geographic_plan')
+            or getattr(request, 'platform', None) != 'dy'
+            or getattr(request, 'crawl_mode', None) != payload.get('crawl_mode')
             or getattr(request, 'geographic_plan', None)):
         raise RecoveryDeferred('ordinary_recovery_not_enabled')
+    if detail:
+        request_payload = request.model_dump() if hasattr(request, 'model_dump') else vars(request)
+        if collection_recovery_protocol(dict(request_payload, collection_recovery_protocol=1)) != 1:
+            raise RecoveryDeferred('ordinary_recovery_not_enabled')
     accounts = getattr(pipeline.crawler, 'account_store', None) or crawler_account_store
     if Path(accounts.db_path).resolve() != admission.account_db.resolve():
         raise RecoveryDeferred('ordinary_recovery_account_database_mismatch')
     requested = _requested_contract(request, start_page, max_total_notes, crawler_concurrency)
+    if detail and requested != _requested_contract(SimpleNamespace(**payload), start_page,
+            payload.get('max_total_notes'), payload.get('max_concurrency', 1)):
+        raise ValueError('single-post admission and request contract disagree')
 
 
     try:
@@ -109,8 +142,8 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
         if contract is None:
             if state is not None:
                 raise RecoveryDeferred('ordinary_frozen_contract_missing')
-            mode = str(settings.triage_mode or 'off')
-            if mode not in {'select', 'compare'}:
+            mode = str(settings.triage_mode or 'off') if not detail else None
+            if not detail and mode not in {'select', 'compare'}:
                 raise RecoveryDeferred('ordinary_recovery_mode_not_enabled')
             eligible = []
             for account in accounts.available_accounts('dy'):
@@ -128,19 +161,23 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
                 raise RecoveryDeferred('ordinary_initial_eligible_pool_empty')
             retries = _startup_retries(pipeline.crawler.media_crawler_dir)
             plan = BudgetPlan(_work_units(requested), tuple(sorted(set(eligible))), retries)
-            comment_limit = int(getattr(request, 'max_comments', 0) or 0)
-            contract = dict(requested, mode=mode,
-                candidate_count=max(int(settings.triage_candidates_per_keyword), requested['per_keyword']),
-                candidate_comments=min(int(settings.triage_candidate_comments), comment_limit) if requested['collect_comments'] else 0,
-                official_verify_patterns=list(settings.triage_official_verify_patterns),
-                startup_retries=retries, budget_plan=json.loads(json.dumps(asdict(plan))),
-                scoring_settings=dict(model=settings.triage_model, max_comments=settings.triage_candidate_comments,
-                    request_timeout=settings.triage_request_timeout,
-                    max_followers_personal_verified=settings.triage_max_followers_personal_verified,
-                    max_followers_unverified=settings.triage_max_followers_unverified,
+            if detail:
+                contract = dict(requested, startup_retries=retries,
+                    budget_plan=json.loads(json.dumps(asdict(plan))))
+            else:
+                comment_limit = int(getattr(request, 'max_comments', 0) or 0)
+                contract = dict(requested, mode=mode,
+                    candidate_count=max(int(settings.triage_candidates_per_keyword), requested['per_keyword']),
+                    candidate_comments=min(int(settings.triage_candidate_comments), comment_limit) if requested['collect_comments'] else 0,
                     official_verify_patterns=list(settings.triage_official_verify_patterns),
-                    rule_score_high=settings.triage_rule_score_high, rule_score_medium=settings.triage_rule_score_medium,
-                    rule_score_low=settings.triage_rule_score_low, rule_score_cap=settings.triage_rule_score_cap))
+                    startup_retries=retries, budget_plan=json.loads(json.dumps(asdict(plan))),
+                    scoring_settings=dict(model=settings.triage_model, max_comments=settings.triage_candidate_comments,
+                        request_timeout=settings.triage_request_timeout,
+                        max_followers_personal_verified=settings.triage_max_followers_personal_verified,
+                        max_followers_unverified=settings.triage_max_followers_unverified,
+                        official_verify_patterns=list(settings.triage_official_verify_patterns),
+                        rule_score_high=settings.triage_rule_score_high, rule_score_medium=settings.triage_rule_score_medium,
+                        rule_score_low=settings.triage_rule_score_low, rule_score_cap=settings.triage_rule_score_cap))
         else:
             if any(contract.get(key) != value for key, value in requested.items()):
                 raise ValueError('frozen ordinary business contract changed')
@@ -148,8 +185,8 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
             raw_plan['eligible_accounts'] = tuple(raw_plan['eligible_accounts'])
             plan = BudgetPlan(**raw_plan)
             expected_units = _work_units(requested)
-            legacy_units = len(requested['terms']) + min(requested['max_total_notes'],
-                len(requested['terms']) * requested['per_keyword'])
+            legacy_units = (expected_units if detail else len(requested['terms']) + min(
+                requested['max_total_notes'], len(requested['terms']) * requested['per_keyword']))
             # Never refill a frozen ledger on resume, including a contract
             # published before its ledger freeze. Equal legacy bounds remain
             # compatible; underbudget contracts require explicit reconciliation.

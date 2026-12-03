@@ -334,6 +334,14 @@ export interface ReportAccountDetail {
 }
 
 export interface ReportPostDetail extends ReportPostPresentation {
+  investigation_evidence?: {
+    target_url: string;
+    captured_at: string;
+    interactions: { like_count: number | null; comment_count: number | null; collect_count: number | null; share_count: number | null };
+    collected_comment_count: number;
+    collection_scope: { collect_comments: boolean; comment_limit: number; get_sub_comment: boolean; collect_media: boolean };
+    analysis_scope: { text_and_comments: boolean; video_audited: boolean; media_requested: boolean };
+  };
   selection_basis?: GeographicSelectionBasis;
   audit_source?: { task_id: string; output_id: string } | null;
   investigation_finding_refs: string[];

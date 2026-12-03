@@ -1671,6 +1671,8 @@ class JobStore:
         job["geographic_plan"] = self._loads_json(job.get("geographic_plan"), None)
         job["requested_config"] = self._loads_json(job.get("requested_config"), {})
         job["effective_config"] = self._loads_json(job.get("effective_config"), {})
+        if job.get("crawl_mode") == "detail":
+            job["post_url"] = job["effective_config"].get("post_url")
         for key in ("collect_comments", "collect_media"):
             if key in job["effective_config"]:
                 job[key] = bool(job["effective_config"][key])

@@ -117,14 +117,61 @@ class ImmutableReportSnapshot:
         return {item.ref: item for item in self.evidence}
 
 
+def validate_single_post_result(task_id, configuration, membership, ref, result):
+    """Match a task's completed result to the exact evidence selected for it."""
+    key = configuration['post_url'].rsplit('/', 1)[-1]
+    if (not result or str(result.get('id')) != str(membership.get('audit_result_id'))
+            or result.get('job_id') != task_id or result.get('platform') != 'dy'
+            or result.get('content_key') != key or result.get('content_id') != membership['content_id']
+            or result.get('audit_config_revision_id') != configuration['_verified_audit_config_revision_id']):
+        raise ValueError('single-post result does not belong to the frozen task and selection')
+    item = ref['item']
+    if str(result.get('desc') or '') != str(item.get('desc') or ''):
+        raise ValueError('single-post result text differs from task evidence')
+    def comments(values):
+        if not isinstance(values, list) or any(not isinstance(value, dict) for value in values):
+            raise ValueError('single-post comments must be an array of objects')
+        return sorted((str(value.get('comment_id') or value.get('id') or f'{key}:comment:{index + 1}'),
+                       str(value.get('content') or value.get('text') or '').strip())
+                      for index, value in enumerate(values))
+    if comments(result.get('comments')) != comments(ref['comments']):
+        raise ValueError('single-post result comments differ from task evidence')
+
+
 class CanonicalReportSource:
     """Read the live audit projection, including committed WAL data, read-only."""
 
-    def __init__(self, db_path: Path, outputs_dir: Path):
+    def __init__(self, db_path: Path, outputs_dir: Path, *, task_id=None, verified_execution=None):
         self.db_path = db_path.resolve()
         self.outputs_dir = outputs_dir.resolve()
+        self._single_post_task_id = task_id
+        self._single_post_execution = deepcopy(verified_execution)
         if not self.db_path.is_file():
             raise FileNotFoundError(self.db_path)
+
+    def single_post_configuration(self, task_id):
+        """Recheck the caller's verified Run against the frozen resource database."""
+        from backend.audit_agent.job_store import JobStore
+        from backend.audit_agent.audit_policy_store import TaskAuditConfigRevisionStore
+        from backend.investigation_creation.frozen import verified_job_configuration
+        with closing(self.connect()) as connection:
+            has_jobs = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
+            row = connection.execute('SELECT * FROM jobs WHERE id=?', (task_id,)).fetchone() if has_jobs else None
+            configured = self._single_post_execution if self._single_post_task_id == task_id else None
+            if (row is None or dict(row).get('crawl_mode') != 'detail') and not configured:
+                return None
+            if row is None or not configured or configured.get('crawl_mode') != 'detail':
+                raise ValueError('single-post report requires a verified frozen Run')
+            job = JobStore.__new__(JobStore)._row_to_job(connection, row, log_limit=0)
+            revision = connection.execute('SELECT * FROM task_audit_config_revisions WHERE id=?',
+                (job['current_audit_config_revision_id'],)).fetchone()
+            revision = TaskAuditConfigRevisionStore.__new__(TaskAuditConfigRevisionStore)._row_to_revision(revision) if revision else None
+            configuration = {key: value for key, value in configured.items() if not key.startswith('_verified_')}
+            verified = verified_job_configuration(configuration, job, revision)
+            if verified['_verified_audit_config_revision_id'] != configured['_verified_audit_config_revision_id']:
+                raise ValueError('single-post audit revision changed before report freeze')
+            return verified
 
     def connect(self) -> sqlite3.Connection:
         query = "?mode=ro&immutable=1" if getattr(self, "_frozen_database", False) else "?mode=ro"
@@ -250,7 +297,85 @@ class CanonicalReportSource:
         keys = [str(row["content_key"] or row["content_id"] or row["id"]) for row in rows]
         if len(keys) != len(set(keys)):
             raise ValueError("canonical audit rows contain duplicate content keys")
+        configuration = self.single_post_configuration(task_id)
+        if configuration is not None:
+            with closing(self.connect()) as connection:
+                members = list(connection.execute('SELECT c.platform,c.content_key,tc.audit_result_id,tc.analyze_status '
+                    'FROM task_contents tc JOIN contents c ON c.id=tc.content_id WHERE tc.task_id=?', (task_id,)))
+            key = configuration['post_url'].rsplit('/', 1)[-1]
+            if (len(members) != 1 or len(rows) != 1 or members[0]['platform'] != 'dy'
+                    or members[0]['content_key'] != key or members[0]['analyze_status'] != 'completed'
+                    or members[0]['audit_result_id'] != rows[0]['id']):
+                raise ValueError('single-post report selection differs from frozen target')
         return rows
+
+    def single_post_context(self, row):
+        configuration = self.single_post_configuration(str(row['job_id']))
+        if configuration is None:
+            return None
+        from backend.audit_agent.ingestion import IngestionStore
+        raw_path = Path(str(row['tc_raw_item_path'] or ''))
+        payload = json.loads(raw_path.read_text(encoding='utf-8'))
+        key = configuration['post_url'].rsplit('/', 1)[-1]
+        with closing(self.connect()) as connection:
+            membership = connection.execute(
+                'SELECT use_context_json FROM task_contents WHERE task_id=? AND audit_result_id=?',
+                (row['job_id'], row['id'])).fetchone()
+        if _json(membership['use_context_json'], {}).get('media_source_task_id') not in (None, '', str(row['job_id'])):
+            raise ValueError('single-post report cannot use another task media source')
+        IngestionStore.validate_task_evidence(str(row['job_id']), 'dy', key, payload)
+        result = _json(row['result_json'], {})
+        validate_single_post_result(str(row['job_id']), configuration,
+            {'audit_result_id': row['id'], 'content_id': row['content_id']},
+            {'item': payload['item'], 'comments': payload['comments']}, {**result, **dict(row)})
+        def count(value):
+            if type(value) is int and value >= 0:
+                return value
+            if isinstance(value, str) and value.isdigit():
+                return int(value)
+            return None
+        item = payload['item']
+        videos = result.get('video_results')
+        gaps = result.get('audit_gaps') or []
+        def completed_video(video):
+            if not isinstance(video, dict) or not isinstance(video.get('transcript'), dict):
+                return False
+            segments = video.get('segment_reviews')
+            if (video['transcript'].get('completion_status') not in {'completed', 'no_speech', 'no_audio_track'}
+                    or not isinstance(segments, list) or not segments):
+                return False
+            for segment in segments:
+                if (not isinstance(segment, dict) or not isinstance(segment.get('analysis'), dict)
+                        or segment['analysis'].get('audit_status') != 'completed'):
+                    return False
+                reviews = segment.get('library_reviews')
+                if (not isinstance(reviews, list) or not reviews
+                        or any(not isinstance(review, dict) or review.get('audit_status') != 'completed' for review in reviews)):
+                    return False
+            return True
+        video_complete = (configuration['collect_media'] and isinstance(videos, list)
+            and bool(videos) and not gaps and all(completed_video(video) for video in videos))
+        text_comments_complete = (result.get('audit_completion_status') == 'completed' and not gaps
+            and all(comment.get('audit_status') == 'completed' for comment in result['comments']))
+        # MediaCrawler records this capture's Unix milliseconds. Membership
+        # created_at is a naive local DB time and cannot safely be labeled UTC.
+        captured_at = ''
+        captured_ms = item.get('last_modify_ts')
+        if type(captured_ms) is int and captured_ms > 0:
+            try:
+                _, captured_at = unix_timestamp(captured_ms // 1000)
+            except ValueError:
+                pass  # Unknown capture time must not be replaced with a guessed one.
+        return {'target_url': configuration['post_url'], 'captured_at': captured_at,
+            'interactions': {name: count(item.get(field)) for name, field in
+                (('like_count', 'liked_count'), ('comment_count', 'comment_count'),
+                 ('collect_count', 'collected_count'), ('share_count', 'share_count'))},
+            'collected_comment_count': len(payload['comments']),
+            'collection_scope': {'collect_comments': configuration['collect_comments'],
+                'comment_limit': configuration['max_comments'], 'get_sub_comment': configuration['get_sub_comment'],
+                'collect_media': configuration['collect_media']},
+            'analysis_scope': {'text_and_comments': text_comments_complete, 'media_requested': configuration['collect_media'],
+                'video_audited': video_complete}}
 
     def collection_recovery(self, task_id: str, source_job_ids=()) -> list[dict[str, Any]]:
         from backend.audit_agent.collection_recovery_reporting import validate_recovery_summary
@@ -585,6 +710,11 @@ def _build_immutable_snapshot(
             "comments": comments,
         }
         geographic_reader = getattr(source, "geographic_context", None)
+        detail_reader = getattr(source, 'single_post_context', None)
+        detail = detail_reader(row) if callable(detail_reader) else None
+        if detail is not None:
+            post_payload['investigation_evidence'] = detail
+            post_payload['captured_at'] = detail['captured_at']
         geographic = geographic_reader(row) if callable(geographic_reader) else None
         if geographic is not None:
             basis = geographic["selection_basis"]

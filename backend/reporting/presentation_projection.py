@@ -1134,6 +1134,7 @@ def _public_post(
         "original_text": str(post.get("original_text") or ""),
         "transcripts": list(post.get("transcripts") or []),
         **({"selection_basis": deepcopy(post["selection_basis"])} if "selection_basis" in post else {}),
+        **({'investigation_evidence': deepcopy(post['investigation_evidence'])} if 'investigation_evidence' in post else {}),
     }
 
 

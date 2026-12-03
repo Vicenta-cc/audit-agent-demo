@@ -254,6 +254,8 @@ READABILITY_CHANGED_RANGES["RESOURCE_PROMPT"] += [
 # a4997d3 (4 failures / 6 passes). Preserve the immutable fixture and account
 # for each changed line with an asserted replacement behavior, not a blanket waiver.
 CONFIGURATION_CONTRACT_CHANGED_LINES = {
+    54: ('2026-12-02: recall lexicon applies only to search, not creator/detail.', 'matching published 审核规则已发布版本 directly as the Judgement resource and, for a search investigation, independently select a'),
+    77: ('2026-12-02: single-video detail adds a third mode; creator homepage validation remains unchanged.', 'There are three draft modes: search (keywords/topics/lexicons/geography), creator (a creator homepage),'),
     38: ('Unified configuration entry point replaces legacy create name; read-only final replies still need no canonical JSON.', 'configure_investigation_draft. A final assistant answer does not need canonical decision JSON.'),
     78: ('Creator URL validation retained; tool accepts creator_url directly.', 'URL, never a post URL, post ID, or arbitrary webpage. Pass creator_url to configure_investigation_draft to select creator mode.'),
     79: ('Backend now assembles creator mode configuration from creator_url.', 'Creator mode\nmust not carry search terms, source 黑话库, or recall plans, and must resolve to crawl_mode=creator.'),

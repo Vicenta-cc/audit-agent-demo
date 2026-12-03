@@ -86,7 +86,7 @@ class InvestigationCreationService:
                             resource_ref: str | None = None,
                             create_operation: tuple[str, str] | None = None,
                             draft_patch: dict | None = None, mutation_receipt: str | None = None,
-                            scope_change=None, scope_turn_id: str = '') -> InvestigationDraft:
+                            scope_change=None, scope_turn_id: str = '', post_source_quote: str | None = None, post_keep_quote: str | None = None) -> InvestigationDraft:
         with draft_operations.validation_phase(create_operation is not None):
             if self.conversation_store is None or not turn_id or not tool_call_id:
                 reject("PROPOSAL_APPROVAL_REQUIRED", "An authoritative current conversation turn is required.")
@@ -96,7 +96,9 @@ class InvestigationCreationService:
             if command.create_draft is not None:
                 creation = command.create_draft
                 command = command.model_copy(update={"create_draft": creation.model_copy(update={
-                    "configuration": self._resolve_creator_configuration(creation.configuration),
+                    "configuration": self._post_configuration(
+                        self._resolve_creator_configuration(creation.configuration), principal=principal,
+                        session_id=session_id, scope_turn_id=scope_turn_id or turn_id, post_source_quote=post_source_quote, post_keep_quote=post_keep_quote),
                 })})
             if draft_patch is not None:
                 draft_patch = deepcopy(draft_patch)
@@ -106,6 +108,18 @@ class InvestigationCreationService:
                     investigation["creator_url"] = self._resolve_creator_reference(
                         "dy", investigation.get("creator_url", ""),
                     )
+                if investigation.get("mode") == "detail" or post_keep_quote is not None:
+                    previous = self.get_draft(command.draft_id, principal=principal).configuration
+                    post_configuration = self._post_configuration(
+                        InvestigationDraftConfiguration.model_validate({**configuration,
+                            "judgement": previous.judgement.model_dump(mode="json")}), previous=previous,
+                        principal=principal, session_id=session_id, draft_id=command.draft_id,
+                        scope_turn_id=scope_turn_id or turn_id, post_source_quote=post_source_quote, post_keep_quote=post_keep_quote)
+                    draft_patch["configuration"] = post_configuration.model_dump(mode="json", exclude={"judgement"})
+            elif command.draft_id:
+                previous = self.get_draft(command.draft_id, principal=principal).configuration
+                self._post_configuration(previous, previous=previous, principal=principal,
+                    session_id=session_id, draft_id=command.draft_id, scope_turn_id=scope_turn_id or turn_id)
             with self.resource_service.authoritative_draft_fence() as resource_connection:
                 if resource_ref:
                     self.resource_management.resolve_lexicon_ref(resource_ref, principal=principal, session_id=session_id, connection=resource_connection)
@@ -188,7 +202,7 @@ class InvestigationCreationService:
         self, command: CreateDraftCommand, *, principal: Principal, resource_ref: str | None = None,
         session_id: str = "",
         create_operation: tuple[str, str] | None = None,
-        scope_change=None, scope_turn_id: str = '',
+        scope_change=None, scope_turn_id: str = '', post_source_quote: str | None = None, post_keep_quote: str | None = None,
     ) -> InvestigationDraft:
         with draft_operations.validation_phase(create_operation is not None):
             command = CreateDraftCommand.model_validate(
@@ -196,6 +210,8 @@ class InvestigationCreationService:
             )
             self._reject_legacy_creation_platform(command.configuration)
             configuration = self._resolve_creator_configuration(command.configuration)
+            configuration = self._post_configuration(configuration, principal=principal,
+                session_id=session_id, scope_turn_id=scope_turn_id, post_source_quote=post_source_quote, post_keep_quote=post_keep_quote)
             configuration = self._geographic_configuration(configuration,
                 principal=principal, session_id=session_id, scope_change=scope_change,
                 scope_turn_id=scope_turn_id)
@@ -267,7 +283,7 @@ class InvestigationCreationService:
         self, command: UpdateDraftCommand, *, principal: Principal, resource_ref: str | None = None,
         mutation_receipt: str | None = None,
         session_id: str = "",
-        scope_change=None, scope_turn_id: str = '',
+        scope_change=None, scope_turn_id: str = '', post_source_quote: str | None = None, post_keep_quote: str | None = None,
     ) -> InvestigationDraft:
         command = UpdateDraftCommand.model_validate(
             command.model_dump(mode="json", warnings=False)
@@ -286,6 +302,9 @@ class InvestigationCreationService:
             else draft.configuration
         )
         effective_configuration = self._resolve_creator_configuration(effective_configuration)
+        effective_configuration = self._post_configuration(effective_configuration,
+            previous=draft.configuration, principal=principal, session_id=session_id,
+            draft_id=draft.id, scope_turn_id=scope_turn_id, post_source_quote=post_source_quote, post_keep_quote=post_keep_quote)
         effective_configuration = self._geographic_configuration(effective_configuration,
             previous=draft.configuration, principal=principal, session_id=session_id,
             draft_id=draft.id, scope_change=scope_change, scope_turn_id=scope_turn_id)
@@ -353,6 +372,13 @@ class InvestigationCreationService:
         return configuration.model_copy(update={"investigation": investigation.model_copy(
             update={"creator_url": resolved},
         )})
+
+    def _post_configuration(self, configuration, *, principal, previous=None,
+                            session_id='', draft_id='', scope_turn_id='', post_source_quote=None, post_keep_quote=None):
+        from .post_target import resolve_target
+        return resolve_target(configuration, application=self, principal=principal, previous=previous,
+            session_id=session_id, application_turn_id=scope_turn_id, draft_id=draft_id,
+            source_quote=post_source_quote, keep_quote=post_keep_quote)
 
     def _geographic_configuration(self, configuration, *, principal, previous=None,
                                  session_id='', draft_id='', scope_change=None, scope_turn_id=''):

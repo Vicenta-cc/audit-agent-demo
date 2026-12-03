@@ -31,6 +31,9 @@ export function buildSuggestionAssistantCopy(draft: TaskDraft, preview?: Confirm
   if (preview?.blockers.length) {
     return "已根据你的调查主题整理出初步建议。当前还有一项必要配置需要处理，完成后即可继续。";
   }
+  if ((preview?.mode || draft.mode) === "detail") {
+    return "已识别为单条视频调查。目标作品已保存在本次配置中，请核对作品链接和审核规则。";
+  }
   if (preview?.mode === "creator") {
     return "已识别为博主主页调查。系统已整理采集范围和推荐研判规则，请核对后生成任务配置。";
   }

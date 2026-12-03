@@ -54,20 +54,25 @@ export function buildConfirmationCardView(
     (blocker) => blocker.code === "NO_PUBLISHED_RULESET"
   )?.management_url;
   return {
+    mode: preview?.mode || draft.mode || "search",
     relevanceScope: buildRelevanceScopeView(preview),
     title: preview?.title || draft.taskName,
     platform: preview
       ? platformLabels[preview.platform]
       : draft.platforms.map((platform) => platformLabels[platform]).join("、"),
     objective: preview?.objective || "",
-    termsOrCreator: preview?.mode === "creator"
+    termsOrCreator: (preview?.mode || draft.mode) === "detail"
+      ? preview?.post_url || draft.postUrl || "目标作品未加载"
+      : preview?.mode === "creator"
       ? preview.creator_url
       : (preview?.resolved_search_terms || draft.keywords).join("、"),
     searchTermsNotice: preview?.mode === "search" ? preview.search_terms_notice || "" : "",
     ruleSet: preview?.ruleset_revision
       ? preview.ruleset_revision.name
       : preview?.temporary_ruleset ? `本次使用临时规则：${preview.temporary_ruleset.content.name}` : "尚未绑定",
-    recallStrategy: preview?.mode === "creator"
+    recallStrategy: (preview?.mode || draft.mode) === "detail"
+      ? "仅调查指定作品"
+      : preview?.mode === "creator"
       ? "主页模式不使用召回词"
       : preview?.recall_plan.strategy === "temporary_terms"
         ? "本次临时搜索词"
@@ -104,6 +109,9 @@ export function formatConfirmationBlockerMessage(code: string, message: string) 
   }
   if (code === "NO_PUBLISHED_RECALL_LEXICON") {
     return "当前没有适合本次主题的黑话库，请先配置或选择一个词库。";
+  }
+  if (code === "DETAIL_EXECUTION_UNAVAILABLE") {
+    return "单条视频调查暂未开放启动，当前配置已保留。";
   }
   if (code === "NO_SEARCH_TERMS") {
     return "当前没有可用于本次调查的召回词，请补充调查主题或配置词库。";

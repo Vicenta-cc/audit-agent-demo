@@ -21,6 +21,9 @@ class ConfigureDraftInput(StrictModel):
     ruleset_ref: StrictStr | None = Field(default=None, pattern=r'^resource-ref:[0-9a-f]{32}$')
     lexicon_ref: StrictStr | None = Field(default=None, pattern=r'^resource-ref:[0-9a-f]{32}$')
     creator_url: StrictStr | None = Field(default=None, min_length=1, max_length=2000)
+    post_url: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
+    post_source_quote: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
+    post_keep_quote: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
     scope_decision: Literal['apply', 'none'] | None = Field(
         default=None,
         description='仅 create 必填：调查对象/事件名称包含地域选 apply 并传 set；无地域或已明确取消选 none 且不传 change。update 省略。',
@@ -29,9 +32,14 @@ class ConfigureDraftInput(StrictModel):
 
     @model_validator(mode='after')
     def validate_operation(self):
-        changes = ('title', 'objective', 'platform', 'ruleset_ref', 'lexicon_ref', 'creator_url', 'relevance_scope_change')
-        if self.lexicon_ref and self.creator_url:
-            raise ValueError('lexicon_ref and creator_url select different investigation modes; provide only one')
+        changes = ('title', 'objective', 'platform', 'ruleset_ref', 'lexicon_ref', 'creator_url', 'post_url', 'post_keep_quote', 'relevance_scope_change')
+        if self.post_keep_quote is not None and (self.operation != 'update' or any(
+                (self.post_url, self.post_source_quote, self.creator_url, self.lexicon_ref))):
+            raise ValueError('post_keep_quote only preserves an existing detail target; use update without target selection fields')
+        if sum(bool(value) for value in (self.lexicon_ref, self.creator_url, self.post_url)) > 1:
+            raise ValueError('lexicon_ref, creator_url and post_url select different investigation modes; provide only one')
+        if bool(self.post_url) != bool(self.post_source_quote):
+            raise ValueError('post_url requires post_source_quote from the real user selection; omit both to preserve the target')
         if self.operation == 'create':
             if self.draft_id is not None or self.expected_revision is not None:
                 raise ValueError('create must not include draft_id or expected_revision')
@@ -43,8 +51,8 @@ class ConfigureDraftInput(StrictModel):
                 raise ValueError('scope_decision=apply requires relevance_scope_change.action=set')
             if self.scope_decision == 'none' and self.relevance_scope_change is not None:
                 raise ValueError('scope_decision=none must omit relevance_scope_change')
-            if not all((self.title, self.objective, self.platform, self.ruleset_ref, self.lexicon_ref or self.creator_url)):
-                raise ValueError('create requires title, objective, platform, ruleset_ref and either lexicon_ref or creator_url')
+            if not all((self.title, self.objective, self.platform, self.ruleset_ref, self.lexicon_ref or self.creator_url or self.post_url)):
+                raise ValueError('create requires title, objective, platform, ruleset_ref and one of lexicon_ref, creator_url or post_url')
         else:
             if 'scope_decision' in self.model_fields_set:
                 raise ValueError('update must omit create-only scope_decision')
@@ -58,13 +66,15 @@ class ConfigureDraftInput(StrictModel):
 
 DESCRIPTION = (
     '创建或局部更新调查草案的唯一配置入口。operation 明确为 create 或 update。'
-    'create 提供标题、目标、平台、ruleset_ref，以及 lexicon_ref（关键词调查）或 creator_url（账号调查）。'
+    'create 提供标题、目标、平台、ruleset_ref，以及 lexicon_ref（关键词调查）、creator_url（账号调查）或 post_url（抖音单条视频调查），三者只选一个。post_url 同时传 post_source_quote，引用真实用户选择此视频的完整原话（含链接），不能只填助手总结。'
     'create 必须明确传 scope_decision：apply 同时传 relevance_scope_change.action=set；none 必须省略 relevance_scope_change。缺失或矛盾会在写入前拒绝。'
     'update 提供 draft_id/expected_revision，只传变化字段，省略的内容由后台原样保留；不传 null 或整份 configuration。'
+    '已有单帖草案后，用户明确说明后续链接只是例子、不更换目标，或澄清仍查已保存视频时，可在update传post_keep_quote，引用这条真实用户消息的完整原文（可不含目标链接，也可含示例链接）。它仅保留数据库中已保存的目标，不能创建或切换目标，不与post_url/post_source_quote/creator_url/lexicon_ref同传。可以和标题或规则更新一起提交。普通无歧义更新不需要它。不能把单纯“采用”“继续”“改标题”当成目标澄清；若此前明确改B但尚未保存，应先按最新选帖原话更新B，不能借保留操作维持旧A。'
     'update 不传 create 专用的 scope_decision；地域沿用省略保留、set 修改、clear 取消。'
     '正式和临时规则都填 ruleset_ref，正式和临时词库都填 lexicon_ref；优先直接复制生成、读取或编辑回执中的 resource_ref；'
     '正式资源从 read_resource、旧临时稿从 get_resource_edit 取得引用，'
     '不能猜测引用或抄写内容、hash、presentation_id。临时规则仍须先完整展示，等待后续用户明确采用；引用不是同意凭证。'
+    '把临时规则绑定到草案本身就表示采用，不存在已绑定但未采用。用户只改视频目标且仍说暂不采用时，保留会话中的新目标，不能创建占位草案或调用本工具绑定规则。'
     '多个字段一起校验、一起提交。词库按其主词、变体与启用状态计算搜索词；改词条或启用状态先 update_resource_edit，再取新引用。'
     '本工具不修改资源正文、不保存资源、不启动任务；启动仍使用现有确认工具。版本冲突先读草案并核对，不强行替换版本重试。'
     '本次调查对象、议题或事件名称包含地域时默认采用该地域，无需用户另说某地的舆情或明确限定。'
@@ -89,7 +99,8 @@ def execute(tool_service, command, *, principal, session_id, identity, create_op
     with tool_service._conversation_lock:
         turn_id = tool_service._conversation_turns.get(session_id, '')
     previous = app.get_draft(command.draft_id, principal=principal) if command.operation == 'update' else None
-    geographic = dict(scope_change=command.relevance_scope_change, scope_turn_id=turn_id)
+    configuration_context = dict(scope_change=command.relevance_scope_change, scope_turn_id=turn_id,
+                      post_source_quote=command.post_source_quote, post_keep_quote=command.post_keep_quote)
     if previous and previous.current_revision != command.expected_revision:
         raise ConfigurationValidationError('草案版本已变化，请读取并核对后再修改。', code='DRAFT_REVISION_STALE')
     body = previous.configuration.model_dump(mode='json') if previous else {}
@@ -102,6 +113,8 @@ def execute(tool_service, command, *, principal, session_id, identity, create_op
         body['investigation'] = {'mode': 'search', 'recall_plan': recall}
     elif command.creator_url:
         body['investigation'] = {'mode': 'creator', 'creator_url': command.creator_url}
+    elif command.post_url:
+        body['investigation'] = {'mode': 'detail', 'post_url': command.post_url}
     presentation = None
     if command.ruleset_ref:
         from backend.resource_management.ruleset_refs import resolve
@@ -119,7 +132,7 @@ def execute(tool_service, command, *, principal, session_id, identity, create_op
             principal=principal, session_id=session_id, turn_id=turn_id,
             runtime_turn_id=identity.turn_id if identity else '', tool_call_id=identity.tool_call_id if identity else '',
             resource_ref=command.lexicon_ref, create_operation=create_operation, mutation_receipt=mutation_receipt,
-            **geographic,
+            **configuration_context,
             draft_patch=({'title': title, 'objective': objective,
                           'configuration': {key: value for key, value in body.items() if key != 'judgement'}} if previous else None))
     configuration = InvestigationDraftConfiguration.model_validate(body)
@@ -127,7 +140,7 @@ def execute(tool_service, command, *, principal, session_id, identity, create_op
         return app.update_draft(UpdateDraftCommand(draft_id=previous.id, expected_revision=command.expected_revision,
             title=title, objective=objective, configuration=configuration), principal=principal,
             resource_ref=command.lexicon_ref, session_id=session_id, mutation_receipt=mutation_receipt,
-            **geographic)
+            **configuration_context)
     return app.create_draft(CreateDraftCommand(title=title, objective=objective, configuration=configuration),
         principal=principal, resource_ref=command.lexicon_ref, session_id=session_id, create_operation=create_operation,
-        **geographic)
+        **configuration_context)

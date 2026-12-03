@@ -66,7 +66,8 @@ export interface TemporaryRuleSetJudgement {
 export interface InvestigationDraftSuggestion {
   title: string;
   objective: string;
-  mode: "search" | "creator";
+  mode: "search" | "creator" | "detail";
+  post_url?: string;
   creator_url: string;
   platform_options: InvestigationPlatformOption[];
   selected_platform: InvestigationCreationPlatform;
@@ -160,7 +161,8 @@ export interface InvestigationDraftConfiguration {
               enabled_main_terms?: string[];
             };
       }
-    | { mode: "creator"; creator_url: string };
+    | { mode: "creator"; creator_url: string }
+    | { mode: "detail"; post_url: string };
   judgement: TemporaryRuleSetJudgement | {
     strategy: "existing_ruleset";
     ruleset_revision_id: string;
@@ -196,7 +198,8 @@ export interface ConfirmationPreview {
   draft_revision: number;
   title: string;
   objective: string;
-  mode: "search" | "creator";
+  mode: "search" | "creator" | "detail";
+  post_url?: string;
   platform: InvestigationPlatform;
   resolved_search_terms: string[];
   unused_search_terms?: string[];

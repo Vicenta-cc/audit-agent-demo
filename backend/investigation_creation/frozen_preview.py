@@ -74,6 +74,7 @@ def confirmed_run_preview(run: InvestigationRun) -> ConfirmationPreview:
         # The cap in force at confirmation, never today's setting.
         search_terms_notice=unused_terms_notice(unused, len(snapshot.resolved_search_terms)),
         creator_url=snapshot.creator_url,
+        post_url=execution.post_url if snapshot.mode == "detail" else None,
         recall_plan=recall_preview,
         ruleset_revision=snapshot.ruleset_revision,
         temporary_ruleset=snapshot.temporary_ruleset,

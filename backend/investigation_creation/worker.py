@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from backend.task_admission.execution import collection_recovery_protocol
 from backend.audit_agent.manual_review import is_pending_report_review
 from backend.audit_agent.ingestion import (
     SELECTED_CONTENT_PAYLOAD_UNAVAILABLE,
@@ -280,10 +281,7 @@ class InvestigationWorker:
         if not row or row["kind"] != "investigation":
             return False
         payload = json.loads(row["payload_json"])
-        protocol = payload.get("collection_recovery_protocol")
-        return (type(protocol) is int and protocol in {1, 2}
-            and (protocol == 2) == bool(payload.get("geographic_plan"))
-            and payload.get("platform") == "dy" and payload.get("crawl_mode") == "search")
+        return collection_recovery_protocol(payload) is not None
 
     def _run_pipeline_with_recovery(self, run, job_id, configuration, lease):
         recovery = self._collection_recovery_enabled(run)
@@ -514,7 +512,8 @@ class InvestigationWorker:
                 error_code="collection_result_unknown",
                 error_message=f"Job has non-final status: {status or 'unknown'}",
             )
-        if self._collection_recovery_enabled(run):
+        snapshot = parse_confirmed_configuration_snapshot(run.confirmed_configuration)
+        if self._collection_recovery_enabled(run) or snapshot.execution.crawl_mode == 'detail':
             binding = self.store.get_report_binding(run.id)
             # A started/published report already froze its evidence. Preserve its
             # existing receipt reconciliation and never replay its Provider.
@@ -529,7 +528,6 @@ class InvestigationWorker:
                         error_code='collection_recovery_' + exc.reason, error_message=str(exc))
         failed_posts = int((state.get("task_stats") or {}).get("failed_analysis_count") or 0)
         completed_posts = int((state.get("task_stats") or {}).get("completed_analysis_count") or 0)
-        snapshot = parse_confirmed_configuration_snapshot(run.confirmed_configuration)
         if snapshot.execution.auto_analyze is not None and int((state.get("task_stats") or {}).get("queued_analysis_count") or 0) > 0:
             return self.store.mark_interrupted(run.id, run.claim_token,
                 error_code="analysis_pending", error_message="采集已完成，仍有待分析内容，可继续分析。")
@@ -643,6 +641,8 @@ class InvestigationWorker:
                     report_version_id = self.report_adapter.generate(
                         run.job_id,
                         on_generation_started=bind_generation,
+                        **({'verified_configuration': self.execution_adapter.verify_run_job(run)}
+                           if parse_confirmed_configuration_snapshot(run.confirmed_configuration).execution.crawl_mode == 'detail' else {}),
                     )
                     lease.assert_owned()
             return self._complete_published_report(run, report_version_id)
@@ -931,7 +931,18 @@ class InvestigationWorker:
                         "Completed audit result has an invalid decision or risk level.",
                     )
         try:
-            self.execution_adapter.validate_selected_content_payloads(run.job_id)
+            selection = self.execution_adapter.validate_selected_content_payloads(run.job_id)
+            if snapshot.execution.crawl_mode == 'detail':
+                from backend.reporting.integration_source import validate_single_post_result
+                configuration = self.execution_adapter.verify_run_job(run)
+                memberships, refs = selection
+                key = configuration['post_url'].rsplit('/', 1)[-1]
+                if (len(memberships) != 1 or len(refs) != 1
+                        or memberships[0]['platform'] != 'dy' or memberships[0]['content_key'] != key
+                        or memberships[0]['analyze_status'] != 'completed'):
+                    raise ValueError('single-post selection differs from frozen target')
+                result = self.execution_adapter.audit_result_store.get_result(memberships[0]['audit_result_id'])
+                validate_single_post_result(run.job_id, configuration, memberships[0], refs[0], result)
         except SelectedContentPayloadUnavailableError as exc:
             return SELECTED_CONTENT_PAYLOAD_UNAVAILABLE, str(exc)
         except Exception as exc:

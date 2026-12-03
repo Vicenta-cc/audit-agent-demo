@@ -63,6 +63,8 @@ export interface AgentPacket {
 }
 
 export interface TaskDraft {
+  mode?: "search" | "creator" | "detail";
+  postUrl?: string;
   taskName: string;
   taskType: string;
   subject: string;

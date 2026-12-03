@@ -62,6 +62,10 @@ export function TaskConfigCard({
     }
   };
 
+  const singlePost = draft.mode === "detail";
+  const postTarget = draft.postUrl && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(draft.postUrl)
+    ? <a href={draft.postUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{draft.postUrl}</a>
+    : draft.postUrl || "目标作品未加载";
   const isCreated = draft.status === "已创建" || draft.confirmed;
   const platformNames = draft.platforms
     .map((code) => platformOptionsList.find((platform) => platform.code === code)?.label || code)
@@ -80,10 +84,11 @@ export function TaskConfigCard({
           <div className="task-summary-detail-row">
             <span>{platformNames || "全平台"}</span>
             <span className="dot-sep">·</span>
-            <span>{draft.keywords.length} 个召回词</span>
+            <span>{singlePost ? "指定作品 1 条" : `${draft.keywords.length} 个召回词`}</span>
             <span className="dot-sep">·</span>
             <span>{draft.matchedRuleSet}</span>
           </div>
+          {singlePost ? <div style={{ fontSize: "12px", overflowWrap: "anywhere" }}>{postTarget}</div> : null}
         </div>
 
         <button
@@ -120,12 +125,12 @@ export function TaskConfigCard({
 
         {/* Recall Words */}
         <div className="task-confirm-row">
-          <span className="task-confirm-label">临时召回词</span>
+          <span className="task-confirm-label">{singlePost ? "目标作品 URL" : "临时召回词"}</span>
           <div className="task-confirm-tags">
-            {draft.keywords.map((word) => (
+            {singlePost ? <span style={{ overflowWrap: "anywhere" }}>{postTarget}</span> : draft.keywords.map((word) => (
               <span key={word} className="inv-recall-tag">
                 <span>{word}</span>
-                {!isCreated && isEditing ? (
+                {!singlePost && !isCreated && isEditing ? (
                   <button
                     type="button"
                     className="inv-recall-del"
@@ -137,7 +142,7 @@ export function TaskConfigCard({
                 ) : null}
               </span>
             ))}
-            {!isCreated && isEditing ? (
+            {!singlePost && !isCreated && isEditing ? (
               isAddingKeyword ? (
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
                   <input

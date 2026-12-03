@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -379,6 +381,8 @@ class IntegrationReportGraph(ReportGenerationGraph):
                 "author": post.payload.get("author", ""),
                 "author_display": post.payload.get("author_display", {}),
                 "source_content": post.payload.get("source_content", {}),
+                **({'investigation_evidence': deepcopy(post.payload['investigation_evidence'])}
+                   if 'investigation_evidence' in post.payload else {}),
             },
             "risk_basis": finding.payload.get("risk_basis", ""),
             "evidence": [

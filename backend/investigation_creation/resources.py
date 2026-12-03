@@ -11,7 +11,7 @@ from backend.audit_agent.crawler_account_store import (
     CrawlerAccountStore,
     account_is_cooling_down,
 )
-from backend.audit_agent.creator_url import CreatorUrlValidationError, validate_creator_url
+from backend.audit_agent.creator_url import CreatorUrlValidationError, validate_creator_url, validate_post_url
 from backend.audit_agent.crawler_adapter import SUPPORTED_PLATFORMS
 from backend.audit_agent.config import settings
 from backend.audit_agent.search_terms_cap import cap_search_terms, unused_terms_notice
@@ -64,6 +64,8 @@ _RULES_MANAGEMENT_PATH = "/rule-assistant/rulesets?return_to=/investigation"
 
 def planned_contents(parameters: InvestigationTaskParameters, mode: str, search_terms) -> int:
     """Posts that may enter 精审: one per search term up to the task cap; creator tasks use the task cap."""
+    if mode == "detail":
+        return 1
     if mode != "search":
         return parameters.max_total_notes
     return min(
@@ -397,6 +399,7 @@ class InvestigationResourceService:
         resolved_terms: list[str] = []
         unused_terms: list[str] = []
         creator_url = ""
+        post_url = None
         recall_preview = RecallPlanPreview(strategy="none")
         if mode == "search":
             plan = effective_configuration.investigation.recall_plan
@@ -442,11 +445,15 @@ class InvestigationResourceService:
                 resolved_terms = recall_preview.lexicon_content.prioritize_search_terms(resolved_terms)
             terms_field = "enabled_main_terms" if plan.strategy == "existing_lexicon" else "temporary_terms"
             recall_preview = recall_preview.model_copy(update={terms_field: list(resolved_terms)})
-        else:
+        elif mode == "creator":
             creator_url = effective_configuration.investigation.creator_url
+        elif mode == "detail":
+            post_url = effective_configuration.investigation.post_url
 
         effective_configuration, settings_revision = self.task_configuration(effective_configuration, resource_connection)
         parameters = effective_task_parameters(effective_configuration)
+        if mode == "detail":
+            parameters = parameters.model_copy(update={"max_notes": 1, "max_total_notes": 1, "analyze_limit": 1})
         from .scope_intent import scope_blockers, project_state
         blockers.extend(InvestigationBlocker(**item) for item in scope_blockers(effective_configuration, capability=getattr(self, 'geographic_capability', None)))
         planned_content_count = planned_contents(parameters, mode, resolved_terms)
@@ -473,6 +480,7 @@ class InvestigationResourceService:
             unused_search_terms=unused_terms,
             search_terms_notice=unused_terms_notice(unused_terms),
             creator_url=creator_url,
+            post_url=post_url,
             recall_plan=recall_preview,
             max_notes=planned_content_count,
             max_posts_per_keyword=(
@@ -632,7 +640,17 @@ class InvestigationResourceService:
         normalized = configuration
         recall_summary: RecallLexiconSummary | None = None
         editable_blockers: list[InvestigationBlocker] = []
-        if configuration.investigation.mode == "creator":
+        if configuration.investigation.mode == "detail":
+            try:
+                canonical_post_url = validate_post_url(platform, configuration.investigation.post_url)
+            except CreatorUrlValidationError as exc:
+                raise ConfigurationValidationError(
+                    str(exc), code="INVALID_POST_URL",
+                    details={"mutation_applied": False, "platform": platform},
+                ) from exc
+            normalized = configuration.model_copy(update={"investigation":
+                configuration.investigation.model_copy(update={"post_url": canonical_post_url})})
+        elif configuration.investigation.mode == "creator":
             creator_blocker = self._creator_blocker(
                 platform, configuration.investigation.creator_url
             )
@@ -828,15 +846,16 @@ class InvestigationResourceService:
         else:
             planned_content_count = planned_contents(parameters, mode, [])
             collection = {
-                "crawl_mode": "creator",
+                "crawl_mode": mode,
                 "keyword_source": "keyword",
                 "keywords": [],
-                "creator_url": configuration.investigation.creator_url,
                 "max_notes": planned_content_count,
                 "max_total_notes": planned_content_count,
                 "crawler_account_id": selected_account["id"],
                 "run_crawler": True,
             }
+            target_field = "post_url" if mode == "detail" else "creator_url"
+            collection[target_field] = getattr(configuration.investigation, target_field)
         collection.update({key: getattr(parameters, key) for key in (
             "search_sort", "start_page", "max_comments", "max_concurrency", "get_sub_comment",
             "max_items_per_minute", "collect_comments", "collect_media",

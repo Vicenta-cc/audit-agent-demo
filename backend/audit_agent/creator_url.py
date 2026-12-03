@@ -7,12 +7,17 @@ import re
 import socket
 import ssl
 import time
+from collections.abc import Callable
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import certifi
 
 
 class CreatorUrlValidationError(ValueError):
+    pass
+
+
+class PostUrlValidationError(CreatorUrlValidationError):
     pass
 
 
@@ -185,41 +190,140 @@ def resolve_creator_url(
         except CreatorUrlValidationError:
             pass
 
-    if len(value) > 4_000:
-        raise CreatorUrlValidationError(_NOT_PROFILE)
-    candidates = list(dict.fromkeys(
+    return _resolve_share_url(
+        value,
+        target_url=_shared_profile_url,
+        invalid_message=_NOT_PROFILE,
+        resolution_error=_RESOLUTION_ERROR,
+        single_message="请一次提供一个抖音用户主页链接。",
+    )
+
+
+_NOT_POST = "该链接不是有效的抖音视频作品链接，请提供要调查的一条视频作品链接。"
+_POST_RESOLUTION_ERROR = "暂时无法解析抖音作品分享链接，请稍后重试，或粘贴浏览器中的完整视频地址。"
+
+
+def validate_post_url(platform: str, post_url: str) -> str:
+    """Validate and canonicalize one video URL without network I/O."""
+    if platform != "dy":
+        raise PostUrlValidationError("单条作品调查目前仅支持抖音视频。")
+    value = str(post_url or "").strip()
+    try:
+        if urlsplit(value).fragment:
+            raise PostUrlValidationError(_NOT_POST)
+        result = _shared_post_url(_share_hop_url(value))
+    except ValueError as exc:
+        raise PostUrlValidationError(_NOT_POST) from exc
+    if result is None:
+        raise PostUrlValidationError(_NOT_POST)
+    return result
+
+
+def resolve_post_url(platform: str, post_url: str) -> str:
+    """Resolve public share prose once, before storing the canonical target.
+
+    Uses the same host, redirect, deadline and TLS policy as creator shares.
+    Confirmation and recovery must use the saved URL, never resolve it again.
+    """
+    if platform != "dy":
+        raise PostUrlValidationError("单条作品调查目前仅支持抖音视频。")
+    try:
+        return _resolve_share_url(
+            str(post_url or "").strip(),
+            target_url=_shared_post_url,
+            invalid_message=_NOT_POST,
+            resolution_error=_POST_RESOLUTION_ERROR,
+            single_message="请一次提供一个抖音视频作品链接。",
+            reject_fragment=True,
+        )
+    except CreatorUrlValidationError as exc:
+        raise PostUrlValidationError(str(exc)) from exc
+
+
+def _shared_post_url(value: str) -> str | None:
+    parsed = urlsplit(value)
+    if parsed.hostname not in _PROFILE_HOSTS:
+        return None
+    path = parsed.path.rstrip("/")
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    match = re.fullmatch(r"/(?:share/)?video/([0-9]+)", path)
+    modal_ids = query.get("modal_id", [])
+    if match:
+        identity = match[1]
+        if modal_ids and modal_ids != [identity]:
+            raise PostUrlValidationError(_NOT_POST)
+    elif path == "" or re.fullmatch(r"/user/[A-Za-z0-9_-]{1,256}", path):
+        if len(modal_ids) != 1:
+            return None
+        identity = modal_ids[0]
+    else:
+        return None
+    # Keep platform identifiers as strings; JavaScript numbers lose precision.
+    if not re.fullmatch(r"[1-9][0-9]*", identity):
+        raise PostUrlValidationError(_NOT_POST)
+    return f"https://www.douyin.com/video/{identity}"
+
+
+def extract_share_urls(value: str) -> list[str]:
+    """Extract distinct public-link candidates from copied share prose.
+
+    Extraction is not validation: callers must still check hosts and targets.
+    """
+    return list(dict.fromkeys(
         match.rstrip(".,;:!?)]}、，。；：！？）】")
         for match in _SHARE_URL.findall(value)
     ))
+
+
+def _resolve_share_url(
+    value: str,
+    *,
+    target_url: Callable[[str], str | None],
+    invalid_message: str,
+    resolution_error: str,
+    single_message: str,
+    reject_fragment: bool = False,
+) -> str:
+    if len(value) > 4_000:
+        raise CreatorUrlValidationError(invalid_message)
+    candidates = extract_share_urls(value)
     if len(candidates) != 1:
-        raise CreatorUrlValidationError("请一次提供一个抖音用户主页链接。")
-    current = _share_hop_url(candidates[0])
+        raise CreatorUrlValidationError(single_message)
+
+    def checked_hop(url: str) -> str:
+        try:
+            if reject_fragment and urlsplit(url).fragment:
+                raise CreatorUrlValidationError(invalid_message)
+            return _share_hop_url(url)
+        except ValueError as exc:
+            raise CreatorUrlValidationError(invalid_message) from exc
+
+    current = checked_hop(candidates[0])
     deadline = time.monotonic() + _RESOLUTION_SECONDS
     seen: set[str] = set()
     for hop in range(_MAX_REDIRECTS + 1):
         if current in seen:
-            raise CreatorUrlValidationError(_RESOLUTION_ERROR)
+            raise CreatorUrlValidationError(resolution_error)
         seen.add(current)
-        profile = _shared_profile_url(current)
-        if profile is not None:
-            return profile
-        # A video, login page or arbitrary platform URL is never an account.
+        target = target_url(current)
+        if target is not None:
+            return target
         if urlsplit(current).hostname != "v.douyin.com":
-            raise CreatorUrlValidationError(_NOT_PROFILE)
+            raise CreatorUrlValidationError(invalid_message)
         if hop == _MAX_REDIRECTS:
             break
         try:
             location = _read_share_redirect(current, deadline=deadline)
         except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise CreatorUrlValidationError(_RESOLUTION_ERROR) from exc
+            raise CreatorUrlValidationError(resolution_error) from exc
         if not location:
-            raise CreatorUrlValidationError(_RESOLUTION_ERROR)
+            raise CreatorUrlValidationError(resolution_error)
         try:
             destination = urljoin(current, location)
         except ValueError as exc:
-            raise CreatorUrlValidationError(_NOT_PROFILE) from exc
-        current = _share_hop_url(destination)
-    raise CreatorUrlValidationError(_RESOLUTION_ERROR)
+            raise CreatorUrlValidationError(invalid_message) from exc
+        current = checked_hop(destination)
+    raise CreatorUrlValidationError(resolution_error)
 
 
 def _share_hop_url(value: str) -> str:

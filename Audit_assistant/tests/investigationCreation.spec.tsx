@@ -1373,3 +1373,133 @@ test("new round run updates preserve older cards and an unsubmitted later draft"
   expect(started.messages.find((message) => message.runData?.run_id === "run-2")?.draftData?.keywords).toEqual(["私拍"]);
   expect(applyWorkspaceRun(started, second).messages).toEqual(started.messages);
 });
+
+const singlePostUrl = 'https://www.douyin.com/video/7713537910259250825';
+function singlePostState(url = singlePostUrl) {
+  const state = workspaceState();
+  const artifact = state.draft_artifact!;
+  artifact.draft.title = "指定视频风险调查";
+  artifact.draft.objective = "调查指定视频及本次实收评论";
+  artifact.draft.configuration.investigation = { mode: 'detail', post_url: url };
+  artifact.confirmation_preview = { ...preview, title: artifact.draft.title, objective: artifact.draft.objective, mode: 'detail', post_url: url, platform: 'dy',
+    resolved_search_terms: [], max_notes: 1, estimated_max_contents: 1,
+    recall_plan: { ...preview.recall_plan, strategy: 'none' },
+    blockers: [{ code: 'DETAIL_EXECUTION_UNAVAILABLE', message: 'internal diagnostic', resource_type: '', resource_id: '', latest_safe_summary: {} }], can_confirm: false };
+  artifact.suggestion = { ...suggestion, title: artifact.draft.title, objective: artifact.draft.objective, mode: 'detail', post_url: url, search_terms: [], selected_platform: 'dy' };
+  return state;
+}
+
+test('single-post recovery preserves the frozen target and hides keyword semantics across refresh', () => {
+  const state = singlePostState();
+  const recovered = restoreInvestigationWorkspace(JSON.parse(JSON.stringify(state)));
+  expect(recovered.draft.mode).toBe('detail');
+  expect(recovered.draft.postUrl).toBe(singlePostUrl);
+  expect(recovered.draft.keywords).toEqual([]);
+  expect(recovered.draft.taskType).toBe('单条视频调查');
+  const view = buildConfirmationCardView(recovered.draft, recovered.creationBinding?.confirmationPreview);
+  expect(view.termsOrCreator).toBe(singlePostUrl);
+  expect(view.recallStrategy).toBe('仅调查指定作品');
+  expect(view.canConfirm).toBe(false);
+  expect(formatConfirmationBlockerMessage('DETAIL_EXECUTION_UNAVAILABLE', 'internal')).toContain('当前配置已保留');
+});
+
+test('single-post historical card keeps A when the active draft changes to B', () => {
+  const state = singlePostState();
+  const first = JSON.parse(JSON.stringify(state.draft_artifact!));
+  const second = singlePostState('https://www.douyin.com/video/7713537910259250826').draft_artifact!;
+  second.draft_id = second.draft.id = 'draft-second';
+  second.confirmation_preview.draft_id = 'draft-second';
+  state.messages = [{ ...state.messages[1], artifact: first }];
+  state.draft_artifact = second;
+  const restored = restoreInvestigationWorkspace(state);
+  expect(restored.draft.postUrl).toBe(second.confirmation_preview.post_url);
+  expect(restored.messages[0].draftData?.postUrl).toBe(singlePostUrl);
+  expect(restored.messages[0].confirmationPreview?.post_url).toBe(singlePostUrl);
+});
+
+for (const width of [390, 1280]) {
+  test(`single-post uses existing cards and truthful report evidence at ${width}px`, async ({ page }, testInfo) => {
+    const state = singlePostState();
+    const task = restoreInvestigationWorkspace(state).draft;
+    const cardPreview = state.draft_artifact!.confirmation_preview;
+    cardPreview.effective_parameters = { crawler_account_id: null, start_page: 1, max_notes: 1,
+      max_total_notes: 1, max_comments: 3, max_concurrency: 1, max_items_per_minute: 5,
+      collect_comments: true, get_sub_comment: false, collect_media: false, auto_analyze: true, analyze_limit: 1 };
+    const report = { post_ref: 'A', title: '目标作品', source_url: singlePostUrl,
+      investigation_evidence: { target_url: singlePostUrl, captured_at: '2026-12-03T00:00:00Z',
+        interactions: { like_count: 0, comment_count: 100, collect_count: null, share_count: 2 },
+        collected_comment_count: 3,
+        collection_scope: { collect_comments: true, comment_limit: 3, get_sub_comment: false, collect_media: false },
+        analysis_scope: { text_and_comments: true, video_audited: false, media_requested: false } } };
+    await page.setViewportSize({ width, height: 1100 });
+    await page.goto('/');
+    await page.evaluate(async ({ task, cardPreview, report }) => {
+      const load = (path: string) => import(path);
+      const { mountSinglePostCards } = await load('/tests/presentationMount.tsx');
+      const host = document.createElement('div'); document.body.replaceChildren(host);
+      await mountSinglePostCards(host, task, cardPreview, report);
+    }, { task, cardPreview, report });
+    await expect(page.getByLabel('任务建议卡片')).toContainText(singlePostUrl);
+    await expect(page.getByLabel('最终任务确认卡')).toContainText('仅采集指定的 1 条作品');
+    await expect(page.getByRole('button', { name: '确认并开始调查' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '编辑主题与变体' })).toHaveCount(0);
+    await expect(page.getByLabel('任务配置轻量摘要')).toContainText(singlePostUrl);
+    for (const label of ['任务建议卡片', '最终任务确认卡', '任务配置轻量摘要']) {
+      const target = page.getByLabel(label).getByRole('link', { name: singlePostUrl, exact: true });
+      await expect(target).toHaveAttribute('href', singlePostUrl);
+      await expect(target).toHaveAttribute('target', '_blank');
+      await expect(target).toHaveAttribute('rel', 'noopener noreferrer');
+    }
+    await expect(page.getByLabel('本次审核范围')).toContainText('不采集、不审核');
+    await expect(page.getByLabel('本次调查证据范围')).toContainText('点赞 0 · 收藏 未知');
+    await expect(page.getByLabel('本次调查证据范围')).toContainText('本次实收评论：3 条');
+    await expect(page.getByLabel('本次调查证据范围')).toContainText('未取得视频画面与声音审核结果');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath(`frontend-${width}.png`), fullPage: true });
+  });
+}
+
+test('single-post parameters show effective values read-only without changing global settings', async ({ page }) => {
+  const preview = singlePostState().draft_artifact!.confirmation_preview;
+  preview.effective_parameters = { crawler_account_id: null, start_page: 1, max_notes: 1, max_total_notes: 1, max_comments: 3, max_concurrency: 1, max_items_per_minute: 5, collect_comments: true, get_sub_comment: false, collect_media: false, auto_analyze: true, analyze_limit: 1 };
+  preview.requested_parameters = { ...preview.effective_parameters, max_total_notes: 5, max_comments: 10, collect_media: true };
+  await page.route('**/api/crawler-accounts**', route => route.fulfill({ json: { items: [] } }));
+  await page.goto('/');
+  await page.evaluate(async preview => {
+    const load = (path: string) => import(path);
+    const { mountSinglePostParameters } = await load('/tests/presentationMount.tsx');
+    const host = document.createElement('div'); document.body.replaceChildren(host);
+    await mountSinglePostParameters(host, preview);
+  }, preview);
+  await expect(page.getByLabel('单任务总采集上限', { exact: true })).toHaveValue('1');
+  await expect(page.getByLabel('每帖一级评论上限', { exact: true })).toHaveValue('3');
+  await expect(page.getByLabel('采集并审核图片与视频', { exact: true })).not.toBeChecked();
+  await expect(page.getByLabel('每帖一级评论上限', { exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '保存采集与分析参数' })).toHaveCount(0);
+  await expect(page.getByLabel('起始页', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('采集与分析参数', { exact: true })).not.toContainText('关键词');
+});
+
+test('requesting media does not imply video audit success in report evidence', async ({ page }) => {
+  const state = singlePostState();
+  const task = restoreInvestigationWorkspace(state).draft;
+  const cardPreview = state.draft_artifact!.confirmation_preview;
+  const report = { post_ref: 'A', title: '目标作品', source_url: singlePostUrl,
+    investigation_evidence: { target_url: singlePostUrl, captured_at: '2026-12-03T00:00:00Z',
+      interactions: { like_count: 0, comment_count: 1, collect_count: 0, share_count: 0 },
+      collected_comment_count: 1,
+      collection_scope: { collect_comments: true, comment_limit: 1, get_sub_comment: false, collect_media: true },
+      analysis_scope: { text_and_comments: true, video_audited: false, media_requested: true } } };
+  for (const audited of [false, true]) {
+    report.investigation_evidence.analysis_scope.video_audited = audited;
+    await page.goto('/');
+    await page.evaluate(async ({ task, cardPreview, report }) => {
+      const load = (path: string) => import(path);
+      const { mountSinglePostCards } = await load('/tests/presentationMount.tsx');
+      const host = document.createElement('div'); document.body.replaceChildren(host);
+      await mountSinglePostCards(host, task, cardPreview, report);
+    }, { task, cardPreview, report });
+    await expect(page.getByLabel('本次调查证据范围')).toContainText(audited
+      ? '本次已完成视频画面与声音审核' : '本次未取得视频画面与声音审核结果');
+  }
+});

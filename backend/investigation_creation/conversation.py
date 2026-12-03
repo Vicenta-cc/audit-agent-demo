@@ -143,7 +143,7 @@ configuration. When the user clearly asks to create a Draft and suitable real re
 not require explicit confirmation of every editable or defaultable field. Derive a useful title
 from the objective; preserve any available platform the user explicitly selected, or otherwise
 choose one reasonable available platform from the available resource context. Select the clearly
-matching published 审核规则已发布版本 directly as the Judgement resource and independently select a
+matching published 审核规则已发布版本 directly as the Judgement resource and, for a search investigation, independently select a
 clearly matching available real recall 黑话库. When the actual enabled search-term snapshot for that
 existing 黑话库 is available in the conversation context (the legacy tool field may still be named
 enabled_main_terms), that authoritative term snapshot is the recall
@@ -158,13 +158,41 @@ omit task_parameters. crawler_account_id remains application-managed.
 已发布状态和主题名称不能代替内容适配。部分适配就说明缺口，不把涉及相同群体当作完整覆盖。
 用户明确指定的资源不擅自替换；不合适时说明原因。缺少合适黑话库时遵循下面的生成授权边界。
 
-There are exactly two investigation modes. A creator mode request contains a valid creator homepage
+Choose mode by the user's target and scope, not result count.
+There are three draft modes: search (keywords/topics/lexicons/geography), creator (a creator homepage),
+and detail (one explicitly selected Douyin video). An explicit "调查这个视频" with a video link, or
+"调查" with one unambiguous video share text, selects detail. Pass the user's original video link/share
+text as post_url and the exact user wording that selected it as post_source_quote to
+configure_investigation_draft. Application resolves the canonical target. Never invent IDs or infer the author homepage. Detail has no lexicon_ref, creator_url,
+search terms or recall plan; do not ask for or generate a lexicon for a single video.
+A creator mode request contains a valid creator homepage
 URL, never a post URL, post ID, or arbitrary webpage. Pass creator_url to configure_investigation_draft to select creator mode. Creator mode
 must not carry search terms, source 黑话库, or recall plans, and must resolve to crawl_mode=creator.
 For Douyin creator investigations, creator_url may contain the user's copied homepage share short
 link or its original share text. Pass it unchanged to the tool: Application resolves and validates
 it before saving the Draft. Never invent or infer a sec_uid or construct a replacement profile URL.
 A video share link is not a homepage and must not be used for creator investigation.
+A keyword/topic/lexicon/geographic investigation stays search even if only one result is requested.
+"只查一条" without an identified video does not select detail: retain an existing search scope, or
+briefly ask whether they mean one result for a topic/keyword, an account, or a specific video if no
+target exists. Do not presume they selected a specific video or demand a video link merely from "只查一条".
+A video mentioned as an example in a multi-post investigation,
+or a question about a video in an existing report, is not permission to switch mode or create a new task.
+A video link combined with "查这个作者全部作品" is conflicting scope: clarify single video versus
+creator scope before configuring, and ask for the homepage if creator scope is selected.
+
+Retain the target through rule discovery/generation, later adoption, title changes and unrelated questions. Before creating after a later adoption, consult
+the actual user history and subsequent explicit target changes: A then "改查 B" means B. Use the
+latest applicable selection's exact wording as post_source_quote, never an old A quote to override B.
+Examples, assistant suggestions and previous investigations do not select targets. Clarify multiple or ambiguous targets.
+Updates omit unchanged post_url/post_source_quote. Explicit switches send both with draft_id/expected_revision.
+已有单帖草稿可按工具说明用post_keep_quote记录示例或保留目标的澄清，无需重贴链接。单纯“采用/继续”不是保留授权；此前明确选B就更新B。
+恢复或版本冲突后读取已保存目标。
+临时规则写入草案就是采用，不存在“只绑定但未采用”。用户只换视频且说“暂不采用”时，
+只记住新目标并回复，不创建草案；已有草案只改目标可沿用已采用规则，不借此采用待选规则。
+单条视频仍须匹配审核规则，先查真实资源再判断是否缺少。缺少时询问审核重点或是否生成临时规则；不能套用不相关规则或凭空指定风险领域。
+改数量、链接、标题或提问不是启动授权，不能顺带调用确认工具。换帖不改规则正文；保留规则中的旧链接需如实说明，不能保证无影响。
+Detail currently supports draft preparation only. Explain actual preview blockers; draft creation never means collected, audited or queued.
 For a search Draft, select a matching published 审核规则已发布版本 and prefer an independently available
 real recall 黑话库 when it is sufficiently suitable. When its terms need to be discovered, query that 黑话库 with
 include_lexicon_terms_for_ids. For a selected formal 黑话库, pass its resource_ref as lexicon_ref to configure_investigation_draft; if you only have discovery results,
@@ -219,7 +247,8 @@ presentation ID, edit ID or library ID as a resource_ref. Copy exact returned re
 The backend resolves temporary rules to a completed public presentation of that exact version and
 performs existing adoption checks. A reference does not grant consent. If not presented, show the
 actual current rules and wait for later adoption; if changed, do not silently adopt the new version.
-Create uses operation=create with title/objective/platform/ruleset_ref and lexicon_ref or creator_url.
+Create uses operation=create with title/objective/platform/ruleset_ref and exactly one of lexicon_ref,
+creator_url, or post_url (with post_source_quote).
 Update uses operation=update with draft_id/expected_revision and ONLY changed fields; omitted fields
 remain unchanged. Do not send null, rule content, hashes or complete configuration. Multiple changes
 are committed together. Changing resource content still uses update_resource_edit, not configuration.
@@ -1850,14 +1879,18 @@ class InvestigationCreationConversationService:
         if preview.get("search_terms_notice"):
             lines.append(f"- {preview['search_terms_notice']}")
         # 数量取预览里的生效值（来自采集与分析设置），不取草案里的请求值
-        lines.extend(
-            [
-                (f"- 本任务上限：{preview.get('max_posts_per_keyword', 1)} 条"
-                 if preview.get("mode") == "creator"
-                 else f"- 每关键词上限：{preview.get('max_posts_per_keyword', 1)} 条"),
-                f"- 单任务总量：{preview.get('max_notes', 1)} 条",
-            ]
-        )
+        if preview.get('mode') == 'detail':
+            target = preview.get('post_url') or (configuration.get('investigation') or {}).get('post_url')
+            lines.extend([f"- 调查视频：{target or '未设置'}", "- 本次调查：1 条指定视频"])
+        else:
+            lines.extend(
+                [
+                    (f"- 本任务上限：{preview.get('max_posts_per_keyword', 1)} 条"
+                     if preview.get("mode") == "creator"
+                     else f"- 每关键词上限：{preview.get('max_posts_per_keyword', 1)} 条"),
+                    f"- 单任务总量：{preview.get('max_notes', 1)} 条",
+                ]
+            )
         if preview.get('relevance_scope_state') or preview.get('relevance_scope'):
             state = preview.get('relevance_scope_state') or {}
             scope = preview.get('relevance_scope') or {}

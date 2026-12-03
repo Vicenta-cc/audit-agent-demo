@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+from backend.task_admission.execution import collection_recovery_protocol
 from backend.audit_agent.config import settings
 from backend.audit_agent.search_terms_cap import cap_search_terms
 from backend.rulesets.contracts import RuleSetContent
@@ -1434,6 +1435,22 @@ class InvestigationCreationStore:
                 ):
                     reject("CONFIGURATION_INVALID", "Persisted Draft revision content mismatch.")
                 judgement = persisted.configuration.judgement
+                if (persisted.configuration.investigation.mode == "detail"
+                        or snapshot.get("mode") == "detail"
+                        or snapshot["execution"].get("crawl_mode") == "detail"
+                        or resolved_configuration.get("crawl_mode") == "detail"):
+                    # Bind both confirmation inputs to this exact persisted target,
+                    # for formal and temporary rules alike, inside the transaction.
+                    if persisted.configuration.investigation.mode != "detail":
+                        reject("CONFIGURATION_INVALID", "Frozen mode differs from expected Draft revision.")
+                    target = persisted.configuration.investigation.post_url
+                    execution = snapshot["execution"]
+                    if (snapshot.get("mode") != "detail"
+                            or execution.get("crawl_mode") != "detail"
+                            or execution.get("platform") != persisted.configuration.platform.value
+                            or execution.get("post_url") != target
+                            or not same_payload(execution, resolved_configuration)):
+                        reject("CONFIGURATION_INVALID", "Frozen target differs from expected Draft revision.")
                 if isinstance(judgement, TemporaryRuleSetJudgement):
                     configuration = persisted.configuration
                     mode = configuration.investigation.mode
@@ -1455,7 +1472,7 @@ class InvestigationCreationStore:
                             terms = ordered
                         elif plan.strategy == "temporary_terms" and plan.lexicon_content is not None:
                             terms = plan.lexicon_content.prioritize_search_terms(terms)
-                    else:
+                    elif mode == "creator":
                         creator_url = configuration.investigation.creator_url
                     expected_fields = {"mode": mode, "platform": configuration.platform.value,
                                        "resolved_search_terms": terms, "creator_url": creator_url}
@@ -1483,6 +1500,10 @@ class InvestigationCreationStore:
                         admission_payload["collection_recovery_protocol"] = 2
                     elif settings.triage_mode in {"select", "compare"}:
                         admission_payload["collection_recovery_protocol"] = 1
+                if (admission_payload.get("crawl_mode") == "detail"
+                        and collection_recovery_protocol({**admission_payload,
+                            "collection_recovery_protocol": 1}) == 1):
+                    admission_payload["collection_recovery_protocol"] = 1
                 self.admission.reserve(
                     connection, owner=principal, task_id=run_id, kind="investigation",
                     key="confirm:" + idempotency_key, payload=admission_payload,
@@ -1878,11 +1899,12 @@ class InvestigationCreationStore:
                 raise ValueError("Investigation Run missing")
             admission = db.execute("SELECT * FROM task_admissions WHERE task_id=?", (row['id'],)).fetchone() if self.admission.enabled else None
             payload = json.loads(admission['payload_json']) if admission else {}
-            protocol = payload.get('collection_recovery_protocol')
+            frozen = json.loads(row["confirmed_configuration_json"])["execution"]
             marked = (admission is not None and admission['kind'] == 'investigation'
-                and type(protocol) is int and protocol in {1, 2}
-                and (protocol == 2) == bool(payload.get('geographic_plan'))
-                and payload.get('platform') == 'dy' and payload.get('crawl_mode') == 'search')
+                and collection_recovery_protocol(payload) is not None)
+            if (frozen.get('crawl_mode') == 'detail' or payload.get('crawl_mode') == 'detail') and (
+                    not marked or payload.get('crawl_mode') != 'detail'):
+                raise ValueError('单帖恢复合同无效，不能使用旧任务恢复入口')
             if marked:
                 if (owner != row['owner_principal'] or owner != admission['owner_id']
                         or admission['job_id'] != job_id or admission['state'] != 'RESERVED'
@@ -1898,7 +1920,6 @@ class InvestigationCreationStore:
                 return False
             if marked and admission['queue_state'] != 'HELD':
                 raise ValueError('请等待当前任务执行结束后再恢复')
-            frozen = json.loads(row["confirmed_configuration_json"])["execution"]
             if analyze_limit and analyze_limit != int(frozen.get("analyze_limit") or 0):
                 raise ValueError("恢复不能修改已确认的分析数量")
             allowed = set(RECOVERABLE_CRAWL_FAILURE_CODES) | {"audit_job_stopped", "analysis_pending", "geographic_preflight_deferred", "resume_preparation_failed"}
@@ -1974,6 +1995,7 @@ class InvestigationCreationStore:
                 if self.admission.enabled:
                     admission = db.execute('SELECT * FROM task_admissions WHERE task_id=?', (run_id,)).fetchone()
                     payload = json.loads(admission['payload_json']) if admission else {}
+                    # Even a malformed marked contract must retain its admission fence.
                     protocol = payload.get('collection_recovery_protocol')
                     if type(protocol) is int and protocol in {1, 2}:
                         if (admission['decision'] != 'OPEN' or admission['state'] != 'RESERVED'

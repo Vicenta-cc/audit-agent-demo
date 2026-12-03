@@ -185,10 +185,12 @@ def resolve_region(target_text: str) -> dict:
         'target_level': record['level'], 'target_code': record['code'], 'province_code': province['code']}
 
 
-def _source(change, *, application, principal, session_id, application_turn_id, draft_id):
+def task_user_messages(*, application, principal, session_id, application_turn_id, draft_id='',
+                       error_code='REGION_SOURCE_INVALID'):
+    """Read authenticated user messages within the current investigation boundary."""
     conversation = application.conversation_store
     if conversation is None or not application_turn_id:
-        _reject('REGION_SOURCE_INVALID', '地域配置需要当前会话的真实用户回合。')
+        _reject(error_code, '目标配置需要当前会话的真实用户回合。')
     owner = principal.id
     with application.store._connect() as db:
         db.execute('ATTACH DATABASE ? AS conversation', (str(conversation.db_path),))
@@ -200,11 +202,11 @@ def _source(change, *, application, principal, session_id, application_turn_id, 
             AND m.session_id=t.session_id AND m.turn_id=t.id AND m.role='user' ''',
             (application_turn_id, session_id, owner)).fetchone()
         if current is None:
-            _reject('REGION_SOURCE_INVALID', '当前用户、会话或 application turn 不匹配。')
+            _reject(error_code, '当前用户、会话或 application turn 不匹配。')
         from .rounds import draft_ids
         members = draft_ids(db, session_id, owner)
         if draft_id and (draft_id not in members or draft_id != members[-1]):
-            _reject('REGION_SOURCE_INVALID', '目标草案不属于当前任务轮次。')
+            _reject(error_code, '目标草案不属于当前任务轮次。')
         # A committed confirmation closes a task even when later user turns read
         # its old report. Derive the boundary from stored facts, never model text.
         boundary = ''
@@ -219,6 +221,14 @@ def _source(change, *, application, principal, session_id, application_turn_id, 
             WHERE m.session_id=? AND t.session_id=m.session_id AND m.turn_id=t.id
             AND m.role='user' AND m.sequence<=? AND m.created_at>?
             ORDER BY m.sequence''', (session_id, current['sequence'], boundary)).fetchall()
+        return [dict(message) for message in messages]
+
+
+def _source(change, *, application, principal, session_id, application_turn_id, draft_id):
+    messages = task_user_messages(application=application, principal=principal, session_id=session_id,
+        application_turn_id=application_turn_id, draft_id=draft_id)
+    owner = principal.id
+    with application.store._connect() as db:
         # Current explicit wording wins over repeats in earlier preparation turns.
         matching = [m for m in messages if change.source_quote in m['content']]
         now = [m for m in matching if m['source_turn'] == application_turn_id]

@@ -9,6 +9,35 @@ from .resources import digest, file_lease, inherited_fds
 _current = ContextVar("admission_execution", default=None)
 
 
+def collection_recovery_protocol(payload):
+    """Return the server-marked recovery protocol for a valid collection contract.
+
+    This is a pure eligibility check; identity, account and lease fences remain
+    the responsibility of each caller. URL validation never resolves shares.
+    """
+    protocol = payload.get("collection_recovery_protocol")
+    if type(protocol) is not int or protocol not in {1, 2} or payload.get("platform") != "dy":
+        return None
+    if payload.get("crawl_mode") == "search":
+        return protocol if (protocol == 2) == bool(payload.get("geographic_plan")) else None
+    if (payload.get("crawl_mode") != "detail" or protocol != 1
+            or payload.get("geographic_plan") is not None
+            or any(type(payload.get(key)) is not int or payload[key] != 1
+                   for key in ("max_notes", "max_total_notes", "analyze_limit"))
+            or any(payload.get(key) for key in ("keyword", "creator_url", "creator_id",
+                       "lexicon_keywords", "lexicon_category", "library_ids"))
+            or payload.get("keyword_source", "keyword") != "keyword"):
+        return None
+    from backend.audit_agent.creator_url import validate_post_url
+    target = payload.get("post_url")
+    if not isinstance(target, str):
+        return None
+    try:
+        return 1 if validate_post_url("dy", target) == target else None
+    except ValueError:
+        return None
+
+
 def crawler_fds():
     return inherited_fds()
 

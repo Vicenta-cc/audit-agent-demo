@@ -356,17 +356,18 @@ class AuditPipeline:
         self._collection_recovery_summary_committed = False
         self._geographic_entry = bool(getattr(request, "geographic_plan", None))
         job_store = self._fenced_job_store()
-        from backend.task_admission.execution import current_execution
+        from backend.task_admission.execution import current_execution, collection_recovery_protocol
         admission_execution = current_execution()
         self._admission_execution = admission_execution
         self._ordinary_recovery_enabled = False
         self._geographic_recovery_enabled = False
         if (admission_execution and getattr(self, '_execution_health', None) is not None
-                and request.platform == 'dy' and request.crawl_mode == 'search'):
+                and request.platform == 'dy' and request.crawl_mode in {'search', 'detail'}):
             from backend.task_admission.execution import assert_collection_task
             admission = assert_collection_task(self.job_id, admission_execution)
-            recovery_protocol = json.loads(admission['payload_json']).get('collection_recovery_protocol')
-            if type(recovery_protocol) is int:
+            payload = json.loads(admission['payload_json'])
+            recovery_protocol = collection_recovery_protocol(payload)
+            if recovery_protocol is not None and payload.get('crawl_mode') == request.crawl_mode:
                 self._ordinary_recovery_enabled = recovery_protocol == 1 and not self._geographic_entry
                 self._geographic_recovery_enabled = recovery_protocol == 2 and self._geographic_entry
         if settings.app_auth_mode == "required":
@@ -375,6 +376,10 @@ class AuditPipeline:
         crawler_account_id = ""
         self._stream_route_error = None
         try:
+            # Detail never falls through to the legacy search/account loop.
+            # Its admission and durable budget must be enabled by the recovery factory.
+            if request.crawl_mode == "detail" and not self._ordinary_recovery_enabled:
+                raise RecoveryDeferred("single_post_recovery_not_enabled")
             # Geographic entry must establish the Run fence before its first Job write.
             geographic_entry = bool(getattr(request, "geographic_plan", None))
             verified = self._verified_m3_snapshot() if geographic_entry else None
@@ -423,9 +428,14 @@ class AuditPipeline:
             job_store.update_control(self.job_id, failure={})
             job_store.log(self.job_id, "开始任务")
             verified = verified if geographic_entry else self._verified_m3_snapshot()
+            if request.crawl_mode == 'detail' and verified is None:
+                raise ValueError('single-post execution requires a verified frozen Run')
             if getattr(request, "geographic_plan", None) and verified is None:
                 raise ValueError("geographic execution requires a verified frozen Run")
             if verified is not None:
+                if verified.get("crawl_mode") == "detail":
+                    self.ingestion.bind_task_scope(self.job_id, verified["platform"],
+                        verified["post_url"].rsplit("/", 1)[-1])
                 if verified.get("run_crawler") and verified.get("platform") == "dy":
                     from .crawler_route import LocalDirectEgressPin, require_direct_investigation_policy
                     require_direct_investigation_policy()
@@ -443,8 +453,9 @@ class AuditPipeline:
                 self._set_prompt_context(self._prompt_category_from_source(request), self._prompt_profile_from_source(request))
 
             self._triage_local_media = bool((job_snapshot.get("control") or {}).get("triage_local_media"))
-            if (request.run_crawler and request.platform == "dy" and request.crawl_mode == "search"
-                    and not geographic_entry and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"})):
+            if (request.run_crawler and request.platform == "dy" and not geographic_entry
+                    and (request.crawl_mode == "detail" or (request.crawl_mode == "search"
+                    and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"})))):
                 self._triage_local_media = True
                 job_store.update_control(self.job_id, triage_local_media=True)
             collect_media = bool(getattr(request, "collect_media", True))
@@ -549,8 +560,8 @@ class AuditPipeline:
                 stream_enqueue_lock = threading.Lock()
                 geographic_route_borrows: list[threading.Event] = []
                 ordinary_triage = (not geographic and request.platform == "dy"
-                                   and request.crawl_mode == "search"
-                                   and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}))
+                                   and (request.crawl_mode == "detail" or (request.crawl_mode == "search"
+                                   and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}))))
                 analysis_errors: list[BaseException] = []
                 batch_writer = BatchWriter(
                     job_id=self.job_id,
@@ -1158,6 +1169,11 @@ class AuditPipeline:
                                 on_account=recovery_account, on_verification=recovery_verification)
                             self._collection_recovery_runner = runner
                             runner.reconcile()
+                            if request.crawl_mode == "detail":
+                                return self._run_single_post(request=request, save_root=crawl_dir,
+                                    recovery_runner=runner, recovery_contract=contract,
+                                    stop_checker=crawl_stop_requested, started_callback=None,
+                                    progress_callback=log_crawl_progress)
                             output = self._run_triaged_search(
                                 request=request, save_root=crawl_dir, start_page=contract['start_page'],
                                 max_total_notes=contract['max_total_notes'],
@@ -1548,6 +1564,8 @@ class AuditPipeline:
                     else:
                         with (_crawler_lock if settings.app_auth_mode != "required" else nullcontext()):
                             output = collect_from_accounts()
+                    if request.crawl_mode == "detail":
+                        enqueue_stream_batch(output.contents, output.comments)
                     if dy_creator:
                         enqueue_stream_batch(output.contents, output.comments)
                         if checkpoint.get("exhausted") and len(selected_identities) < creator_target:
@@ -2372,16 +2390,14 @@ class AuditPipeline:
 
     def resume_pending_analysis(self, analyze_limit: int = 0, analysis_batch_size: int = 5,
                                 *, preserve_control: bool = False) -> None:
-        from backend.task_admission.execution import current_execution
+        from backend.task_admission.execution import current_execution, collection_recovery_protocol
         self._admission_execution = current_execution()
         if self._admission_execution is not None:
             row = self._admission_execution[0].for_task(self._admission_execution[1])
             payload = json.loads(row['payload_json']) if row else {}
-            protocol = payload.get('collection_recovery_protocol')
+            protocol = collection_recovery_protocol(payload)
             marked = (row is not None and row['kind'] == 'investigation'
-                and type(protocol) is int and protocol in {1, 2}
-                and (protocol == 2) == bool(payload.get('geographic_plan'))
-                and payload.get('platform') == 'dy' and payload.get('crawl_mode') == 'search')
+                and protocol is not None)
             self._ordinary_recovery_enabled = marked and protocol == 1
             self._geographic_recovery_enabled = marked and protocol == 2
         if settings.app_auth_mode == "required":
@@ -2397,10 +2413,17 @@ class AuditPipeline:
             if not job:
                 return
             verified = self._verified_m3_snapshot()
+            if job.get('crawl_mode') == 'detail' and verified is None:
+                raise ValueError('single-post analysis requires a verified frozen Run')
+            if (verified or job).get('crawl_mode') == 'detail' and not getattr(self, '_ordinary_recovery_enabled', False):
+                raise RecoveryDeferred('single_post_recovery_not_enabled')
             if job.get("geographic_plan") and not (verified or {}).get("geographic_plan"):
                 raise ValueError("geographic analysis requires a verified frozen Run")
             if verified is not None:
                 self._geographic_entry = bool(verified.get("geographic_plan"))
+                if verified.get("crawl_mode") == "detail":
+                    self.ingestion.bind_task_scope(self.job_id, verified["platform"],
+                        verified["post_url"].rsplit("/", 1)[-1])
             job_store = self._fenced_job_store()
             if verified is not None:
                 job = {**job, **verified, "current_audit_config_revision_id": verified["_verified_audit_config_revision_id"]}
@@ -2990,6 +3013,103 @@ class AuditPipeline:
             job_store.log(self.job_id, f"账号 {name} 登录态已失效，退出本任务轮换")
         exc.account_risk_recorded = True
 
+    def _read_detail_with_recovery(self, platform, content_key, *, recovery_runner,
+                                   work_id, descriptor, job_crawl_dir, validate_output=None, **kwargs):
+        """Read and prepare within the existing route; validation False skips preparation.
+
+        A caller rejecting a successfully read work must still reject it after
+        read returns, including replay. Actual preparation errors remain pending.
+        """
+        if recovery_runner is None:
+            raise RecoveryDeferred('single_post_recovery_not_enabled')
+        keyword = kwargs['source_keyword']
+
+        def read(claimed, route, directory):
+            output = self.crawler.run_detail(platform, content_key, **{**kwargs,
+                'save_root': directory, 'account_id': claimed.account['id'],
+                'auth_state': claimed.auth_state, 'route_context': route,
+                'stream_items': False, 'content_callback': None})
+            if output.contents and (len(output.contents) != 1
+                    or content_identity(output.contents[0], platform) != content_key
+                    or output.contents[0].get('source_keyword') != keyword):
+                raise CrawlerCollectionIncompleteError('精采结果与请求不一致，需核对原操作')
+            return output
+
+        def prepare(output, route, directory):
+            if output.contents:
+                if validate_output is not None and validate_output(output) is False:
+                    return
+                self._prepare_triage_delivery(output, root=job_crawl_dir, save_root=directory,
+                    collect_media=bool(kwargs['collect_media']), route=route,
+                    stop_checker=kwargs.get('stop_checker'))
+
+        return recovery_runner.read(work_id, 'detail', descriptor, read, prepare)
+
+    def _validate_single_post_output(self, output, content_key, collect_comments):
+        if (output.platform != 'dy' or len(output.contents) != 1
+                or content_identity(output.contents[0], 'dy') != content_key
+                or output.contents[0].get('source_keyword') != ''):
+            raise CrawlerCollectionIncompleteError('单帖详情未完整返回指定作品，需核对原操作')
+        if ((not collect_comments and output.comments) or any(
+                comment_content_identity(comment, 'dy') != content_key for comment in output.comments)):
+            raise CrawlerCollectionIncompleteError('单帖评论与本次采集目标或范围不一致')
+
+    def _single_post_video_error(self, item):
+        kind = str(item.get('aweme_type') if item.get('aweme_type') is not None else '').strip()
+        if kind == '68' or self._is_douyin_image_note(item) or str(item.get('note_download_url') or '').strip():
+            return '目标作品为图文或类型证据冲突，不能作为单条视频调查'
+        # The producer's video_download_url comes from video.play_addr, not its
+        # cover/music fields. Unknown types remain unverified, even with media off.
+        if kind != '0' or not self._video_urls(item, 'dy'):
+            return '目标作品的视频类型或播放元数据不足，未确认是可审核视频'
+        return ''
+
+    def _run_single_post(self, *, request, save_root, recovery_runner, recovery_contract,
+                         stop_checker, started_callback, progress_callback):
+        """Collect the frozen target through the shared runner; never search or skip old audits."""
+        if recovery_runner is None:
+            raise RecoveryDeferred('single_post_recovery_not_enabled')
+        from .creator_url import validate_post_url
+        post_url = validate_post_url(request.platform, request.post_url)
+        content_key = post_url.rsplit('/', 1)[-1]
+        if (post_url != request.post_url or request.crawl_mode != 'detail'
+                or any(getattr(request, key) != 1 for key in ('max_notes', 'max_total_notes', 'analyze_limit'))):
+            raise ValueError('single-post frozen target or limits changed')
+        expected = dict(platform='dy', crawl_mode='detail', post_url=post_url,
+            content_key=content_key, max_total_notes=1, detail_comments=request.max_comments,
+            collect_comments=request.collect_comments, collect_media=request.collect_media,
+            get_sub_comment=request.get_sub_comment, crawler_concurrency=request.max_concurrency,
+            max_items_per_minute=request.max_items_per_minute)
+        if any(recovery_contract.get(key) != value for key, value in expected.items()):
+            raise ValueError('single-post frozen recovery contract changed')
+        def prepare_supported_video(output):
+            self._validate_single_post_output(output, content_key, request.collect_comments)
+            # A complete non-video READ is known, not an unknown media operation.
+            # Settle it normally, then reject below without preparing or delivering.
+            return not self._single_post_video_error(output.contents[0])
+        descriptor = dict(platform='dy', crawl_mode='detail', content_key=content_key,
+                          configuration=recovery_contract)
+        output = self._read_detail_with_recovery('dy', content_key,
+            recovery_runner=recovery_runner, work_id='single-post:detail:' + content_key,
+            descriptor=descriptor, job_crawl_dir=save_root, validate_output=prepare_supported_video,
+            source_keyword='', max_comments=request.max_comments, max_concurrency=request.max_concurrency,
+            max_items_per_minute=request.max_items_per_minute, get_sub_comment=request.get_sub_comment,
+            collect_comments=request.collect_comments, collect_media=request.collect_media,
+            save_root=save_root, progress_callback=None, stop_checker=stop_checker,
+            started_callback=started_callback)
+        # Includes reused authoritative receipts; never trust an unbound intermediate file.
+        self._validate_single_post_output(output, content_key, request.collect_comments)
+        video_error = self._single_post_video_error(output.contents[0])
+        if video_error:
+            raise CrawlerCollectionIncompleteError(video_error)
+        from .geographic_media import TriageMediaReadiness
+        TriageMediaReadiness.validate_item_binding(output.contents[0], self.job_id, 'dy', content_key)
+        if stop_checker and stop_checker():
+            raise RecoveryDeferred('collection_stop_requested')
+        if progress_callback:
+            progress_callback(1, 1)
+        return output
+
     def _run_triaged_search(self, *, request, save_root: Path, start_page: int, max_total_notes: int,
                             crawler_concurrency: int,
                             account_auth_state, crawler_account_id: str, content_callback, stream_items: bool,
@@ -3142,21 +3262,9 @@ class AuditPipeline:
                 return self.crawler.run_detail(*args, **kwargs)
             keyword, content_key = kwargs['source_keyword'], args[1]
             descriptor = {'keyword': keyword, 'content_key': content_key, 'configuration': recovery_contract}
-            def read(claimed, route, directory):
-                output = self.crawler.run_detail(*args, **{**kwargs, 'save_root': directory,
-                    'account_id': claimed.account['id'], 'auth_state': claimed.auth_state,
-                    'route_context': route, 'stream_items': False, 'content_callback': None})
-                if output.contents and (len(output.contents) != 1
-                        or content_identity(output.contents[0], platform) != content_key
-                        or output.contents[0].get('source_keyword') != keyword):
-                    raise CrawlerCollectionIncompleteError('精采结果与请求不一致，需核对原操作')
-                return output
-            def prepare(output, route, directory):
-                if output.contents:
-                    self._prepare_triage_delivery(output, root=job_crawl_dir, save_root=directory,
-                        collect_media=bool(request.collect_media), route=route, stop_checker=stop_checker)
             work_id = 'ordinary:detail:' + hashlib.sha256(json.dumps([keyword, content_key]).encode()).hexdigest()
-            return recovery_runner.read(work_id, 'detail', descriptor, read, prepare)
+            return self._read_detail_with_recovery(*args, recovery_runner=recovery_runner,
+                work_id=work_id, descriptor=descriptor, job_crawl_dir=job_crawl_dir, **kwargs)
 
         def crawl_keyword(index: int, keyword: str, candidate_root: Path, account: dict, state: dict) -> None:
             """``state`` survives a rotation retry of this keyword: the scored candidates, the compare arm

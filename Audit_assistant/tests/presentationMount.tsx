@@ -16,3 +16,28 @@ export async function mountInvestigationWorkspace(host: HTMLElement, sessionId: 
     <Routes><Route path="/investigation/:investigationId" element={<InvestigationPage />} /></Routes>
   </MemoryRouter>);
 }
+
+export async function mountSinglePostCards(host: HTMLElement, draft: import('../src/types/investigation').TaskDraft,
+  preview: import('../src/types/investigationCreation').ConfirmationPreview,
+  detail: import('../src/types/reports').ReportPostDetail) {
+  const { TaskSuggestionCard } = await import('../src/features/investigation/TaskSuggestionCard');
+  const { TaskConfirmationCard } = await import('../src/features/investigation/TaskConfirmationCard');
+  const { TaskConfigCard } = await import('../src/features/investigation/TaskConfigCard');
+  const { ReportPostSourceDetails } = await import('../src/features/investigation/ReportPostSourceDetails');
+  mountPresentation(host, <main style={{ maxWidth: 760, margin: '0 auto', padding: 16 }}>
+    <TaskSuggestionCard draft={draft} preview={preview} assistantContent="已保留本次目标作品。"
+      shouldStream={false} showSuggestionCard onStreamingComplete={() => {}} isReadOnly={false}
+      onUpdatePlatforms={() => {}} onGenerateConfig={() => {}} onOpenAnalysisPlan={() => {}}
+      onOpenKeywordEditor={() => {}} />
+    <TaskConfirmationCard draft={draft} preview={preview} onOpenConfig={() => {}}
+      onStartExecution={() => {}} onOpenKeywordEditor={() => {}} />
+    <TaskConfigCard draft={{ ...draft, confirmed: true, status: '已创建' }}
+      onUpdateKeywords={() => {}} onUpdatePlatforms={() => {}} onStartExecution={() => {}} />
+    <ReportPostSourceDetails detail={detail} reportVersionId="single-post-report" />
+  </main>);
+}
+
+export async function mountSinglePostParameters(host: HTMLElement, preview: import('../src/types/investigationCreation').ConfirmationPreview) {
+  const { TaskParametersForm } = await import('../src/features/investigation/TaskParametersForm');
+  mountPresentation(host, <TaskParametersForm preview={preview} commentLimit={100} onSave={async () => { throw new Error('readonly'); }} onDirty={() => {}} />);
+}

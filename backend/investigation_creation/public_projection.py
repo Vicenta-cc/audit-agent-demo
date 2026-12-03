@@ -29,6 +29,10 @@ class PublicDraftConfiguration(InvestigationDraftConfiguration):
 
 def public_configuration(configuration):
     payload = configuration.model_dump(mode='json') if hasattr(configuration, 'model_dump') else dict(configuration)
+    investigation = payload.get('investigation')
+    if isinstance(investigation, dict):
+        payload['investigation'] = {key: value for key, value in investigation.items()
+                                    if key != 'target_source'}
     state = payload.get('relevance_scope_state')
     if state is not None:
         # Only these display fields can cross any API/model/SSE boundary.
@@ -76,8 +80,9 @@ class PublicInvestigationRunProjection(StrictModel):
 class InvestigationDraftSuggestion(StrictModel):
     title: str
     objective: str
-    mode: Literal["search", "creator"]
+    mode: Literal["search", "creator", "detail"]
     creator_url: str = ""
+    post_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     platform_options: list[PlatformOption]
     selected_platform: Platform
     search_terms: list[str] = Field(default_factory=list)
@@ -223,6 +228,7 @@ def draft_artifact(
             objective=draft.objective,
             mode=preview.mode,
             creator_url=preview.creator_url,
+            post_url=preview.post_url,
             platform_options=list(options.platforms),
             selected_platform=preview.platform,
             search_terms=list(preview.resolved_search_terms),

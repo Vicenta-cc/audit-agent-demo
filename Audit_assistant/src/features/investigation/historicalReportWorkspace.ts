@@ -28,9 +28,10 @@ function draftFromWorkspace(workspace: HistoricalReportWorkspace): TaskDraft {
   return {
     taskName: workspace.draft.task_name,
     taskType: "历史报告导入",
+    ...(workspace.draft.mode === "detail" ? { mode: "detail" as const, postUrl: workspace.draft.post_url } : {}),
     subject: workspace.draft.subject,
     platforms: [workspace.draft.platform as PlatformCode],
-    keywords: workspace.draft.search_terms,
+    keywords: workspace.draft.mode === "detail" ? [] : workspace.draft.search_terms,
     matchedRuleSet: workspace.draft.analysis_plan,
     analysisPlanName: workspace.draft.analysis_plan,
     ruleSetDescription: workspace.draft.analysis_description,

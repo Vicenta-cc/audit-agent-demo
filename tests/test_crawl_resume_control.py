@@ -199,9 +199,12 @@ def test_recoverable_failed_m3_job_reenters_same_pipeline_and_run(tmp_path, monk
     calls = []
 
     class FakeCreationStore:
+        admission = SimpleNamespace(enabled=False)
+
         def get_run_for_job(self, job_id):
             assert job_id == job["id"]
-            return SimpleNamespace(status=RunStatus.FAILED)
+            return SimpleNamespace(status=RunStatus.FAILED,
+                confirmed_configuration={'execution': {'crawl_mode': 'search'}})
 
         def local_resume_replay(self, *args, **kwargs):
             return False

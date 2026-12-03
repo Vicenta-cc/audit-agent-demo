@@ -72,6 +72,11 @@ export function TaskSuggestionCard({
   const [isKeywordsExpanded, setIsKeywordsExpanded] = useState(false);
   const [isKeywordsOverflowing, setIsKeywordsOverflowing] = useState(false);
   const keywordsRef = useRef<HTMLParagraphElement>(null);
+  const mode = preview?.mode || draft.mode || "search";
+  const postUrl = preview?.post_url || draft.postUrl;
+  const postTarget = postUrl && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(postUrl)
+    ? <a href={postUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{postUrl}</a>
+    : postUrl || "目标作品未加载";
   const keywordsText = draft.keywords.join("、");
   const blockerLink = buildSuggestionBlockerLink(preview);
   const relevanceScope = buildRelevanceScopeView(preview);
@@ -113,7 +118,7 @@ export function TaskSuggestionCard({
     const observer = new ResizeObserver(measureOverflow);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [isKeywordsExpanded, keywordsText, preview?.creator_url]);
+  }, [isKeywordsExpanded, keywordsText, preview?.creator_url, preview?.post_url]);
 
   const handleTogglePlatform = (platform: PlatformCode) => {
     if (isReadOnly) return;
@@ -148,8 +153,8 @@ export function TaskSuggestionCard({
           </div>
           <div className="task-suggestion-sections">
             <section className="task-suggestion-section">
-              <span className="task-suggestion-label">实际来源词</span>
-              <p>{draft.keywords.join("、")}</p>
+              <span className="task-suggestion-label">{mode === "detail" ? "目标作品 URL" : "实际来源词"}</span>
+              <p style={mode === "detail" ? { overflowWrap: "anywhere" } : undefined}>{mode === "detail" ? postTarget : draft.keywords.join("、")}</p>
             </section>
             <section className="task-suggestion-section">
               <span className="task-suggestion-label">分析范围</span>
@@ -166,7 +171,9 @@ export function TaskSuggestionCard({
           <span className={`task-suggestion-status${isReadOnly ? " is-ready" : ""}`}>
             {isReadOnly
               ? "已生成配置"
-              : preview?.mode === "creator"
+              : mode === "detail"
+                ? "待核对作品"
+                : mode === "creator"
                 ? "待核对主页"
                 : "待选择平台"}
           </span>
@@ -176,29 +183,32 @@ export function TaskSuggestionCard({
           <section className="task-suggestion-section">
             <div className="task-suggestion-label-row">
               <span className="task-suggestion-label">
-                {preview?.mode === "creator" ? "博主主页 URL" : "本次实际搜索词"}
+                {mode === "detail" ? "目标作品 URL" : mode === "creator" ? "博主主页 URL" : "本次实际搜索词"}
               </span>
               <span className="task-suggestion-note">
-                {preview?.mode === "creator" ? "主页采集" : "优先使用黑话变体召回"}
+                {mode === "detail" ? "仅此 1 条作品" : mode === "creator" ? "主页采集" : "优先使用黑话变体召回"}
               </span>
             </div>
             <div className="task-suggestion-field-body">
               <div className="task-suggestion-keyword-line">
                 <p
                   ref={keywordsRef}
+                  style={mode === "detail" ? { overflowWrap: "anywhere" } : undefined}
                   className={`task-suggestion-keywords${isKeywordsExpanded ? " is-expanded" : ""}`}
                 >
-                  {preview?.mode === "creator"
+                  {mode === "detail"
+                    ? postTarget
+                    : preview?.mode === "creator"
                     ? preview.creator_url
                     : keywordsText || "暂未生成可用召回词"}
                 </p>
-                {preview?.mode !== "creator" && onOpenKeywordEditor && !draft.confirmed ? (
+                {mode === "search" && onOpenKeywordEditor && !draft.confirmed ? (
                   <button type="button" className="task-suggestion-text-action task-suggestion-edit-terms" onClick={onOpenKeywordEditor}>
                     <Edit3 size={13} aria-hidden="true" /> 编辑主题与变体
                   </button>
                 ) : null}
               </div>
-              {preview?.mode !== "creator" && draft.confirmed ? (
+              {mode === "search" && draft.confirmed ? (
                 <p className="task-suggestion-locked-note">配置已确认，搜索词已锁定；如需修改，请新建调查。</p>
               ) : null}
               {isKeywordsOverflowing ? (
@@ -237,7 +247,7 @@ export function TaskSuggestionCard({
               </div>
               <p className="task-suggestion-help">
                 {hasAnalysisPlan ? draft.ruleSetDescription : "选择匹配的已发布审核规则后，系统将校验规则版本。"}
-                {draft.recommendedRecallLexicons?.length
+                {mode === "search" && draft.recommendedRecallLexicons?.length
                   ? ` · 推荐黑话库：${draft.recommendedRecallLexicons.join("、")}`
                   : ""}
               </p>

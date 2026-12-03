@@ -267,3 +267,13 @@ test("sessionStorage persists exactly the three pending-turn recovery fields", (
   expect(pageSource).not.toContain("INVESTIGATION_SESSIONS_STORAGE_KEY");
   expect(pendingSource).not.toMatch(/transcript|receipt|corpus_revision|account_ref|report_session_id/);
 });
+
+test("historical single-post workspace retains its frozen target without keyword semantics", () => {
+  const source = workspace();
+  source.draft.mode = "detail";
+  source.draft.post_url = "https://www.douyin.com/video/7713537910259250825";
+  const session = buildHistoricalReportSession(JSON.parse(JSON.stringify(source)), report());
+  expect(session.draft.mode).toBe("detail");
+  expect(session.draft.postUrl).toBe(source.draft.post_url);
+  expect(session.draft.keywords).toEqual([]);
+});

@@ -21,6 +21,8 @@ export interface HistoricalDisplayMessage {
 }
 
 export interface HistoricalReportDraft {
+  mode?: "search" | "creator" | "detail";
+  post_url?: string;
   task_name: string;
   subject: string;
   platform: string;

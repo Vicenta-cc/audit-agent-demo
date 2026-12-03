@@ -1083,7 +1083,50 @@ class IngestionStore:
         self.db_path = db_path or (settings.data_dir / "audit_index.sqlite3")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._task_scopes: dict[str, tuple[str, str]] = {}
         self._init_db()
+
+    def bind_task_scope(self, task_id: str, platform: str, content_key: str) -> None:
+        """Bind a verified single-post Job to task-only evidence for this reader.
+
+        Callers derive this scope from the verified frozen Run, never a batch.
+        Reconstructed readers must establish the same scope before consumption.
+        """
+        if not task_id or platform != 'dy' or not isinstance(content_key, str) or not content_key.isdecimal():
+            raise ValueError('invalid single-post evidence scope')
+        with self._lock:
+            scope = (platform, content_key)
+            if task_id in self._task_scopes and self._task_scopes[task_id] != scope:
+                raise ValueError('single-post evidence scope changed')
+            self._task_scopes[task_id] = scope
+
+    def _task_scope(self, task_id, platform=None, content_key=None):
+        scope = self._task_scopes.get(task_id)
+        if scope is not None and ((platform is not None and platform != scope[0])
+                or (content_key is not None and content_key != scope[1])):
+            raise ValueError('content differs from single-post evidence scope')
+        return scope
+
+    @staticmethod
+    def validate_task_evidence(task_id, platform, content_key, payload, *, task_content_id=0):
+        """Read-only check shared by ingestion, resume and report readers."""
+        from .geographic_media import TriageMediaReadiness
+        try:
+            if (not isinstance(payload, dict) or payload.get('task_id') != task_id
+                    or payload.get('platform') != platform):
+                raise ValueError('raw payload belongs to another task or platform')
+            item, comments = payload.get('item'), payload.get('comments')
+            if (not isinstance(item, dict) or content_identity(item, platform) != content_key
+                    or not isinstance(comments, list)
+                    or any(not isinstance(comment, dict) or comment_content_identity(comment, platform) != content_key
+                           for comment in comments)):
+                raise ValueError('raw item or comments differ from the single-post target')
+            TriageMediaReadiness.validate_item_binding(item, task_id, platform, content_key)
+            source = payload.get('collection_route_provenance')
+            if source is not None and (not isinstance(source, dict) or source.get('source_task_id') != task_id):
+                raise ValueError('collection source belongs to another task')
+        except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+            raise SelectedContentPayloadUnavailableError(task_content_id, str(exc)) from exc
 
     def _connect(self) -> sqlite3.Connection:
         from backend.investigation_creation.execution_health import FencedConnection
@@ -1273,6 +1316,13 @@ class IngestionStore:
         payload = json.loads(batch_path.read_text(encoding="utf-8"))
         platform = str(payload.get("platform") or "")
         task_id = str(payload.get("task_id") or "")
+        scope = self._task_scope(task_id, platform)
+        if scope is not None:
+            items = payload.get('items')
+            if not isinstance(items, list) or len(items) != 1 or media_source_task_id not in (None, task_id):
+                raise ValueError('single-post batch must contain its own one prepared capture')
+            self.validate_task_evidence(task_id, *scope,
+                dict(payload, item=items[0]))
         category = str(payload.get("category") or "")
         keyword = str(payload.get("keyword") or "")
         comments = payload.get("comments") or []
@@ -1341,10 +1391,11 @@ class IngestionStore:
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO contents
-                        (platform, content_key, note_id, url, title, raw_item_path, analyze_status, first_seen_at, last_seen_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                        (platform, content_key, note_id, url, title, raw_item_path, collection_status, analyze_status, first_seen_at, last_seen_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
                     """,
-                        (platform, content_key, note_id, url, title, str(canonical_raw_path), now, now),
+                        (platform, content_key, note_id, '' if scope else url, '' if scope else title,
+                         '' if scope else str(canonical_raw_path), 'pending' if scope else 'complete', now, now),
                 )
                 inserted = cursor.rowcount == 1
                 row = conn.execute(
@@ -1364,7 +1415,7 @@ class IngestionStore:
                     if previous_task and previous_task["analyze_status"] not in {"queued", "failed"}:
                         processed += 1
                         continue
-                if prepared_binding is None or inserted or row["collection_status"] != "complete":
+                if scope is None and (prepared_binding is None or inserted or row["collection_status"] != "complete"):
                     conn.execute(
                         """
                         UPDATE contents
@@ -1428,7 +1479,7 @@ class IngestionStore:
                 elif not shared_complete or inserted:
                     publish_json(raw_path, raw_payload, health=conn.execution_health)
                     task_raw_path = str(raw_path)
-                if not shared_complete or inserted:
+                if scope is None and (not shared_complete or inserted):
                     if prepared_binding is not None:
                         # Shared content carries evidence, never a task-local media capability.
                         shared_payload = {**raw_payload, "item": {
@@ -1472,6 +1523,11 @@ class IngestionStore:
         return queued
 
     def pending_for_task(self, task_id: str, limit: int = 0) -> list[dict]:
+        if self._task_scope(task_id) is not None:
+            members, refs = self.validated_selection_for_task(task_id)
+            queued = [dict(ref, should_analyze=True) for member, ref in zip(members, refs)
+                      if member['analyze_status'] in {'queued', 'failed'}]
+            return queued[:limit] if limit > 0 else queued
         sql = """
             SELECT
                 c.id,
@@ -1515,6 +1571,8 @@ class IngestionStore:
         return queued
 
     def refs_for_task(self, task_id: str, limit: int = 0) -> list[dict]:
+        if self._task_scope(task_id) is not None:
+            return self.validated_refs_for_task(task_id, limit=limit)
         memberships = self.selection_membership_for_task(task_id, limit=limit)
         refs: list[dict] = []
         for membership in memberships:
@@ -1528,14 +1586,16 @@ class IngestionStore:
 
     def selection_membership_for_task(self, task_id: str, limit: int = 0, *, complete_only: bool = False) -> list[dict]:
         """Return the frozen SQL selection without consulting raw payload files."""
-        sql = """
+        scope = self._task_scope(task_id)
+        raw_column = "tc.raw_item_path" if scope is not None else "COALESCE(NULLIF(tc.raw_item_path, ''), c.raw_item_path)"
+        sql = f"""
             SELECT
                 tc.id AS task_content_id,
                 tc.content_id,
                 COALESCE(c.platform, '') AS platform,
                 COALESCE(c.content_key, '') AS content_key,
                 tc.analyze_status,
-                COALESCE(NULLIF(tc.raw_item_path, ''), c.raw_item_path) AS raw_item_path,
+                {raw_column} AS raw_item_path,
                 tc.result_path,
                 tc.audit_result_id,
                 tc.use_context_json
@@ -1543,7 +1603,7 @@ class IngestionStore:
             LEFT JOIN contents c ON c.id = tc.content_id
             WHERE tc.task_id = ?
         """
-        if complete_only:
+        if complete_only and scope is None:
             sql += " AND c.collection_status = 'complete'"
         sql += " ORDER BY tc.id ASC"
         params: list[object] = [task_id]
@@ -1628,6 +1688,11 @@ class IngestionStore:
                 raise SelectedContentPayloadUnavailableError(
                     task_content_id, "raw payload identity does not match SQL selection"
                 )
+            scope = self._task_scope(task_id)
+            if scope is not None:
+                if (platform, content_key) != scope or (membership.get('use_context') or {}).get('media_source_task_id') not in (None, task_id):
+                    raise SelectedContentPayloadUnavailableError(task_content_id, 'selection differs from single-post evidence scope')
+                self.validate_task_evidence(task_id, *scope, payload, task_content_id=task_content_id)
             self._verify_geographic_evidence(task_id, membership["content_id"], raw_path, payload)
             refs.append(self._ref_from_payload(membership, payload, raw_path, task_id))
         return memberships, refs
@@ -1725,6 +1790,9 @@ class IngestionStore:
         task_id: str = "",
         audit_result_id: int | None = None,
     ) -> None:
+        if self._task_scope(task_id, platform, content_key) is not None:
+            return self.mark_task_content_status(task_id, platform, content_key, status,
+                result_path=result_path, audit_result_id=audit_result_id)
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -1767,6 +1835,7 @@ class IngestionStore:
         """
         if not task_id or not content_key:
             return False
+        scope = self._task_scope(task_id, platform, content_key)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -1774,14 +1843,14 @@ class IngestionStore:
                 (platform, content_key),
             ).fetchone()
             if not row:
-                return None
+                return False if scope is not None else None
             content_id = int(row["id"])
             membership = conn.execute(
                 "SELECT analyze_status FROM task_contents WHERE task_id = ? AND content_id = ?",
                 (task_id, content_id),
             ).fetchone()
             if not membership:
-                return None
+                return False if scope is not None else None
             if str(membership["analyze_status"] or "") not in {"queued", "failed"}:
                 return False
             if analyze_limit > 0:
@@ -1806,14 +1875,15 @@ class IngestionStore:
             )
             if cursor.rowcount != 1:
                 return False
-            conn.execute(
-                """
-                UPDATE contents
-                SET analyze_status = 'analyzing', last_seen_at = ?
-                WHERE id = ?
-                """,
-                (utc_now(), content_id),
-            )
+            if scope is None:
+                conn.execute(
+                    """
+                    UPDATE contents
+                    SET analyze_status = 'analyzing', last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (utc_now(), content_id),
+                )
             return True
 
     def mark_task_content_status(
@@ -1827,6 +1897,7 @@ class IngestionStore:
     ) -> None:
         if not task_id or not content_key:
             return
+        self._task_scope(task_id, platform, content_key)
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT id FROM contents WHERE platform = ? AND content_key = ?",

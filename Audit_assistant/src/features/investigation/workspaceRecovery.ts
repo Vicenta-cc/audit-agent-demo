@@ -50,7 +50,7 @@ function publicMessage(
       type: "task_proposal",
       proposalData: {
         taskName: suggestion.title,
-        taskType: "平台话题采集",
+        taskType: suggestion.mode === "detail" ? "单条视频调查" : "平台话题采集",
         subject: suggestion.objective,
         matchedRuleSet: suggestion.temporary_ruleset ? `本次使用临时规则：${suggestion.temporary_ruleset.content.name}` : suggestion.ruleset_revision?.name || "尚未绑定审核规则",
         ruleSetDescription: suggestion.ruleset_revision
@@ -91,10 +91,12 @@ function taskDraftFromArtifact(artifact: InvestigationDraftArtifact): TaskDraft 
   const suggestion = artifact.suggestion;
   return {
     taskName: artifact.draft.title,
-    taskType: preview.mode === "creator" ? "博主主页采集" : "平台话题采集",
+    mode: preview.mode,
+    ...(preview.mode === "detail" ? { postUrl: preview.post_url } : {}),
+    taskType: preview.mode === "detail" ? "单条视频调查" : preview.mode === "creator" ? "博主主页采集" : "平台话题采集",
     subject: artifact.draft.objective,
     platforms: [(suggestion?.selected_platform || preview.platform) as PlatformCode],
-    keywords: suggestion?.search_terms || preview.resolved_search_terms,
+    keywords: preview.mode === "detail" ? [] : suggestion?.search_terms || preview.resolved_search_terms,
     matchedRuleSet: suggestion?.ruleset_revision?.name
       || preview.ruleset_revision?.name
       || (preview.temporary_ruleset ? `本次使用临时规则：${preview.temporary_ruleset.content.name}` : "")

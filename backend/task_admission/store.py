@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .execution import collection_recovery_protocol
 from backend.audit_agent.config import settings
 from backend.investigation_creation.errors import InvestigationCreationError
 
@@ -168,10 +169,7 @@ class AdmissionStore:
             if typed:
                 payload = json.loads(row["payload_json"])
                 if (row["kind"] != "investigation"
-                        or type(payload.get("collection_recovery_protocol")) is not int
-                        or payload["collection_recovery_protocol"] not in {1, 2}
-                        or (payload["collection_recovery_protocol"] == 2) != bool(payload.get("geographic_plan"))
-                        or payload.get("platform") != "dy" or payload.get("crawl_mode") != "search"
+                        or collection_recovery_protocol(payload) is None
                         or operation_identity["job_id"] != row["job_id"]
                         or operation_identity["owner_id"] != row["owner_id"] or not token):
                     raise AdmissionError("任务不允许此采集操作。", code="EXECUTION_FENCED")
@@ -509,14 +507,12 @@ class AdmissionStore:
             if not row:
                 raise AdmissionError("任务未通过准入。")
             payload = json.loads(row["payload_json"])
-            protocol = payload.get("collection_recovery_protocol")
-            resumed_command = (type(protocol) is int and protocol in {1, 2}
+            protocol = collection_recovery_protocol(payload)
+            resumed_command = (protocol is not None
                 and row['queue_state'] == 'QUEUED' and row['kind'] == 'investigation'
                 and db.execute("SELECT 1 FROM investigation_resume_commands WHERE run_id=? AND state IN ('queued','started')", (task_id,)).fetchone() is not None)
             recovery = ((row["queue_state"] == "RUNNING" or resumed_command) and row["kind"] == "investigation"
-                and type(protocol) is int and protocol in {1, 2}
-                and (protocol == 2) == bool(payload.get("geographic_plan"))
-                and payload.get("platform") == "dy" and payload.get("crawl_mode") == "search")
+                and protocol is not None)
             if recovery and not db.execute(
                     "SELECT 1 FROM investigation_runs WHERE id=? AND claim_token=? AND status IN ('RUNNING','REPORT_GENERATING')",
                     (task_id, token)).fetchone():

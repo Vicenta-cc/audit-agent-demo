@@ -18,11 +18,12 @@ from pydantic import (
     model_serializer,
 )
 
-from backend.audit_agent.creator_url import validate_creator_url
+from backend.audit_agent.creator_url import validate_creator_url, validate_post_url
 from backend.audit_agent.limits import MAX_SUPPORTED_INVESTIGATION_POSTS
 from backend.resource_management.contracts import LexiconContent
 from backend.rulesets.contracts import ApplicationStage, RiskLevel, RuleSetContent
 from .scope_intent import RelevanceScope, RelevanceScopeState, PublicRelevanceScopeState
+from .post_target import PostTargetSource
 
 
 class StrictModel(BaseModel):
@@ -64,6 +65,7 @@ class Platform(str, Enum):
 class CrawlMode(str, Enum):
     SEARCH = "search"
     CREATOR = "creator"
+    DETAIL = "detail"
 
 
 class KeywordSource(str, Enum):
@@ -97,6 +99,7 @@ InvestigationBlockerCode = Literal[
     "NO_SEARCH_TERMS",
     "PLATFORM_MISMATCH",
     "INVALID_CREATOR_URL",
+    "INVALID_POST_URL",
     "NO_CRAWLER_ACCOUNT",
     "collection_service_unavailable",
     "CRAWLER_ACCOUNT_NOT_FOUND",
@@ -209,8 +212,19 @@ class CreatorInvestigationMode(StrictModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class DetailInvestigationMode(StrictModel):
+    mode: Literal["detail"]
+    post_url: StrictStr = Field(min_length=1, max_length=4_000)
+    target_source: PostTargetSource | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("post_url", mode="before")
+    @classmethod
+    def strip_post_url(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
 InvestigationMode = Annotated[
-    SearchInvestigationMode | CreatorInvestigationMode,
+    SearchInvestigationMode | CreatorInvestigationMode | DetailInvestigationMode,
     Field(discriminator="mode"),
 ]
 
@@ -241,7 +255,9 @@ class LegacyInvestigationDraftConfigurationV3(StrictModel):
         "investigation-draft-config-v3"
     )
     platform: Platform
-    investigation: InvestigationMode
+    investigation: Annotated[
+        SearchInvestigationMode | CreatorInvestigationMode, Field(discriminator="mode")
+    ]
     audit_policy: AuditPolicySelection | None = None
 
     @model_validator(mode="before")
@@ -373,6 +389,7 @@ class CollectionConfiguration(StrictModel):
     keyword_source: KeywordSource = KeywordSource.KEYWORD
     search_sort: Literal["general", "most_liked", "latest"] = "general"
     keywords: list[StrictStr] = Field(default_factory=list)
+    post_url: StrictStr | None = None
     creator_url: StrictStr = ""
     display_name: StrictStr = ""
     start_page: StrictInt = Field(default=1, ge=1)
@@ -391,6 +408,13 @@ class CollectionConfiguration(StrictModel):
     collect_media: StrictBool = True
     run_crawler: StrictBool = True
     source_output_id: StrictStr | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_collection(self, handler):
+        payload = handler(self)
+        if self.crawl_mode != CrawlMode.DETAIL:
+            payload.pop("post_url", None)
+        return payload
 
     @field_validator(
         "creator_url",
@@ -420,6 +444,16 @@ class CollectionConfiguration(StrictModel):
             raise ValueError(
                 "source_output_id is required when run_crawler is false"
             )
+        if self.crawl_mode == CrawlMode.DETAIL:
+            if not self.post_url or validate_post_url("dy", self.post_url) != self.post_url:
+                raise ValueError("detail mode requires a canonical post_url")
+            if self.keywords or self.creator_url or self.keyword_source != KeywordSource.KEYWORD:
+                raise ValueError("detail mode cannot contain keywords, a lexicon or a creator URL")
+            if self.max_notes != 1 or self.max_total_notes != 1:
+                raise ValueError("detail mode requires max_notes=max_total_notes=1")
+            return self
+        if self.post_url is not None:
+            raise ValueError("post_url is only allowed in detail mode")
         if self.crawl_mode == CrawlMode.SEARCH:
             if self.creator_url:
                 raise ValueError("creator_url is not allowed in search mode")
@@ -479,6 +513,8 @@ class InvestigationConfiguration(StrictModel):
 
     @model_validator(mode="after")
     def validate_creator_scope(self) -> "InvestigationConfiguration":
+        if self.collection.crawl_mode == CrawlMode.DETAIL and self.platform != Platform.DOUYIN:
+            raise ValueError("detail mode requires platform=dy")
         if self.collection.crawl_mode == CrawlMode.CREATOR:
             validate_creator_url(self.platform.value, self.collection.creator_url)
         return self
@@ -622,7 +658,7 @@ class AuthoritativeDraftResolution(StrictModel):
 
 class QueryInvestigationOptions(StrictModel):
     domain_hint: StrictStr = Field(default="", max_length=200)
-    mode: Literal["search", "creator"] = "search"
+    mode: Literal["search", "creator", "detail"] = "search"
     platform: Platform | None = None
     ruleset_revision_ids: list[StrictStr] = Field(default_factory=list, max_length=20)
     lexicon_ids: list[StrictStr] = Field(default_factory=list, max_length=20)
@@ -727,13 +763,14 @@ class ConfirmationPreview(StrictModel):
     draft_revision: StrictInt = Field(ge=1)
     title: StrictStr
     objective: StrictStr
-    mode: Literal["search", "creator"]
+    mode: Literal["search", "creator", "detail"]
     platform: Platform
     resolved_search_terms: list[StrictStr] = Field(default_factory=list)
     # Terms beyond the per-task cap, in original order; never searched.
     unused_search_terms: list[StrictStr] = Field(default_factory=list)
     search_terms_notice: StrictStr = ""
     creator_url: StrictStr = ""
+    post_url: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
     recall_plan: RecallPlanPreview
     ruleset_revision: RuleSetRevisionSummary | None = None
     temporary_ruleset: TemporaryRuleSetJudgement | None = None
@@ -764,6 +801,7 @@ class AuditConfigRevisionSnapshot(StrictModel):
 
 
 class ResolvedExecutionConfiguration(StrictModel):
+    post_url: StrictStr | None = None
     geographic_plan: dict[str, Any] | None = None
     # Absent on historical snapshots; omit absent fields from canonical hashes.
     auto_analyze: StrictBool | None = None
@@ -787,6 +825,8 @@ class ResolvedExecutionConfiguration(StrictModel):
         ):
             if payload.get(key) is None:
                 payload.pop(key, None)
+        if self.crawl_mode != CrawlMode.DETAIL:
+            payload.pop("post_url", None)
         return payload
 
     platform: Platform
@@ -821,6 +861,18 @@ class ResolvedExecutionConfiguration(StrictModel):
 
     @model_validator(mode="after")
     def validate_execution_mode(self) -> "ResolvedExecutionConfiguration":
+        if self.crawl_mode == CrawlMode.DETAIL:
+            if not self.post_url or validate_post_url(self.platform.value, self.post_url) != self.post_url:
+                raise ValueError("detail execution requires a canonical post_url")
+            if (self.keyword or self.lexicon_keywords or self.lexicon_category
+                    or self.creator_url or self.creator_id or self.geographic_plan is not None
+                    or self.keyword_source != KeywordSource.KEYWORD):
+                raise ValueError("detail execution cannot contain search, creator or geographic inputs")
+            if self.max_notes != 1 or self.max_total_notes != 1 or self.analyze_limit != 1:
+                raise ValueError("detail execution requires max_notes=max_total_notes=analyze_limit=1")
+            return self
+        if self.post_url is not None:
+            raise ValueError("post_url is only allowed in detail mode")
         if self.crawl_mode == CrawlMode.CREATOR:
             validated = validate_creator_url(self.platform.value, self.creator_url)
             if self.creator_id != validated:
@@ -870,6 +922,8 @@ class ConfirmationResolutionV3(StrictModel):
 
     @model_validator(mode="after")
     def validate_resolution(self) -> "ConfirmationResolutionV3":
+        if self.execution.crawl_mode == CrawlMode.DETAIL:
+            raise ValueError("detail execution requires v4 snapshot")
         if self.mode == "search":
             if not self.resolved_search_terms or self.creator_url or self.recall_plan is None:
                 raise ValueError("search resolution requires terms and a recall plan")
@@ -925,7 +979,7 @@ class FrozenRuleSetSource(StrictModel):
 
 class ConfirmationResolution(FrozenRuleSetSource):
     requested_parameters: InvestigationTaskParameters | None = None
-    mode: Literal["search", "creator"]
+    mode: Literal["search", "creator", "detail"]
     platform: Platform
     resolved_search_terms: list[StrictStr] = Field(default_factory=list)
     creator_url: StrictStr = ""
@@ -935,7 +989,12 @@ class ConfirmationResolution(FrozenRuleSetSource):
 
     @model_validator(mode="after")
     def validate_resolution(self) -> "ConfirmationResolution":
-        if self.mode == "search":
+        if self.mode == "detail" or self.execution.crawl_mode == CrawlMode.DETAIL:
+            if self.mode != self.execution.crawl_mode or self.platform != self.execution.platform:
+                raise ValueError("detail resolution must match execution mode and platform")
+            if self.resolved_search_terms or self.recall_plan is not None or self.creator_url or self.unused_search_terms:
+                raise ValueError("detail resolution cannot contain recall or creator inputs")
+        elif self.mode == "search":
             if not self.resolved_search_terms or self.creator_url or self.recall_plan is None:
                 raise ValueError("search resolution requires terms and a recall plan")
         elif self.resolved_search_terms or self.recall_plan is not None or not self.creator_url:
@@ -985,6 +1044,9 @@ class ConfirmedConfigurationSnapshot(StrictModel):
 
     @model_validator(mode="after")
     def validate_snapshot_text(self) -> "ConfirmedConfigurationSnapshot":
+        if (self.execution.crawl_mode == CrawlMode.DETAIL
+                or self.draft_configuration.collection.crawl_mode == CrawlMode.DETAIL):
+            raise ValueError("detail execution requires v4 snapshot")
         if self.execution.geographic_plan is not None:
             raise ValueError("geographic plan requires v5 snapshot")
         if not self.draft_id:
@@ -1070,7 +1132,7 @@ class ConfirmedConfigurationSnapshotV4(FrozenRuleSetSource):
     draft_revision: StrictInt = Field(ge=1)
     title: StrictStr
     objective: StrictStr
-    mode: Literal["search", "creator"]
+    mode: Literal["search", "creator", "detail"]
     platform: Platform
     resolved_search_terms: list[StrictStr] = Field(default_factory=list)
     creator_url: StrictStr = ""
@@ -1094,6 +1156,7 @@ class ConfirmedConfigurationSnapshotV4(FrozenRuleSetSource):
                     "mode",
                     "platform",
                     "resolved_search_terms",
+                    "unused_search_terms",
                     "creator_url",
                     "recall_plan",
                     "ruleset_revision",
