@@ -88,6 +88,8 @@ def single_post(freeze_stack, pool_setup, content, tmp_path, monkeypatch):
                     db.execute("UPDATE investigation_runs SET claim_token='replacement' WHERE id=?", (state.run.id,))
             item = dict(aweme_id=key, desc='offline target video', source_keyword='', aweme_type=0,
                         video_download_url='https://example.invalid/video.mp4')
+            if kwargs.get('status_callback'):
+                kwargs['status_callback']('评论采集中：本次已采集 1 条评论')
             return CrawlOutput(platform, [item], [dict(comment_id='c1', aweme_id=key, content='evidence')], Path(kwargs['save_root']))
 
     @contextmanager
@@ -150,6 +152,11 @@ def test_confirmed_detail_worker_runs_real_factory_with_triage_off(single_post, 
     job = s.invoke()
     assert len(s.calls) == 1, job.get('error')
     assert job['crawl_status'] == 'completed', job.get('error')
+    messages = [entry['message'] for entry in job['logs']]
+    assert '单帖调查：准备采集指定作品，正在申请账号和采集资源' in messages
+    assert '等待 MediaCrawler 爬取锁：dy' not in messages
+    assert '评论采集中：本次已采集 1 条评论' in messages
+    assert any('证据校验完成' in text for text in messages)
     assert len(s.ingestion.validated_refs_for_task(s.job)) == 1
     state = s.snapshot()
     assert state['plan']['work_units'] == 1 and state['launches'] == 1

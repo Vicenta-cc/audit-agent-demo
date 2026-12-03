@@ -159,6 +159,44 @@ def test_runner_is_required_before_any_read(single):
     assert not s.calls
 
 
+def test_single_post_logs_attempts_and_validated_completion_without_replaying_crawl(single, monkeypatch):
+    s = single
+    logs = []
+    monkeypatch.setattr(module.job_store, 'log', lambda job, message, **kw: logs.append((message, kw)))
+    s.failures = ['empty_output']
+    s.invoke()
+    assert [text for text, _ in logs if '采集尝试' in text] == [
+        '单帖采集：开始本轮第 1 次详情采集尝试',
+        '单帖采集：开始本轮第 2 次详情采集尝试',
+    ]
+    assert '本次取得 1 条评论' in logs[-1][0]
+    assert '等待后续审核' in logs[-1][0]
+    assert all(options['stage'] == 'crawl' for _, options in logs)
+    assert all(callable(kw['status_callback']) for kw in s.kwargs)
+    before = len(s.calls)
+    logs.clear()
+    s.invoke()
+    assert len(s.calls) == before
+    assert len(logs) == 1 and '证据校验完成' in logs[0][0]
+
+
+def test_invalid_single_post_does_not_log_collection_success(single, monkeypatch):
+    logs = []
+    monkeypatch.setattr(module.job_store, 'log', lambda job, message, **kw: logs.append(message))
+    single.item['aweme_type'] = 68
+    with pytest.raises(CrawlerCollectionIncompleteError):
+        single.invoke()
+    assert not any('证据校验完成' in text for text in logs)
+
+
+def test_progress_log_failure_does_not_retry_successful_read(single, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise OSError('diagnostic write unavailable')
+    monkeypatch.setattr(module.job_store, 'log', unavailable)
+    assert len(single.invoke().contents) == 1
+    assert len(single.calls) == 1
+
+
 @pytest.mark.parametrize('field,value', [('post_url', URL + '2'), ('max_comments', 3),
     ('collect_media', False), ('get_sub_comment', True), ('max_concurrency', 2)])
 def test_mutated_request_cannot_change_frozen_work(single, field, value):

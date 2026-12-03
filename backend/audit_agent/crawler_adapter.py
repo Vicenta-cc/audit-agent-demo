@@ -502,6 +502,7 @@ class MediaCrawlerAdapter:
         collect_comments: bool = True,
         collect_media: bool = True,
         route_context=None,
+        status_callback: Callable[[str], None] | None = None,
     ) -> CrawlOutput:
         """Collect one post by ID with media and full comments; tag rows with the originating keyword."""
         self._validate_platform(platform)
@@ -552,11 +553,73 @@ class MediaCrawlerAdapter:
                     selected.append(tagged)
             return selected
 
+        # Diagnostics only: observe this fresh attempt without delivering partial
+        # rows or turning a logging failure into another crawler attempt.
+        observed_detail = False
+        observed_media = set()
+        last_comment_count = 0
+        last_comment_time = 0.0
+        last_observation_time = None
+
+        def report_status(message: str) -> None:
+            try:
+                status_callback(message)
+            except Exception:
+                pass
+
+        def observe_status(force: bool = False) -> None:
+            nonlocal observed_detail, last_comment_count, last_comment_time, last_observation_time
+            now = monotonic()
+            if not force and last_observation_time is not None and now - last_observation_time < 5:
+                return
+            last_observation_time = now
+            try:
+                from .ingestion import comment_content_identity
+                partial = self._load_platform_output(attempt_root, platform)
+                if not observed_detail and only_target(partial.contents):
+                    observed_detail = True
+                    report_status("已取得目标作品详情，正在完成本次采集")
+                if collect_media:
+                    status_root = attempt_root / PLATFORM_DATA_DIRS[platform] / "collection_status"
+                    for path in sorted(status_root.glob("*media-*.json")):
+                        try:
+                            record = json.loads(path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        if (not isinstance(record, dict) or record.get("platform") != platform
+                                or str(record.get("content_id")) != content_id
+                                or record.get("stage") != "media"):
+                            continue
+                        status = record.get("status")
+                        if status in {"complete", "failed"} and status not in observed_media:
+                            observed_media.add(status)
+                            report_status("目标作品媒体采集完成，尚未审核" if status == "complete"
+                                          else "目标作品媒体采集未完成，等待采集流程处理")
+                if collect_comments:
+                    count = len({str(row.get("comment_id") or json.dumps(row, sort_keys=True, ensure_ascii=False))
+                                 for row in partial.comments
+                                 if comment_content_identity(row, platform) == content_id})
+                    if count > last_comment_count and (force or now - last_comment_time >= 15):
+                        last_comment_count = count
+                        last_comment_time = now
+                        report_status(f"本次已采集评论 {count} 条（采集上限 {effective_max_comments} 条），尚未审核")
+            except Exception:
+                # Concurrent spool publication/malformed diagnostics cannot change
+                # the terminal receipt, cancellation, or recovery contract.
+                pass
+
+        def report_started() -> None:
+            if started_callback:
+                started_callback()
+            report_status("采集进程已启动，正在读取目标作品")
+
         output = self._run_command(
             command=command, save_root=attempt_root, platform=platform, max_notes=1,
             progress_callback=None, content_callback=None,
-            stop_checker=check_stopped, auth_state=auth_state, started_callback=started_callback,
+            stop_checker=check_stopped, auth_state=auth_state,
+            started_callback=report_started if status_callback else started_callback,
             checkpoint_callback=None, account_id=account_id, route_context=route_context,
+            **({"diagnostic_callback": observe_status} if status_callback else {}),
         )
         if check_stopped():
             return CrawlOutput(platform=platform, contents=[], comments=[], output_dir=attempt_root, command=command)
@@ -679,6 +742,7 @@ class MediaCrawlerAdapter:
         checkpoint_callback: CheckpointCallback | None = None,
         account_id: str = "",
         route_context=None,
+        diagnostic_callback: Callable[[bool], None] | None = None,
     ) -> CrawlOutput:
         from backend.task_admission.resources import account_lease, file_lease
         while True:
@@ -712,6 +776,7 @@ class MediaCrawlerAdapter:
                                 command, save_root, platform, max_notes, progress_callback,
                                 content_callback, stop_checker, auth_state, started_callback,
                                 checkpoint_callback, account_id, bundle,
+                                **({"diagnostic_callback": diagnostic_callback} if diagnostic_callback else {}),
                             )
                         finally:
                             if owns_bundle:
@@ -738,6 +803,7 @@ class MediaCrawlerAdapter:
         checkpoint_callback: CheckpointCallback | None = None,
         account_id: str = "",
         route_context=None,
+        diagnostic_callback: Callable[[bool], None] | None = None,
     ) -> CrawlOutput:
         from .crawler_child_runtime import authority_for, child_environment, child_process_options, require_browser_available
         if platform == "dy":
@@ -1040,6 +1106,8 @@ class MediaCrawlerAdapter:
                                 break
                             sleep(.1)
                             continue
+                        if diagnostic_callback:
+                            diagnostic_callback(False)
                         current_count = self._latest_content_count(save_root, platform)
                         if current_count != last_count:
                             last_count = current_count
@@ -1072,6 +1140,8 @@ class MediaCrawlerAdapter:
                         if read_operation:
                             read_operation.capture_after_drain()
                         spool.cleanup()
+                    if diagnostic_callback:
+                        diagnostic_callback(True)
                     final_count = self._latest_content_count(save_root, platform)
                     if final_count != last_count and progress_callback:
                         progress_callback(min(final_count, max_notes), max_notes)

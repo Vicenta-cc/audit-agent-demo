@@ -544,7 +544,9 @@ class AuditPipeline:
             if request.run_crawler:
                 source_root = settings.outputs_dir / self.job_id
                 crawl_dir = source_root / "crawler"
-                job_store.log(self.job_id, f"等待 MediaCrawler 爬取锁：{request.platform}")
+                job_store.log(self.job_id,
+                    "单帖调查：准备采集指定作品，正在申请账号和采集资源"
+                    if request.crawl_mode == "detail" else f"等待 MediaCrawler 爬取锁：{request.platform}")
                 last_progress = {"done": -1}
                 # A resumed task keeps every already-persisted result, regardless
                 # of whether it came from an authoritative M3 run or an ordinary
@@ -3023,8 +3025,13 @@ class AuditPipeline:
         if recovery_runner is None:
             raise RecoveryDeferred('single_post_recovery_not_enabled')
         keyword = kwargs['source_keyword']
+        attempt_count = 0
 
         def read(claimed, route, directory):
+            nonlocal attempt_count
+            attempt_count += 1
+            if kwargs.get('status_callback'):
+                kwargs['status_callback'](f"单帖采集：开始本轮第 {attempt_count} 次详情采集尝试")
             output = self.crawler.run_detail(platform, content_key, **{**kwargs,
                 'save_root': directory, 'account_id': claimed.account['id'],
                 'auth_state': claimed.auth_state, 'route_context': route,
@@ -3089,6 +3096,14 @@ class AuditPipeline:
             return not self._single_post_video_error(output.contents[0])
         descriptor = dict(platform='dy', crawl_mode='detail', content_key=content_key,
                           configuration=recovery_contract)
+
+        def log_status(message):
+            # Observability must not change a READ outcome or spend recovery budget.
+            try:
+                job_store.log(self.job_id, message, stage='crawl')
+            except Exception:
+                pass
+
         output = self._read_detail_with_recovery('dy', content_key,
             recovery_runner=recovery_runner, work_id='single-post:detail:' + content_key,
             descriptor=descriptor, job_crawl_dir=save_root, validate_output=prepare_supported_video,
@@ -3096,7 +3111,7 @@ class AuditPipeline:
             max_items_per_minute=request.max_items_per_minute, get_sub_comment=request.get_sub_comment,
             collect_comments=request.collect_comments, collect_media=request.collect_media,
             save_root=save_root, progress_callback=None, stop_checker=stop_checker,
-            started_callback=started_callback)
+            started_callback=started_callback, status_callback=log_status)
         # Includes reused authoritative receipts; never trust an unbound intermediate file.
         self._validate_single_post_output(output, content_key, request.collect_comments)
         video_error = self._single_post_video_error(output.contents[0])
@@ -3106,6 +3121,8 @@ class AuditPipeline:
         TriageMediaReadiness.validate_item_binding(output.contents[0], self.job_id, 'dy', content_key)
         if stop_checker and stop_checker():
             raise RecoveryDeferred('collection_stop_requested')
+        comment_summary = f"本次取得 {len(output.comments)} 条评论" if request.collect_comments else "本次未启用评论采集"
+        log_status(f"单帖采集及证据校验完成：1 条作品，{comment_summary}；等待后续审核")
         if progress_callback:
             progress_callback(1, 1)
         return output
