@@ -161,6 +161,191 @@ def test_extracted_detail_keeps_41163e4_work_identity_and_descriptor(business):
     assert len(s.calls) == 2 and len(s.deliveries) == 1
 
 
+@pytest.fixture
+def creator_business(business, tmp_path):
+    s = business
+    s.contract = dict(creator_id='MS4wLjABfixture', creator_url='https://www.douyin.com/user/MS4wLjABfixture',
+        max_total_notes=3, page_limit=4, no_progress_page_limit=3, detail_comments=2,
+        collect_comments=True, collect_media=True, get_sub_comment=False, crawler_concurrency=1,
+        max_items_per_minute=5)
+    s.page_failures, s.checkpoint, s.committed = [], {}, set()
+    s.pages = {'': dict(version=1, creator_id=s.contract['creator_id'], cursor='',
+                        next_cursor='', exhausted=True, ids=['1', '2', '3'])}
+    s.fail_delivery, s.commit_then_fail, s.stopped = '', False, False
+    s.delivered_ids, s.commits = [], []
+
+    def page(**kwargs):
+        account, cursor = kwargs['account_id'], kwargs['resume_cursor']
+        assert not kwargs['collect_comments'] and not kwargs['collect_media']
+        assert not kwargs['stream_items'] and kwargs['content_callback'] is None
+        s.calls.append(('creator', account, cursor))
+        s.events.append(('read', account))
+        op = current_read_operation()
+        assert op.identity.phase == 'creator'
+        op.environment(account)
+        kind = s.page_failures.pop(0) if s.page_failures else 'empty'
+        os.write(op.pass_fds[0], json.dumps(dict(version=1, identity=asdict(op.identity),
+            status='success' if kind == 'empty' else 'failed', kind=kind, scope='unknown',
+            code='READ_COMPLETE' if kind == 'empty' else 'COLLECTION_EMPTY_OUTPUT',
+            cleanup_complete=True, producer_phase='creator', internal_startup_retries=0, effect='read')).encode())
+        op.capture_after_drain()
+        op._adapter_returned = True
+        if kind != 'empty':
+            raise CrawlerReadError(op)
+        return CrawlOutput('dy', [], [], kwargs['save_root'], creator_page=dict(s.pages[cursor]),
+                           creators=[dict(user_id=s.contract['creator_id'], nickname='fixture')] if not cursor else [])
+
+    def refresh():
+        s.committed.clear()
+        s.committed.update(ref['content_key'] for ref in s.refs)
+
+    def deliver(contents, comments):
+        assert current_read_operation() is None
+        key = contents[0]['aweme_id']
+        if key == s.fail_delivery and not s.commit_then_fail:
+            s.fail_delivery = ''
+            raise RuntimeError('delivery interrupted before commit')
+        if not any(ref['content_key'] == key for ref in s.refs):
+            s.refs.append(dict(content_key=key, analyze_status='completed'))
+            s.delivered_ids.append(key)
+        if key == s.fail_delivery:
+            s.fail_delivery = ''
+            raise RuntimeError('commit succeeded but acknowledgement lost')
+
+    def commit(cursor, exhausted):
+        assert current_read_operation() is None
+        s.commits.append((cursor, exhausted))
+        s.checkpoint.update(cursor=cursor, exhausted=exhausted)
+
+    s.pipeline.crawler.run_creator = page
+    s.invoke_creator = lambda: s.pipeline._run_creator_with_recovery(
+        save_root=tmp_path/'creator', recovery_runner=s.runner, recovery_contract=s.contract,
+        committed_ids=s.committed, checkpoint=dict(s.checkpoint), target=s.contract['max_total_notes'],
+        commit_page=commit, content_callback=deliver, refresh_committed=refresh,
+        stop_checker=lambda: s.stopped)
+    return s
+
+
+def test_creator_empty_profile_rotates_after_bounded_retry_and_reuses_details(creator_business):
+    s = creator_business
+    s.page_failures = ['empty_output', 'empty_output']
+    output = s.invoke_creator()
+    assert output.creators == [dict(user_id=s.contract['creator_id'], nickname='fixture')]
+    pages = [call for call in s.calls if call[0] == 'creator']
+    assert len(pages) == 3 and pages[0][1] == pages[1][1] != pages[2][1]
+    assert s.delivered_ids == ['1', '2', '3'] and s.commits == [('', True)]
+    assert len([call for call in s.calls if call[0] == 'detail']) == 3
+    # Every account handoff follows completion of the preceding Route.
+    for index, event in enumerate(s.events):
+        if event[0] == 'open' and index:
+            assert s.events[index - 1][0] == 'close'
+    before = s.recovery.snapshot()
+    s.invoke_creator()
+    assert s.recovery.snapshot() == before and len(s.calls) == 6
+
+
+@pytest.mark.parametrize('after_commit', [False, True])
+def test_creator_midpage_delivery_restart_never_recollects_or_reingests(creator_business, after_commit):
+    s = creator_business
+    s.fail_delivery, s.commit_then_fail = '2', after_commit
+    with pytest.raises(RecoveryDeferred) as pending:
+        s.invoke_creator()
+    assert pending.value.reason == 'creator_delivery_reconciliation_required'
+    assert not s.commits
+    assert len(s.calls) == 3  # page plus details 1 and 2
+    # A new invocation reconstructs progress from durable membership, not RAM.
+    s.committed.clear()
+    output = s.invoke_creator()
+    assert len(s.calls) == 4 and s.delivered_ids == ['1', '2', '3']
+    assert output.creators[0]['nickname'] == 'fixture'
+    assert s.commits == [('', True)]
+
+
+def test_creator_valid_empty_last_page_is_success_without_rotation(creator_business):
+    s = creator_business
+    s.pages['']['ids'] = []
+    s.invoke_creator()
+    assert len(s.calls) == 1 and not s.delivered_ids
+    assert s.commits == [('', True)]
+    attempt, = s.recovery.snapshot()['attempts'].values()
+    assert attempt['read_result'].get('empty_output') is not True
+
+
+def test_creator_detail_failure_uses_shared_rotation_without_rereading_page(creator_business):
+    s = creator_business
+    s.detail_failures = ['empty', 'empty_output', 'empty_output']
+    s.invoke_creator()
+    assert len([c for c in s.calls if c[0] == 'creator']) == 1
+    assert len([c for c in s.calls if c[0] == 'detail']) == 5
+    assert s.delivered_ids == ['1', '2', '3'] and s.commits == [('', True)]
+
+
+def test_creator_empty_pool_exhaustion_does_not_refill_on_resume(creator_business):
+    s = creator_business
+    s.page_failures = ['empty_output'] * 20
+    with pytest.raises(RecoveryDeferred):
+        s.invoke_creator()
+    before = len(s.calls)
+    assert before == 6 and len({c[1] for c in s.calls}) == 3
+    with pytest.raises(RecoveryDeferred):
+        s.invoke_creator()
+    assert len(s.calls) == before and not s.commits and not s.delivered_ids
+
+
+def test_creator_stop_does_not_start_read(creator_business):
+    s = creator_business
+    s.stopped = True
+    with pytest.raises(module.CollectionRouteError):
+        s.invoke_creator()
+    assert not s.calls and not s.commits
+
+
+def test_creator_no_progress_bound_survives_resume(creator_business):
+    s = creator_business
+    s.pages = {str(i) if i else '': dict(version=1, creator_id=s.contract['creator_id'],
+        cursor=str(i) if i else '', next_cursor=str(i+1), exhausted=False, ids=[]) for i in range(4)}
+    with pytest.raises(CrawlerCollectionIncompleteError, match='分页未取得新作品'):
+        s.invoke_creator()
+    assert len(s.calls) == 3 and s.checkpoint['cursor'] == '2'
+    with pytest.raises(CrawlerCollectionIncompleteError, match='分页未取得新作品'):
+        s.invoke_creator()
+    assert len(s.calls) == 3  # no fresh page or reset of the no-progress count
+
+
+def test_creator_quota_inside_page_keeps_cursor_and_never_fetches_extra_details(creator_business):
+    s = creator_business
+    s.contract['max_total_notes'] = 2
+    s.invoke_creator()
+    assert s.delivered_ids == ['1', '2'] and not s.commits
+    before = s.recovery.snapshot()
+    s.invoke_creator()
+    assert s.recovery.snapshot() == before
+
+
+def test_creator_later_page_empty_retry_keeps_committed_prefix(creator_business):
+    s = creator_business
+    s.pages[''].update(ids=['1'], next_cursor='next', exhausted=False)
+    s.pages['next'] = dict(s.pages[''], cursor='next', next_cursor='', exhausted=True, ids=['2', '3'])
+    s.page_failures = ['empty', 'empty_output', 'empty_output']
+    output = s.invoke_creator()
+    assert [c[2] for c in s.calls if c[0] == 'creator'] == ['', 'next', 'next', 'next']
+    assert len([c for c in s.calls if c[0] == 'detail']) == 3
+    assert s.delivered_ids == ['1', '2', '3']
+    assert s.commits == [('next', False), ('', True)]
+    assert output.creators[0]['nickname'] == 'fixture'
+
+
+def test_creator_page_budget_survives_restart(creator_business):
+    s = creator_business
+    s.contract['page_limit'] = 1
+    s.pages[''].update(ids=['1'], next_cursor='next', exhausted=False)
+    for _ in range(2):
+        with pytest.raises(CrawlerCollectionIncompleteError, match='分页预算'):
+            s.invoke_creator()
+    assert len(s.calls) == 2 and s.delivered_ids == ['1']
+    assert s.checkpoint == dict(cursor='next', exhausted=False)
+
+
 def test_single_post_without_recovery_authority_never_enters_search_or_account_loop(tmp_path, monkeypatch):
     from backend.audit_agent.job_store import JobStore
     jobs = JobStore(tmp_path / 'jobs.sqlite3')

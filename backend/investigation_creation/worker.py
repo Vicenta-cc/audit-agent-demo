@@ -259,7 +259,9 @@ class InvestigationWorker:
                 'launch_budget_exhausted', 'request_budget_exhausted',
                 'recovery_summary_reconciliation_required',
                 'geographic_summary_reconciliation_required',
-                'recovery_summary_publication_unknown'}:
+                'recovery_summary_publication_unknown'} or (
+                exc.reason == 'creator_delivery_reconciliation_required'
+                and self._collection_recovery_enabled(run, crawl_mode='creator')):
             with self._lease(run) as lease:
                 lease.assert_owned()
                 jobs = self.execution_adapter.job_store
@@ -274,14 +276,17 @@ class InvestigationWorker:
         return self.store.mark_interrupted(run.id, run.claim_token,
             error_code='collection_recovery_' + exc.reason, error_message=exc.reason)
 
-    def _collection_recovery_enabled(self, run):
+    def _collection_recovery_enabled(self, run, *, crawl_mode=None):
         if not self.store.admission.enabled:
             return False
         row = self.store.admission.for_task(run.id)
         if not row or row["kind"] != "investigation":
             return False
         payload = json.loads(row["payload_json"])
-        return collection_recovery_protocol(payload) is not None
+        protocol = collection_recovery_protocol(payload)
+        if crawl_mode is not None:
+            return protocol == 1 and payload.get('crawl_mode') == crawl_mode
+        return protocol is not None
 
     def _run_pipeline_with_recovery(self, run, job_id, configuration, lease):
         recovery = self._collection_recovery_enabled(run)
@@ -302,6 +307,9 @@ class InvestigationWorker:
                 self.execution_adapter.run_pipeline(job_id, configuration)
                 return
             except RecoveryDeferred as exc:
+                if (exc.reason == 'creator_delivery_reconciliation_required'
+                        and self._collection_recovery_enabled(run, crawl_mode='creator')):
+                    raise
                 runner = getattr(exc, "recovery_runner", None)
                 if runner is None or configuration.get('_resume_action') == 'finish_collection':
                     raise

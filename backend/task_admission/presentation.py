@@ -3,6 +3,24 @@
 import json
 
 
+def creator_delivery_resume(job, row):
+    """Permit the recovery command, not a new READ or account acquisition."""
+    from .execution import collection_recovery_protocol
+    if (not row or row.get('kind') != 'investigation'
+            or row.get('job_id') != job.get('id')
+            or row.get('state') != 'RESERVED' or row.get('decision') != 'OPEN'
+            or row.get('queue_state') != 'HELD'
+            or job.get('platform') != 'dy' or job.get('crawl_mode') != 'creator'
+            or (job.get('control') or {}).get('collection_recovery_reason')
+                != 'creator_delivery_reconciliation_required'):
+        return False
+    payload = json.loads(row.get('payload_json') or '{}')
+    return (collection_recovery_protocol(payload) == 1
+            and payload.get('crawl_mode') == 'creator'
+            and (payload.get('creator_url') or payload.get('creator_id'))
+                == (job.get('creator_url') or job.get('creator_id')))
+
+
 def admission_actions(actions, row):
     result = dict(actions)
     if not row:

@@ -8,6 +8,84 @@ from backend.audit_agent.crawler_adapter import CrawlOutput, MediaCrawlerAdapter
 from backend.audit_agent.ingestion import IngestionStore
 
 
+@pytest.mark.parametrize("cursor,ids", [("", ["777", "888"]), ("next", [])])
+def test_creator_page_read_accepts_only_snapshot_and_disables_detail_collection(tmp_path, monkeypatch, cursor, ids):
+    from backend.audit_agent.crawler_read_operation import bind_read_operation
+    adapter = MediaCrawlerAdapter()
+    page = dict(version=1, creator_id="MS4w-test", cursor=cursor,
+                next_cursor="", exhausted=True, ids=ids)
+
+    def collect(**kw):
+        command = kw['command']
+        assert command[command.index('--type') + 1] == 'creator'
+        assert command[command.index('--dy_creator_resume_cursor') + 1] == cursor
+        for flag in ('--get_comment', '--get_sub_comment', '--get_media', '--stream_items'):
+            assert command[command.index(flag) + 1] == 'false'
+        assert kw['content_callback'] is None
+        status = kw['save_root'] / 'douyin' / 'collection_status'
+        status.mkdir(parents=True)
+        (status / 'spool-run_creator-page.json').write_text(json.dumps(page))
+        return CrawlOutput('dy', [], [], kw['save_root'])
+
+    monkeypatch.setattr(adapter, '_run_command', collect)
+    with bind_read_operation(operation_token='op', account_id='a', phase='creator',
+                             attempt_id='attempt', payload_hash='hash'):
+        output = adapter.run_creator('dy', 'https://www.douyin.com/user/MS4w-test',
+            10, 0, 1, 5, False, tmp_path, collect_comments=False, collect_media=False,
+            resume_cursor=cursor)
+    assert output.creator_page == page and output.contents == []
+
+
+@pytest.mark.parametrize('damage', ['missing', 'duplicate', 'symlink', 'foreign', 'cursor',
+                                  'repeat_id', 'invalid_id', 'nonadvancing', 'detail_rows'])
+def test_creator_page_read_rejects_unconfirmed_output(tmp_path, monkeypatch, damage):
+    from backend.audit_agent.crawler_read_operation import bind_read_operation
+    adapter = MediaCrawlerAdapter()
+
+    def collect(**kw):
+        status = kw['save_root'] / 'douyin' / 'collection_status'
+        status.mkdir(parents=True)
+        page = dict(version=1, creator_id='creator', cursor='', next_cursor='', exhausted=True, ids=['777'])
+        if damage == 'foreign':
+            page['creator_id'] = 'another'
+        if damage == 'cursor':
+            page['cursor'] = 'stale'
+        if damage == 'repeat_id':
+            page['ids'] *= 2
+        if damage == 'invalid_id':
+            page['ids'] = ['../foreign']
+        if damage == 'nonadvancing':
+            page['exhausted'] = False
+        artifact = status / 'creator-page.json'
+        if damage != 'missing':
+            artifact.write_text(json.dumps(page))
+        if damage == 'duplicate':
+            (status / 'second_creator-page.json').write_text(json.dumps(page))
+        if damage == 'symlink':
+            artifact.rename(status / 'target.json')
+            artifact.symlink_to(status / 'target.json')
+        return CrawlOutput('dy', [{'aweme_id': '777'}] if damage == 'detail_rows' else [], [], kw['save_root'])
+
+    monkeypatch.setattr(adapter, '_run_command', collect)
+    with bind_read_operation(operation_token='op', account_id='a', phase='creator',
+                             attempt_id='attempt', payload_hash='hash'):
+        with pytest.raises(CrawlerCollectionIncompleteError):
+            adapter.run_creator('dy', 'creator', 10, 0, 1, 5, False, tmp_path,
+                                collect_comments=False, collect_media=False)
+
+
+@pytest.mark.parametrize('options', [dict(collect_comments=True), dict(collect_media=True),
+                                    dict(stream_items=True), dict(content_callback=lambda *a: None),
+                                    dict(committed_ids=set()), dict(commit_page=lambda *a: None)])
+def test_creator_page_read_rejects_business_side_effects(tmp_path, options):
+    from backend.audit_agent.crawler_read_operation import bind_read_operation
+    with bind_read_operation(operation_token='op', account_id='a', phase='creator',
+                             attempt_id='attempt', payload_hash='hash'):
+        with pytest.raises(ValueError, match='cannot deliver'):
+            MediaCrawlerAdapter().run_creator('dy', 'creator', 10, 0, 1, 5, False, tmp_path,
+                **(dict(collect_comments=False, collect_media=False) | options))
+
+
 def test_analyzed_content_keys_only_returns_completed(tmp_path: Path):
     store = IngestionStore(tmp_path / "a.sqlite3")
     batch = tmp_path / "b.json"

@@ -558,7 +558,7 @@ class CollectionRecoveryStore:
                 or record['status'] not in {'success', 'failed'}
                 or record['effect'] != Effect.READ.value
                 or record['producer_phase'] not in {'browser_start', 'homepage', 'login_readiness',
-                                                     'search', 'detail', 'unknown'}
+                                                     'search', 'detail', 'creator', 'unknown'}
                 or not isinstance(record['code'], str) or len(record['code']) > 128
                 or len(_json(record).encode()) > 8192):
             raise ValueError('known terminal READ receipt required')

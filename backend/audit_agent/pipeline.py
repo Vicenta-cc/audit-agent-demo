@@ -362,7 +362,7 @@ class AuditPipeline:
         self._ordinary_recovery_enabled = False
         self._geographic_recovery_enabled = False
         if (admission_execution and getattr(self, '_execution_health', None) is not None
-                and request.platform == 'dy' and request.crawl_mode in {'search', 'detail'}):
+                and request.platform == 'dy' and request.crawl_mode in {'search', 'detail', 'creator'}):
             from backend.task_admission.execution import assert_collection_task
             admission = assert_collection_task(self.job_id, admission_execution)
             payload = json.loads(admission['payload_json'])
@@ -562,8 +562,9 @@ class AuditPipeline:
                 stream_enqueue_lock = threading.Lock()
                 geographic_route_borrows: list[threading.Event] = []
                 ordinary_triage = (not geographic and request.platform == "dy"
-                                   and (request.crawl_mode == "detail" or (request.crawl_mode == "search"
-                                   and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}))))
+                    and (request.crawl_mode == "detail" or (dy_creator and self._ordinary_recovery_enabled)
+                         or (request.crawl_mode == "search" and (self._ordinary_recovery_enabled
+                             or settings.triage_mode in {"select", "compare"}))))
                 analysis_errors: list[BaseException] = []
                 batch_writer = BatchWriter(
                     job_id=self.job_id,
@@ -670,7 +671,7 @@ class AuditPipeline:
                         refreshed_memberships,
                         refreshed_refs,
                     ) = self.ingestion.validated_selection_for_task(
-                        self.job_id
+                        self.job_id, **membership_options
                     )
                     selected_memberships[:] = refreshed_memberships
                     selected_refs[:] = refreshed_refs
@@ -1171,6 +1172,13 @@ class AuditPipeline:
                                 on_account=recovery_account, on_verification=recovery_verification)
                             self._collection_recovery_runner = runner
                             runner.reconcile()
+                            if request.crawl_mode == "creator":
+                                return self._run_creator_with_recovery(
+                                    save_root=crawl_dir, recovery_runner=runner, recovery_contract=contract,
+                                    committed_ids=selected_identities, checkpoint=checkpoint,
+                                    target=creator_target, commit_page=persist_creator_checkpoint,
+                                    content_callback=enqueue_stream_batch, refresh_committed=refresh_selected_contents,
+                                    stop_checker=crawl_stop_requested)
                             if request.crawl_mode == "detail":
                                 return self._run_single_post(request=request, save_root=crawl_dir,
                                     recovery_runner=runner, recovery_contract=contract,
@@ -1561,7 +1569,8 @@ class AuditPipeline:
                                 raise RuntimeError("crawler_account_login_required: 当前没有可用采集账号。")
                         return output
 
-                    if dy_creator and (len(selected_identities) >= creator_target or checkpoint.get("exhausted")):
+                    if (dy_creator and not self._ordinary_recovery_enabled
+                            and (len(selected_identities) >= creator_target or checkpoint.get("exhausted"))):
                         output = CrawlOutput(request.platform, [], [], crawl_dir)
                     else:
                         with (_crawler_lock if settings.app_auth_mode != "required" else nullcontext()):
@@ -3014,6 +3023,127 @@ class AuditPipeline:
             crawler_account_store.mark_expired(account_id, str(exc))
             job_store.log(self.job_id, f"账号 {name} 登录态已失效，退出本任务轮换")
         exc.account_risk_recorded = True
+
+    def _run_creator_with_recovery(self, *, save_root, recovery_runner, recovery_contract,
+                                   committed_ids, checkpoint, target, commit_page,
+                                   content_callback, refresh_committed, stop_checker):
+        """Read frozen pages and reuse detail recovery; commit only outside READs."""
+        contract, runner = recovery_contract, recovery_runner
+        creator_id = contract['creator_id']
+        pages, creators = {}, []
+        for work_id, descriptor, output in runner.completed_reads('creator'):
+            cursor = descriptor.get('cursor')
+            if (not isinstance(cursor, str) or descriptor != dict(
+                    creator_id=creator_id, cursor=cursor, configuration=contract)
+                    or work_id != 'creator:page:' + hashlib.sha256(cursor.encode()).hexdigest()):
+                raise CrawlerCollectionIncompleteError('主页列表快照与冻结目标不一致')
+            pages[cursor] = MediaCrawlerAdapter.validate_creator_page(output.creator_page, creator_id, cursor)
+            if cursor == '':
+                creators = output.creators
+
+        # Reconstruct the committed prefix from verified READ artifacts. Neither
+        # a restart nor a new account resets the page/no-progress bounds.
+        cursor, visited, seen_ids, no_progress = '', set(), set(), 0
+        resume_cursor = checkpoint.get('cursor', '')
+
+        def account_page(page):
+            nonlocal no_progress
+            if page['cursor'] in visited or len(visited) >= contract['page_limit']:
+                raise CrawlerCollectionIncompleteError('主页分页循环或已达到分页预算')
+            visited.add(page['cursor'])
+            new_ids = set(page['ids']) - seen_ids
+            no_progress = 0 if new_ids else no_progress + 1
+            seen_ids.update(page['ids'])
+            if not page['exhausted'] and (page['next_cursor'] in visited
+                    or no_progress >= contract['no_progress_page_limit']):
+                raise CrawlerCollectionIncompleteError('主页分页未取得新作品，已保留断点')
+
+        while cursor != resume_cursor:
+            page = pages.get(cursor)
+            if page is None or page['exhausted']:
+                raise CrawlerCollectionIncompleteError('主页断点缺少对应的已确认列表页')
+            account_page(page)
+            cursor = page['next_cursor']
+        refresh_committed()
+        command = []
+        while not checkpoint.get('exhausted'):
+            # A completed quota can still owe this confirmed page's checkpoint.
+            # Replay that page for delivery reconciliation, but never fetch more.
+            if len(committed_ids) >= target and cursor not in pages:
+                break
+            runner.check()
+            if stop_checker and stop_checker():
+                raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+            if len(visited) >= contract['page_limit']:
+                raise CrawlerCollectionIncompleteError('主页已达到分页预算，已保留断点')
+            descriptor = dict(creator_id=creator_id, cursor=cursor, configuration=contract)
+
+            def read(claimed, route, directory):
+                return self.crawler.run_creator(platform='dy', creator_id=contract['creator_url'],
+                    max_notes=contract['max_total_notes'], max_comments=0, max_concurrency=1,
+                    max_items_per_minute=contract['max_items_per_minute'], get_sub_comment=False,
+                    collect_comments=False, collect_media=False, save_root=directory,
+                    resume_cursor=cursor, stream_items=False, content_callback=None,
+                    stop_checker=stop_checker, account_id=claimed.account['id'],
+                    auth_state=claimed.auth_state, route_context=route)
+
+            output = runner.read('creator:page:' + hashlib.sha256(cursor.encode()).hexdigest(),
+                                 'creator', descriptor, read)
+            if output.platform != 'dy' or output.contents or output.comments:
+                raise CrawlerCollectionIncompleteError('主页列表读取包含非列表内容')
+            page = MediaCrawlerAdapter.validate_creator_page(output.creator_page, creator_id, cursor)
+            if cursor == '':
+                creators = output.creators
+            account_page(page)
+            command = output.command
+            for key in page['ids']:
+                refresh_committed()
+                if key in committed_ids:
+                    continue
+                if len(committed_ids) >= target:
+                    break
+                runner.check()
+                if stop_checker and stop_checker():
+                    raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+                detail = self._read_detail_with_recovery('dy', key,
+                    recovery_runner=runner, work_id='creator:detail:' + key,
+                    descriptor=dict(creator_id=creator_id, content_key=key, configuration=contract),
+                    job_crawl_dir=save_root, source_keyword='', max_comments=contract['detail_comments'],
+                    max_concurrency=contract['crawler_concurrency'],
+                    max_items_per_minute=contract['max_items_per_minute'],
+                    get_sub_comment=contract['get_sub_comment'], collect_comments=contract['collect_comments'],
+                    collect_media=contract['collect_media'], save_root=save_root,
+                    progress_callback=None, stop_checker=stop_checker, started_callback=None)
+                # Detail identities and media readiness are already checked by
+                # the shared helper. Delivery has its own idempotent DB boundary.
+                if len(detail.contents) != 1 or content_identity(detail.contents[0], 'dy') != key:
+                    raise CrawlerCollectionIncompleteError('主页作品详情与已确认列表不一致')
+                runner.check()
+                if stop_checker and stop_checker():
+                    raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+                try:
+                    content_callback(detail.contents, detail.comments)
+                    refresh_committed()
+                except Exception as error:
+                    runner.check()
+                    raise RecoveryDeferred('creator_delivery_reconciliation_required') from error
+                if key not in committed_ids:
+                    raise RecoveryDeferred('creator_delivery_reconciliation_required')
+                command = detail.command
+            if not set(page['ids']).issubset(committed_ids):
+                break  # Quota ended inside this page; do not skip its remainder.
+            runner.check()
+            if stop_checker and stop_checker():
+                raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+            try:
+                commit_page(page['next_cursor'], page['exhausted'])
+            except Exception as error:
+                runner.check()
+                raise RecoveryDeferred('creator_delivery_reconciliation_required') from error
+            if page['exhausted']:
+                break
+            cursor = page['next_cursor']
+        return CrawlOutput('dy', [], [], save_root, creators=creators, command=command)
 
     def _read_detail_with_recovery(self, platform, content_key, *, recovery_runner,
                                    work_id, descriptor, job_crawl_dir, validate_output=None, **kwargs):

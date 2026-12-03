@@ -20,6 +20,28 @@ def collection_recovery_protocol(payload):
         return None
     if payload.get("crawl_mode") == "search":
         return protocol if (protocol == 2) == bool(payload.get("geographic_plan")) else None
+    if payload.get("crawl_mode") == "creator":
+        if (protocol != 1 or payload.get("geographic_plan") is not None
+                or any(payload.get(key) for key in ("keyword", "post_url", "lexicon_keywords",
+                                                    "lexicon_category", "library_ids"))
+                or payload.get("keyword_source", "keyword") != "keyword"
+                or any(type(payload.get(key)) is not int or payload[key] < minimum
+                       for key, minimum in (("max_notes", 1), ("max_total_notes", 1), ("analyze_limit", 0)))):
+            return None
+        from urllib.parse import urlsplit
+        from backend.audit_agent.creator_url import validate_creator_url
+        target = payload.get("creator_url") or payload.get("creator_id")
+        if not isinstance(target, str):
+            return None
+        try:
+            if validate_creator_url("dy", target) != target:
+                return None
+            creator_id = urlsplit(target).path.rstrip("/").rsplit("/", 1)[-1]
+            if payload.get("creator_id") not in (None, "", target, creator_id):
+                return None
+            return 1
+        except ValueError:
+            return None
     if (payload.get("crawl_mode") != "detail" or protocol != 1
             or payload.get("geographic_plan") is not None
             or any(type(payload.get(key)) is not int or payload[key] != 1

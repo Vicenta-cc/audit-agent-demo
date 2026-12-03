@@ -755,6 +755,44 @@ class AuditPipelineExecutionAdapter:
                         if any(a.get('work_id') != work_id or a.get('phase') != 'detail'
                                for a in state['attempts'].values()):
                             raise ValueError('single-post recovery attempt differs from frozen target')
+                    elif verified.get('crawl_mode') == 'creator':
+                        from backend.audit_agent.ordinary_collection_recovery import _requested_contract, _work_units
+                        concurrency = contract['crawler_concurrency']
+                        expected = _requested_contract(SimpleNamespace(**verified),
+                            verified.get('start_page', 1), verified['max_total_notes'], concurrency)
+                        admitted = _requested_contract(SimpleNamespace(**payload),
+                            payload.get('start_page', 1), payload.get('max_total_notes'), concurrency)
+                        if (admitted != expected
+                                or any(contract.get(key) != value for key, value in expected.items())
+                                or any(type(contract.get(key)) is not int or contract[key] < 1
+                                       for key in ('page_limit', 'no_progress_page_limit'))
+                                or state['plan']['work_units'] != _work_units(contract)
+                                or contract['startup_retries'] != state['plan']['short_retry_limit']):
+                            raise ValueError('creator recovery contract differs from frozen Job')
+                        for key, work in state['works'].items():
+                            if key == 'ordinary-contract':
+                                continue
+                            descriptor = work['descriptor']
+                            if not isinstance(descriptor, dict) or not isinstance(descriptor.get('input'), dict):
+                                raise ValueError('invalid creator recovery work descriptor')
+                            phase, value = descriptor['phase'], descriptor['input']
+                            field = 'cursor' if phase == 'creator' else 'content_key'
+                            target = value.get(field)
+                            if (phase not in {'creator', 'detail'} or not isinstance(target, str)
+                                    or (phase == 'detail' and not target)
+                                    or descriptor != dict(phase=phase, input={
+                                        'creator_id': expected['creator_id'], field: target,
+                                        'configuration': contract})):
+                                raise ValueError('creator recovery work differs from frozen target')
+                            expected_key = ('creator:page:' + hashlib.sha256(target.encode()).hexdigest()
+                                if phase == 'creator' else 'creator:detail:' + target)
+                            if key != expected_key:
+                                raise ValueError('creator recovery work identity differs')
+                        if any(a.get('work_id') not in state['works']
+                               or a.get('phase') not in {'creator', 'detail'}
+                               or state['works'][a['work_id']]['descriptor'].get('phase') != a['phase']
+                               for a in state['attempts'].values()):
+                            raise ValueError('creator recovery attempt differs from frozen work')
                     elif (contract['terms'] != list(dict.fromkeys(word.strip() for word in verified['keyword'].split(',') if word.strip()))
                             or contract['per_keyword'] != max(1, int(verified.get('max_notes') or 1))):
                         raise ValueError('ordinary recovery contract differs from frozen Job')
@@ -931,6 +969,9 @@ class AuditPipelineExecutionAdapter:
             row = execution[0].for_task(execution[1])
             payload = json.loads(row["payload_json"]) if row else {}
             protocol = collection_recovery_protocol(payload)
+            if ((payload.get('crawl_mode') == 'creator' or configuration.get('crawl_mode') == 'creator')
+                    and 'collection_recovery_protocol' in payload and protocol is None):
+                raise ValueError('invalid creator recovery admission')
             recovery = bool(row and row["job_id"] == job_id and row["kind"] == "investigation"
                 and protocol is not None)
             if recovery:
@@ -938,6 +979,17 @@ class AuditPipelineExecutionAdapter:
                         payload.get('crawl_mode') != configuration.get('crawl_mode')
                         or payload.get('post_url') != configuration.get('post_url')):
                     raise ValueError('single-post admission differs from frozen configuration')
+                if payload.get('crawl_mode') == 'creator' or configuration.get('crawl_mode') == 'creator':
+                    from backend.audit_agent.ordinary_collection_recovery import _requested_contract
+                    if payload.get('crawl_mode') != configuration.get('crawl_mode'):
+                        raise ValueError('creator admission differs from frozen configuration')
+                    concurrency = configuration.get('max_concurrency', 1)
+                    expected = _requested_contract(SimpleNamespace(**configuration),
+                        configuration.get('start_page', 1), configuration.get('max_total_notes'), concurrency)
+                    admitted = _requested_contract(SimpleNamespace(**payload),
+                        payload.get('start_page', 1), payload.get('max_total_notes'), concurrency)
+                    if admitted != expected:
+                        raise ValueError('creator admission differs from frozen configuration')
                 assert_collection_task(job_id, execution)
         account_id = str(configuration.get("crawler_account_id") or "").strip()
         if job_id:
@@ -973,8 +1025,10 @@ class InvestigationRunProjector:
         audit_result_store: AuditResultStore | None = None,
         report_store: ReportStore | None = None,
         crawler_account_store: CrawlerAccountStore | None = None,
+        admission_store=None,
     ) -> None:
         self.job_store = job_store or JobStore()
+        self.admission_store = admission_store
         self.ingestion_store = ingestion_store or IngestionStore()
         self.crawler_account_store = crawler_account_store or CrawlerAccountStore(
             self.job_store.db_path
@@ -1030,9 +1084,13 @@ class InvestigationRunProjector:
                     or job.get("crawler_account_id")
                     or ""
                 ).strip()
+                from backend.task_admission.presentation import creator_delivery_resume
+                admission = (self.admission_store.for_task(run.id)
+                    if self.admission_store is not None and self.admission_store.enabled else None)
                 if (
                     actions.get("resume_crawl")
                     and preferred_account_id
+                    and not creator_delivery_resume(job, admission)
                     and not (self.crawler_account_store.available_accounts(str(job.get("platform") or ""))
                         or self.crawler_account_store.stale_route_candidates(str(job.get("platform") or "")))
                 ):

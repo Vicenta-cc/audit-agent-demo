@@ -87,6 +87,18 @@ class ChildOutputSpoolTests(unittest.TestCase):
         with self.assertRaisesRegex(ChildOutputError, "HANDOFF_NOT_VERIFIED"):
             self.spool.cleanup()
 
+    def test_creator_page_snapshot_survives_final_handoff_and_cleanup(self):
+        page = dict(version=1, creator_id='creator', cursor='', next_cursor='42',
+                    exhausted=False, ids=['777'])
+        self.write('douyin/collection_status/creator-page.json', json.dumps(page).encode())
+        process = self.bind_writer()
+        self.stop_writer(process)
+        self.spool.sync_final()
+        self.spool.cleanup()
+        artifacts = list((self.destination / 'douyin' / 'collection_status').glob('*creator-page.json'))
+        self.assertEqual(len(artifacts), 1)
+        self.assertEqual(json.loads(artifacts[0].read_text()), page)
+
     def test_failed_cleanup_retains_only_small_receipt_not_duplicate_media(self):
         self.write("douyin/videos/1/a.mp4", b"x" * 10000)
         process = self.bind_writer()

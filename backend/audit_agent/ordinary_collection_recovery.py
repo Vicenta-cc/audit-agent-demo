@@ -9,21 +9,52 @@ import sqlite3
 from types import SimpleNamespace
 
 
-def _startup_retries(crawler_root):
+def _crawler_default(crawler_root, name, minimum=0):
     """Read the selected producer's literal default without executing its code."""
     tree = ast.parse((Path(crawler_root) / 'config' / 'dy_config.py').read_text(encoding='utf-8'))
     values = [node.value for node in tree.body if isinstance(node, ast.Assign)
-              and any(isinstance(target, ast.Name) and target.id == 'DY_PAGE_LOAD_RETRIES'
+              and any(isinstance(target, ast.Name) and target.id == name
                       for target in node.targets)]
     if len(values) != 1:
-        raise ValueError('one literal DY_PAGE_LOAD_RETRIES default required')
+        raise ValueError(f'one literal {name} default required')
     value = ast.literal_eval(values[0])
-    if type(value) is not int or value < 0:
-        raise ValueError('nonnegative startup retry default required')
+    if type(value) is not int or value < minimum:
+        raise ValueError(f'{name} must be an integer >= {minimum}')
     return value
 
 
+def _startup_retries(crawler_root):
+    return _crawler_default(crawler_root, 'DY_PAGE_LOAD_RETRIES')
+
+
 def _requested_contract(request, start_page, max_total_notes, crawler_concurrency):
+    if getattr(request, 'crawl_mode', None) == 'creator':
+        from urllib.parse import urlsplit
+        from backend.task_admission.execution import collection_recovery_protocol
+        payload = request.model_dump() if hasattr(request, 'model_dump') else vars(request)
+        if collection_recovery_protocol(dict(payload, collection_recovery_protocol=1)) != 1:
+            raise ValueError('invalid creator target or limits')
+        target = payload.get('creator_url') or payload.get('creator_id')
+        result = dict(platform='dy', crawl_mode='creator', creator_url=target,
+            creator_id=urlsplit(target).path.rstrip('/').rsplit('/', 1)[-1],
+            max_notes=request.max_notes, max_total_notes=max_total_notes,
+            analyze_limit=request.analyze_limit,
+            detail_comments=getattr(request, 'max_comments', 300),
+            collect_comments=getattr(request, 'collect_comments', True),
+            collect_media=getattr(request, 'collect_media', True),
+            get_sub_comment=getattr(request, 'get_sub_comment', False),
+            requested_concurrency=getattr(request, 'max_concurrency', crawler_concurrency),
+            crawler_concurrency=crawler_concurrency,
+            max_items_per_minute=getattr(request, 'max_items_per_minute', 5))
+        if (type(max_total_notes) is not int or max_total_notes != request.max_total_notes
+                or any(type(result[key]) is not int or result[key] < minimum for key, minimum in
+                       (('detail_comments', 0), ('requested_concurrency', 1),
+                        ('crawler_concurrency', 1), ('max_items_per_minute', 1)))
+                or crawler_concurrency > result['requested_concurrency']
+                or any(type(result[key]) is not bool for key in
+                       ('collect_comments', 'collect_media', 'get_sub_comment'))):
+            raise ValueError('invalid creator collection contract')
+        return result
     if getattr(request, 'crawl_mode', None) == 'detail':
         from .creator_url import validate_post_url
         post_url = validate_post_url(getattr(request, 'platform', None), getattr(request, 'post_url', None))
@@ -71,6 +102,8 @@ def _requested_contract(request, start_page, max_total_notes, crawler_concurrenc
 def _work_units(contract):
     if contract.get('crawl_mode') == 'detail':
         return 1
+    if contract.get('crawl_mode') == 'creator':
+        return contract['page_limit'] + contract['max_total_notes']
     # Each keyword selects at most this many details. Empty detail results do
     # not consume max_total_notes, so later keywords retain their full allowance.
     return len(contract['terms']) * (1 + min(contract['per_keyword'], contract['max_total_notes']))
@@ -111,13 +144,14 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
     row = runner.retry_check(lambda: assert_collection_task(pipeline.job_id, execution))
     payload = json.loads(row['payload_json'])
     detail = payload.get('crawl_mode') == 'detail'
+    creator = payload.get('crawl_mode') == 'creator'
     if (row['kind'] != 'investigation' or collection_recovery_protocol(payload) != 1
             or payload.get('platform') != 'dy' or payload.get('geographic_plan')
             or getattr(request, 'platform', None) != 'dy'
             or getattr(request, 'crawl_mode', None) != payload.get('crawl_mode')
             or getattr(request, 'geographic_plan', None)):
         raise RecoveryDeferred('ordinary_recovery_not_enabled')
-    if detail:
+    if detail or creator:
         request_payload = request.model_dump() if hasattr(request, 'model_dump') else vars(request)
         if collection_recovery_protocol(dict(request_payload, collection_recovery_protocol=1)) != 1:
             raise RecoveryDeferred('ordinary_recovery_not_enabled')
@@ -128,6 +162,9 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
     if detail and requested != _requested_contract(SimpleNamespace(**payload), start_page,
             payload.get('max_total_notes'), payload.get('max_concurrency', 1)):
         raise ValueError('single-post admission and request contract disagree')
+    if creator and requested != _requested_contract(SimpleNamespace(**payload), start_page,
+            payload.get('max_total_notes'), crawler_concurrency):
+        raise ValueError('creator admission and request contract disagree')
 
 
     try:
@@ -142,8 +179,8 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
         if contract is None:
             if state is not None:
                 raise RecoveryDeferred('ordinary_frozen_contract_missing')
-            mode = str(settings.triage_mode or 'off') if not detail else None
-            if not detail and mode not in {'select', 'compare'}:
+            mode = str(settings.triage_mode or 'off') if not (detail or creator) else None
+            if not (detail or creator) and mode not in {'select', 'compare'}:
                 raise RecoveryDeferred('ordinary_recovery_mode_not_enabled')
             eligible = []
             for account in accounts.available_accounts('dy'):
@@ -160,8 +197,12 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
             if not eligible:
                 raise RecoveryDeferred('ordinary_initial_eligible_pool_empty')
             retries = _startup_retries(pipeline.crawler.media_crawler_dir)
+            if creator:
+                requested.update(
+                    page_limit=_crawler_default(pipeline.crawler.media_crawler_dir, 'DY_CREATOR_MAX_PAGES', 1),
+                    no_progress_page_limit=_crawler_default(pipeline.crawler.media_crawler_dir, 'DY_CREATOR_MAX_NO_PROGRESS_PAGES', 1))
             plan = BudgetPlan(_work_units(requested), tuple(sorted(set(eligible))), retries)
-            if detail:
+            if detail or creator:
                 contract = dict(requested, startup_retries=retries,
                     budget_plan=json.loads(json.dumps(asdict(plan))))
             else:
@@ -181,11 +222,16 @@ def create_ordinary_recovery(pipeline, request, save_root, start_page, max_total
         else:
             if any(contract.get(key) != value for key, value in requested.items()):
                 raise ValueError('frozen ordinary business contract changed')
+            if creator:
+                for key in ('page_limit', 'no_progress_page_limit'):
+                    if type(contract.get(key)) is not int or contract[key] < 1:
+                        raise ValueError('invalid frozen creator page limit')
+                    requested[key] = contract[key]
             raw_plan = dict(contract['budget_plan'])
             raw_plan['eligible_accounts'] = tuple(raw_plan['eligible_accounts'])
             plan = BudgetPlan(**raw_plan)
             expected_units = _work_units(requested)
-            legacy_units = (expected_units if detail else len(requested['terms']) + min(
+            legacy_units = (expected_units if detail or creator else len(requested['terms']) + min(
                 requested['max_total_notes'], len(requested['terms']) * requested['per_keyword']))
             # Never refill a frozen ledger on resume, including a contract
             # published before its ledger freeze. Equal legacy bounds remain

@@ -55,7 +55,8 @@ def single_post(freeze_stack, pool_setup, content, tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_module, 'auth_state_cipher', pool.pool.cipher)
     import backend.audit_agent.auth_state_cipher as cipher_module
     monkeypatch.setattr(cipher_module, 'auth_state_cipher', pool.pool.cipher)
-    state = SimpleNamespace(stack=stack, store=store, ids=ids, calls=[], pipelines=[], failures=[], replace_claim=False)
+    state = SimpleNamespace(stack=stack, store=store, ids=ids, calls=[], pipelines=[], failures=[], replace_claim=False,
+        mode='detail', page_calls=[], page_failures=[], pages={})
 
     class Crawler:
         account_store = accounts
@@ -64,8 +65,32 @@ def single_post(freeze_stack, pool_setup, content, tmp_path, monkeypatch):
         def run_search(self, **kwargs):
             pytest.fail('single-post entry must never search, including triage_mode=off')
 
+        def run_creator(self, platform, creator_id, **kwargs):
+            assert state.mode == 'creator'
+            assert creator_id == CREATOR_URL
+            assert kwargs['stream_items'] is False and kwargs['content_callback'] is None
+            assert kwargs['collect_comments'] is False and kwargs['collect_media'] is False
+            operation = current_read_operation()
+            account, cursor = kwargs['account_id'], kwargs['resume_cursor']
+            assert operation.identity.phase == 'creator'
+            assert operation.identity.account_id == account
+            state.page_calls.append((cursor, account))
+            operation.environment(account)
+            kind = state.page_failures.pop(0) if state.page_failures else 'empty'
+            record = dict(version=1, identity=asdict(operation.identity),
+                status='success' if kind == 'empty' else 'failed', kind=kind, scope='unknown',
+                code='READ_COMPLETE' if kind == 'empty' else 'COLLECTION_EMPTY_OUTPUT',
+                cleanup_complete=True, producer_phase='creator', internal_startup_retries=0, effect='read')
+            os.write(operation.pass_fds[0], json.dumps(record).encode())
+            operation.capture_after_drain()
+            operation._adapter_returned = True
+            if kind != 'empty':
+                raise CrawlerReadError(operation)
+            return CrawlOutput(platform, [], [], Path(kwargs['save_root']), creator_page=state.pages[cursor])
+
         def run_detail(self, platform, key, **kwargs):
-            assert key == A.rsplit('/', 1)[-1]
+            if state.mode == 'detail':
+                assert key == A.rsplit('/', 1)[-1]
             assert kwargs['source_keyword'] == ''
             assert kwargs['stream_items'] is False and kwargs['content_callback'] is None
             operation = current_read_operation()
@@ -112,20 +137,37 @@ def single_post(freeze_stack, pool_setup, content, tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_module, 'job_store', execution.job_store)
     state.execution, state.ingestion = execution, ingestion
 
-    def confirm(formal=False):
-        _, draft = detail_draft(stack, content, formal)
+    def confirm(formal=False, *, creator=False, queued_only=False):
+        if creator:
+            from test_single_post_target_flow import setup, turn, saved
+            state.mode = 'creator'
+            session, args = setup(stack, content, formal)
+            args.pop('post_url')
+            args.pop('post_source_quote')
+            args['creator_url'] = CREATOR_URL
+            result = turn(stack, session, '调查这个博主主页 ' + CREATOR_URL, args)
+            draft = saved(stack, result['turn'].public_artifact['draft']['id'])
+        else:
+            _, draft = detail_draft(stack, content, formal)
         preview = stack['app_service'].get_confirmation_preview(draft.id, principal=P)
         assert preview.can_confirm, preview.blockers
         queued = stack['app_service'].confirm_and_queue(command(draft).model_copy(update={
             'expected_task_settings_revision': preview.task_settings_revision}), principal=P)
         job = execution.ensure_job(queued)
+        if queued_only:
+            state.run, state.job = queued, job
+            execution.job_store.update_control(job, analysis_paused=True)
+            return state
         run = store.claim_next('single-post-worker')
         store.admission.start(run.id, run.claim_token)
         store.bind_job(run.id, run.claim_token, job)
         state.run, state.job = store.get_run_for_worker(run.id), job
         payload = json.loads(store.admission.for_task(run.id)['payload_json'])
-        assert payload['collection_recovery_protocol'] == 1 and payload['crawl_mode'] == 'detail'
-        assert payload['post_url'] == A
+        assert payload['collection_recovery_protocol'] == 1 and payload['crawl_mode'] == state.mode
+        if creator:
+            assert payload['creator_url'] == CREATOR_URL and not payload.get('post_url')
+        else:
+            assert payload['post_url'] == A
         execution.job_store.update_control(job, analysis_paused=True)
         state.configuration = dict(execution.verify_run_job(state.run), _authoritative_m3_contract=True)
         return state
@@ -416,3 +458,180 @@ def test_worker_completion_cannot_skip_detail_summary_when_marker_removed(single
     assert result.error_code == 'collection_recovery_recovery_summary_reconciliation_required'
     assert s.store.get_report_binding(s.run.id) is None
     assert len(s.calls) == 1 and s.snapshot() == before
+
+
+CREATOR_URL = 'https://www.douyin.com/user/MS4wLjABAAAA-valid'
+CREATOR_KEYS = ['7713537910259250825', '7713537910259250826']
+
+
+def creator_page(cursor='', next_cursor='', ids=(), exhausted=True):
+    return dict(version=1, creator_id=CREATOR_URL.rsplit('/', 1)[-1], cursor=cursor,
+                next_cursor=next_cursor, exhausted=exhausted, ids=list(ids))
+
+
+@pytest.mark.parametrize('failures', [0, 2, 3])
+def test_creator_worker_uses_real_pool_after_profile_empty(single_post, failures):
+    s = single_post.confirm(creator=True)
+    s.pages = {'': creator_page(ids=CREATOR_KEYS)}
+    s.page_failures = ['empty_output'] * failures
+    job = s.invoke()
+    assert job['crawl_status'] == 'completed', job.get('error')
+    accounts = [account for _, account in s.page_calls]
+    assert len(accounts) == failures + 1
+    if failures:
+        assert accounts[:3] == [accounts[0]] * 3
+        if failures == 3:
+            assert accounts[3] != accounts[0]
+    assert len(s.calls) == len(CREATOR_KEYS)
+    assert len(s.ingestion.validated_refs_for_task(s.job)) == len(CREATOR_KEYS)
+    before = s.snapshot()
+    assert {attempt['phase'] for attempt in before['attempts'].values()} == {'creator', 'detail'}
+    assert before['launches'] == failures + 1 + len(CREATOR_KEYS)
+    assert s.pipelines[-1]._collection_recovery_runner is not None
+    s.invoke()
+    assert s.snapshot() == before
+    assert len(s.page_calls) == failures + 1 and len(s.calls) == len(CREATOR_KEYS)
+    assert s.summary()['launches'] == before['launches']
+
+
+def test_creator_worker_accepts_normal_empty_end_without_retry(single_post):
+    s = single_post.confirm(creator=True)
+    s.pages = {'': creator_page()}
+    job = s.invoke()
+    assert job['crawl_status'] == 'completed', job.get('error')
+    assert len(s.page_calls) == 1 and not s.calls
+    assert not s.ingestion.validated_refs_for_task(s.job)
+    before = s.snapshot()
+    s.invoke()
+    assert s.snapshot() == before and len(s.page_calls) == 1
+
+
+def test_creator_worker_resumes_partially_committed_page_without_repeating_reads(single_post, monkeypatch):
+    s = single_post.confirm(creator=True)
+    s.pages = {'': creator_page(ids=CREATOR_KEYS)}
+    ingest = s.ingestion.ingest_batch
+
+    def ingest_then_stop(*args, **kwargs):
+        result = ingest(*args, **kwargs)
+        s.execution.job_store.update_control(s.job, crawl_stop_requested=True)
+        return result
+
+    # Keep the real commit; place the user's stop at the delivery boundary.
+    monkeypatch.setattr(s.ingestion, 'ingest_batch', ingest_then_stop)
+    from backend.audit_agent.crawler_route import CollectionRouteError
+    with pytest.raises(CollectionRouteError, match='SUPPLEMENT_DEFERRED'):
+        s.invoke()
+    assert len(s.ingestion.validated_refs_for_task(s.job)) == 1
+    assert len(s.page_calls) == 1 and len(s.calls) == 1
+    monkeypatch.setattr(s.ingestion, 'ingest_batch', ingest)
+    s.execution.job_store.update_control(s.job, crawl_stop_requested=False)
+    # Match the authorized resume command's reopening of the stopped Job.
+    s.execution.job_store.update(s.job, status='running')
+    s.configuration = dict(s.configuration, _resume_action='resume_crawl')
+    job = s.invoke()
+    assert job['crawl_status'] == 'completed', job.get('error')
+    assert len(s.ingestion.validated_refs_for_task(s.job)) == 2
+    assert len(s.page_calls) == 1 and len(s.calls) == 2
+
+
+@pytest.mark.parametrize('fault', ['before_ingest', 'after_ingest', 'checkpoint'])
+def test_creator_delivery_failure_resumes_via_worker_command(single_post, monkeypatch, fault):
+    from backend.investigation_creation.contracts import RunStatus
+    s = single_post.confirm(creator=True, queued_only=True)
+    s.pages = {'': creator_page(ids=CREATOR_KEYS)}
+    ingest = s.ingestion.ingest_batch
+    checkpoint = s.execution.job_store.advance_creator_checkpoint
+    injected = []
+    deliveries = []
+
+    def failing_ingest(*args, **kwargs):
+        deliveries.append(True)
+        if fault == 'before_ingest' and not injected:
+            injected.append(True)
+            raise OSError('database write did not commit')
+        result = ingest(*args, **kwargs)
+        if fault == 'after_ingest' and not injected:
+            injected.append(True)
+            raise OSError('database commit reply lost')
+        return result
+
+    def failing_checkpoint(*args, **kwargs):
+        if fault == 'checkpoint' and not injected:
+            injected.append(True)
+            raise OSError('cursor write failed')
+        return checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(s.ingestion, 'ingest_batch', failing_ingest)
+    monkeypatch.setattr(s.execution.job_store, 'advance_creator_checkpoint', failing_checkpoint)
+    worker = InvestigationWorker(s.store, execution_adapter=s.execution,
+        report_adapter=SimpleNamespace(find_published=lambda job: None),
+        session_adapter=SimpleNamespace(), heartbeat_interval_seconds=.05)
+    first = worker.run_once()
+    assert injected and first.status == RunStatus.INTERRUPTED, first
+    assert first.error_code == 'collection_recovery_creator_delivery_reconciliation_required'
+    assert s.store.admission.for_task(first.id)['queue_state'] == 'HELD'
+    # A local delivery reconciliation must remain reachable with no accounts.
+    from backend.investigation_creation.adapters import InvestigationRunProjector
+    from backend import main
+    accounts = s.stack['app_service'].resource_service.crawler_account_store
+    audits = AuditResultStore(s.ingestion.db_path)
+    with monkeypatch.context() as presentation:
+        presentation.setattr(accounts, 'available_accounts', lambda *a: [])
+        presentation.setattr(accounts, 'stale_route_candidates', lambda *a: [])
+        projector = InvestigationRunProjector(job_store=s.execution.job_store,
+            ingestion_store=s.ingestion, audit_result_store=audits,
+            crawler_account_store=accounts, admission_store=s.store.admission)
+        assert projector.project(first)['available_actions']['resume_crawl'] is True
+        presentation.setattr(main, '_authz_enabled', lambda: True)
+        presentation.setattr(main, 'investigation_creation_store', s.store)
+        presentation.setattr(main, 'job_store', s.execution.job_store)
+        presentation.setattr(main, 'ingestion_store', s.ingestion)
+        presentation.setattr(main, 'audit_result_store', audits)
+        presentation.setattr(main, 'crawler_account_store', accounts)
+        presentation.setattr(main, '_available_crawler_accounts_for_job', lambda job: [])
+        assert main.enrich_job(s.execution.job_store.get(s.job), risk_summary={})['available_actions']['resume_crawl'] is True
+    if fault == 'checkpoint':
+        # Keep accounts unavailable through the actual local-only resume too.
+        monkeypatch.setattr(accounts, 'available_accounts', lambda *a: [])
+        monkeypatch.setattr(accounts, 'stale_route_candidates', lambda *a: [])
+    refs_before = s.ingestion.validated_refs_for_task(s.job)
+    assert len(refs_before) == {'before_ingest': 0, 'after_ingest': 1, 'checkpoint': 2}[fault]
+    ledger = CollectionRecoveryStore(s.store.db_path, first.id, 'snapshot-only', local_health_check=lambda: None)
+    before = ledger.snapshot()
+    assert s.store.enqueue_local_resume(s.job, action='resume_crawl',
+        request_key='creator-delivery-resume', owner=first.owner_principal)
+    resumed = worker.run_once()
+    assert resumed is not None
+    job = s.execution.job_store.get(s.job)
+    assert job['crawl_status'] == 'completed', (resumed, job.get('error'))
+    assert len(s.ingestion.validated_refs_for_task(s.job)) == 2
+    assert len(s.page_calls) == 1 and len(s.calls) == 2
+    assert len(deliveries) == (3 if fault == 'before_ingest' else 2)
+    after = ledger.snapshot()
+    assert after['plan'] == before['plan']
+    assert after['launches'] == 3
+    assert json.loads(job['creator_checkpoint'])['exhausted'] is True
+
+
+@pytest.mark.parametrize('damage', ['reason', 'detail', 'search', 'geographic', 'unmarked',
+    'target', 'job', 'released', 'cancelled', 'running', 'queued', 'missing'])
+def test_creator_delivery_ui_exception_is_narrow(damage):
+    from backend.task_admission.presentation import creator_delivery_resume
+    payload = dict(platform='dy', crawl_mode='creator', creator_url=CREATOR_URL,
+        collection_recovery_protocol=1, max_notes=2, max_total_notes=2, analyze_limit=2)
+    job = dict(id='job', platform='dy', crawl_mode='creator', creator_url=CREATOR_URL,
+        control=dict(collection_recovery_reason='creator_delivery_reconciliation_required'))
+    row = dict(job_id='job', kind='investigation', state='RESERVED', decision='OPEN', queue_state='HELD')
+    row['payload_json'] = json.dumps(payload)
+    assert creator_delivery_resume(job, row)
+    if damage == 'reason': job['control'].clear()
+    if damage in {'detail', 'search'}: payload['crawl_mode'] = job['crawl_mode'] = damage
+    if damage == 'geographic': payload['geographic_plan'] = {'id': 'plan'}
+    if damage == 'unmarked': payload.pop('collection_recovery_protocol')
+    if damage == 'target': job['creator_url'] += '-other'
+    if damage == 'job': row['job_id'] = 'another'
+    if damage == 'released': row['state'] = 'RELEASED'
+    if damage == 'cancelled': row['decision'] = 'CANCELLED'
+    if damage in {'running', 'queued'}: row['queue_state'] = damage.upper()
+    row['payload_json'] = json.dumps(payload)
+    assert not creator_delivery_resume(job, None if damage == 'missing' else row)

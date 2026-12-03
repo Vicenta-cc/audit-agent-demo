@@ -43,7 +43,7 @@ def validate_terminal_receipt(data, identity):
         raise ValueError("invalid terminal receipt")
     if record["status"] not in {"success", "failed"}:
         raise ValueError("invalid terminal receipt")
-    if type(record["internal_startup_retries"]) is not int or record["internal_startup_retries"] != 0 or record["producer_phase"] not in {"browser_start", "homepage", "login_readiness", "search", "detail", "unknown"}:
+    if type(record["internal_startup_retries"]) is not int or record["internal_startup_retries"] != 0 or record["producer_phase"] not in {"browser_start", "homepage", "login_readiness", "search", "detail", "creator", "unknown"}:
         raise ValueError("invalid terminal receipt")
     FailureKind(record["kind"])
     FaultScope(record["scope"])

@@ -920,8 +920,8 @@ class CollectionRecoveryRunner:
         """
         if not self._unknowns_resolved(allow_empty=True):
             raise RecoveryDeferred('database_commit_unknown')
-        if phase not in {'search', 'detail'}:
-            raise ValueError('READ phase must be search or detail')
+        if phase not in {'search', 'detail', 'creator'}:
+            raise ValueError('READ phase must be search, detail or creator')
         self.check()
         state = self.recovery.snapshot()
         if state is None:
@@ -962,8 +962,8 @@ class CollectionRecoveryRunner:
         self._reconcile_busy_intents()
         if not self._unknowns_resolved(allow_empty=True):
             raise RecoveryDeferred('database_commit_unknown')
-        if phase not in {'search', 'detail'}:
-            raise ValueError('READ phase must be search or detail')
+        if phase not in {'search', 'detail', 'creator'}:
+            raise ValueError('READ phase must be search, detail or creator')
         self.check()
         if any(effective_disposition(a).get('reason') == 'fault_scope_unconfirmed'
                for a in self.recovery.snapshot()['attempts'].values()):
@@ -1075,7 +1075,7 @@ class CollectionRecoveryRunner:
                                     raw = asdict(output) if isinstance(output, CrawlOutput) else None
                                     if raw is not None:
                                         raw['output_dir'] = str(raw['output_dir'])
-                                    envelope = dict(empty_policy='retry_v1', work_id=work_id, payload_hash=payload_hash,
+                                    envelope = dict(empty_policy='producer_receipt' if phase == 'creator' else 'retry_v1', work_id=work_id, payload_hash=payload_hash,
                                         account_id=account_id, attempt_id=attempt_id, output=raw,
                                         route_id=route_id, exit_id=observed_exit, exit_generation=generation,
                                         delivery_pending=(original_error is None and after_read_before_close is not None)

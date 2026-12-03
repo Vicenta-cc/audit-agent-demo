@@ -164,7 +164,7 @@ def is_search_read_timeout(kind, scope, phase, code):
 def is_transport_read_failure(kind, scope, phase, code):
     """Known transport failure; shared recovery proof is still mandatory."""
     return (kind == FailureKind.NETWORK and scope == FaultScope.SHARED
-            and phase in {'search', 'detail', 'homepage', 'browser_start', 'login_readiness'}
+            and phase in {'search', 'detail', 'creator', 'homepage', 'browser_start', 'login_readiness'}
             and code in {'PROXY_TRANSPORT_FAILED', 'PROXY_CONNECTION_REFUSED'})
 
 

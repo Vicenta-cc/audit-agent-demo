@@ -94,6 +94,7 @@ class CrawlOutput:
     creators: list[dict] = field(default_factory=list)
     command: list[str] = field(default_factory=list)
     continuation: dict | None = None
+    creator_page: dict | None = None
 
 
 ProgressCallback = Callable[[int, int], None]
@@ -411,6 +412,15 @@ class MediaCrawlerAdapter:
         commit_page: Callable[[str, bool], None] | None = None,
     ) -> CrawlOutput:
         self._validate_platform(platform)
+        from .crawler_read_operation import current_read_operation
+        operation = current_read_operation()
+        page_read = operation is not None and operation.identity.phase == "creator"
+        if operation is not None and not page_read:
+            raise ValueError("creator requires its own READ identity")
+        if page_read and (platform != "dy" or stream_items or content_callback is not None
+                          or committed_ids is not None or commit_page is not None
+                          or collect_comments or collect_media):
+            raise ValueError("creator page READ cannot deliver or collect details")
         max_items_per_minute, account_pacing = self._account_pacing(account_id, max_items_per_minute)
         effective_max_comments = max_comments if collect_comments else 0
         command = [
@@ -449,6 +459,8 @@ class MediaCrawlerAdapter:
         ]
         with ExitStack() as inputs:
             receipts = None
+            if page_read:
+                command.extend(["--dy_creator_resume_cursor", resume_cursor])
             if committed_ids is not None:
                 if platform != "dy" or not stream_items or content_callback is None or commit_page is None:
                     raise ValueError("creator resume requires a managed Douyin streaming task")
@@ -477,9 +489,36 @@ class MediaCrawlerAdapter:
                 checkpoint_callback=checkpoint_callback,
                 account_id=account_id, route_context=route_context,
             )
+            if page_read:
+                pages = list((save_root / "douyin" / "collection_status").glob("*creator-page.json"))
+                if len(pages) != 1 or pages[0].is_symlink() or output.contents or output.comments:
+                    raise CrawlerCollectionIncompleteError("主页列表读取回执缺失或包含非列表数据")
+                from urllib.parse import urlsplit
+                target = urlsplit(creator_id).path.rstrip("/").rsplit("/", 1)[-1] if "://" in creator_id else creator_id
+                output.creator_page = self.validate_creator_page(
+                    json.loads(pages[0].read_text(encoding="utf-8")), target, resume_cursor)
             if receipts and len(committed_ids) < target and not receipts.exhausted and not (stop_checker and stop_checker()):
                 raise CrawlerCollectionIncompleteError("主页未读完且新作品未全部入库，已保存断点")
             return output
+
+    @staticmethod
+    def validate_creator_page(page, creator_id, cursor):
+        """Check a complete listing snapshot before delivery or durable replay."""
+        if (not isinstance(page, dict)
+                or set(page) != {"version", "creator_id", "cursor", "next_cursor", "exhausted", "ids"}
+                or type(page["version"]) is not int or page["version"] != 1
+                or page["creator_id"] != creator_id or page["cursor"] != cursor
+                or type(page["exhausted"]) is not bool
+                or not isinstance(page["next_cursor"], str)
+                or len(page["next_cursor"]) > 512
+                or not isinstance(page["ids"], list)
+                or any(not isinstance(key, str) or not key.isascii() or not key.isdigit()
+                       or len(key) > 128 for key in page["ids"])
+                or len(page["ids"]) != len(set(page["ids"]))
+                or (page["exhausted"] and page["next_cursor"] != "")
+                or (not page["exhausted"] and page["next_cursor"] in {"", cursor})):
+            raise CrawlerCollectionIncompleteError("主页列表读取回执与目标或分页不一致")
+        return page
 
     def run_detail(
         self,

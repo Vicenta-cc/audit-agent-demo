@@ -1500,7 +1500,7 @@ class InvestigationCreationStore:
                         admission_payload["collection_recovery_protocol"] = 2
                     elif settings.triage_mode in {"select", "compare"}:
                         admission_payload["collection_recovery_protocol"] = 1
-                if (admission_payload.get("crawl_mode") == "detail"
+                if (admission_payload.get("crawl_mode") in {"detail", "creator"}
                         and collection_recovery_protocol({**admission_payload,
                             "collection_recovery_protocol": 1}) == 1):
                     admission_payload["collection_recovery_protocol"] = 1
@@ -1930,6 +1930,9 @@ class InvestigationCreationStore:
                     'wait_budget_exhausted', 'execution_budget_exhausted', 'launch_budget_exhausted',
                     'request_budget_exhausted', 'recovery_summary_reconciliation_required',
                     'geographic_summary_reconciliation_required', 'recovery_summary_publication_unknown')}
+                if (collection_recovery_protocol(payload) == 1
+                        and payload.get('crawl_mode') == frozen.get('crawl_mode') == 'creator'):
+                    allowed.add('collection_recovery_creator_delivery_reconciliation_required')
                 if action == 'finish_collection' and row['status'] == 'INTERRUPTED':
                     allowed.add('collection_recovery_platform_verification_required')
             analysis_completion = (action in {"resume_analysis", "backfill_analysis"}
