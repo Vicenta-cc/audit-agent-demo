@@ -128,11 +128,23 @@ class InvestigationWorkspaceSessionResponse(PublicApiModel):
     updated_at: str
 
 
+class UploadedAttachmentResponse(PublicApiModel):
+    id: str
+    filename: str
+    media_type: Literal['image', 'video']
+    content_type: str
+    size: int = Field(gt=0)
+    sha256: str
+    status: Literal['ready']
+    created_at: str
+
+
 class InvestigationMessageResponse(PublicApiModel):
     message_id: str
     turn_id: str = ""
     role: Literal["user", "assistant"]
     content: str
+    attachments: tuple[UploadedAttachmentResponse, ...] = ()
     artifact: InvestigationConversationArtifact | None = None
     sequence: int = Field(ge=1)
     created_at: str

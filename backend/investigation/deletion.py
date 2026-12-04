@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import closing, ExitStack
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 
@@ -61,6 +62,10 @@ class WorkspaceDeletionService:
                 if deleted:
                     if deleted[0] != principal_id:
                         raise HTTPException(404, "会话不存在。")
+                    # A previous request may have committed erasure but failed to
+                    # unlink an attachment. Release the write fence before retrying.
+                    db.commit()
+                    self._cleanup_uploaded_media(workspace_id, principal_id)
                     return
                 session_ids, draft_ids, run_ids, version_ids = set(), set(), set(), set()
                 if historical:
@@ -152,6 +157,7 @@ class WorkspaceDeletionService:
                     "query_result_artifact_id": query_ids,
                 })
                 self._delete(db, "main", "investigation_sessions", "id", session_ids)
+                self._queue_uploaded_media(db, workspace_id, principal_id, session_ids)
                 self._erase_columns(db, "creation", "", {"session_id": session_ids,
                     "draft_id": draft_ids, "run_id": run_ids, "receipt_id": receipt_ids, "edit_id": edit_ids})
                 self._delete(db, "creation", "investigation_runs", "id", run_ids)
@@ -175,6 +181,63 @@ class WorkspaceDeletionService:
                 self._clear_runtime(session_ids, bool(version_ids))
                 db.executemany("INSERT OR IGNORE INTO deleted_report_versions VALUES (?)", ((version_id,) for version_id in version_ids))
                 db.execute("INSERT INTO history.deleted_workspaces(id,principal_id) VALUES (?,?)", (workspace_id, principal_id))
+            # File deletion is deliberately after the business transaction commits.
+            # The durable queue survives a failed unlink or process interruption.
+            self._cleanup_uploaded_media(workspace_id, principal_id)
+
+    @staticmethod
+    def _queue_uploaded_media(db, workspace_id, principal_id, session_ids):
+        if not session_ids or not db.execute(
+            "SELECT 1 FROM creation.sqlite_master WHERE type='table' AND name='uploaded_media'"
+        ).fetchone():
+            return
+        rows = db.execute(
+            f"SELECT id,owner_principal FROM creation.uploaded_media WHERE session_id IN ({','.join('?' for _ in session_ids)})",
+            tuple(session_ids),
+        ).fetchall()
+        if not rows:
+            return
+        if any(row["owner_principal"] != principal_id or not re.fullmatch(r"attachment:[0-9a-f]{32}", row["id"])
+               for row in rows):
+            raise HTTPException(409, "会话附件归属或标识无效，无法删除。")
+        # No session_id column: the generic session erasure must retain this receipt.
+        db.execute("""CREATE TABLE IF NOT EXISTS creation.workspace_attachment_cleanup (
+            workspace_id TEXT NOT NULL,
+            owner_principal TEXT NOT NULL,
+            asset_id TEXT NOT NULL,
+            PRIMARY KEY(workspace_id, owner_principal, asset_id)
+        )""")
+        db.executemany(
+            "INSERT OR IGNORE INTO creation.workspace_attachment_cleanup VALUES (?,?,?)",
+            ((workspace_id, principal_id, row["id"]) for row in rows),
+        )
+
+    def _cleanup_uploaded_media(self, workspace_id, principal_id):
+        with closing(sqlite3.connect(self.creation_store.db_path, timeout=30)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_attachment_cleanup'").fetchone():
+                return
+            rows = db.execute("SELECT asset_id FROM workspace_attachment_cleanup WHERE workspace_id=? AND owner_principal=?",
+                              (workspace_id, principal_id)).fetchall()
+            if not rows:
+                return
+            root = self.creation_store.db_path.parent / "attachments"
+            if root.is_symlink():
+                raise HTTPException(503, "会话已删除，附件目录异常；文件清理尚未完成。")
+            for (asset_id,) in rows:
+                if not re.fullmatch(r"attachment:[0-9a-f]{32}", asset_id):
+                    raise HTTPException(503, "会话已删除，附件标识异常；文件清理尚未完成。")
+                if db.execute("SELECT 1 FROM uploaded_media WHERE id=?", (asset_id,)).fetchone():
+                    raise HTTPException(409, "附件仍有有效归属，不能清理。")
+                # Derive a single private asset filename, never a stored arbitrary
+                # path or a task output directory. Unlink does not follow symlinks.
+                path = root / (asset_id.split(":", 1)[1] + ".media")
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise HTTPException(503, "会话已删除，附件文件清理未完成，请重试删除。") from exc
+                with db:
+                    db.execute("DELETE FROM workspace_attachment_cleanup WHERE workspace_id=? AND owner_principal=? AND asset_id=?",
+                               (workspace_id, principal_id, asset_id))
 
     def _check_drained(self, run):
         # Use the actual injected projector; never open a different default DB.

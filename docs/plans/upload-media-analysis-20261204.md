@@ -1,0 +1,45 @@
+# Batch uploaded media implementation
+
+Baseline: App `026472e` (parent `c8236ed`), Crawler `a8cc731` unchanged.
+Branch: `codex/upload-media-analysis-20261204`. No push, deployment, or running-service switch.
+
+## Product contract
+
+- One uploaded file is one audit subject; mixed images/videos are analyzed independently and summarized together.
+- All bound valid files are processed, without platform 10/30-count or media-scope filtering. The existing >1000 result projection limitation is explicitly deferred.
+- A draft has one source: upload, keyword search, creator, or single post. Switching from uploads to platform collection creates a new investigation through the existing entry point.
+- Unconfirmed upload drafts support add/remove/replace with existing revision and idempotency controls. Confirmed task inputs never change.
+- Reuse the existing conversation Agent, resource tools and adoption rules, configure tool, confirmation, worker, ingestion, media audit, reports, and report Q&A. No parallel workflow or upload-specific Q&A engine.
+- Preserve platform behavior and historical snapshots. Related proven defects may be fixed with explicit rationale and regression coverage; no unrelated refactors or new dependencies.
+- Initial types: JPEG/PNG/WebP and self-contained MP4/MOV. Images: 50 MiB/40 million pixels; video: 1 GiB. Controlled validation: at most two per API process, image 30 seconds, video 300 seconds; no audit model before confirmation.
+- Stable owner/session-scoped asset IDs, integrity hashes, upload idempotency, private reads, durable message references. Equal bytes do not merge distinct uploads.
+- Stage frozen media into the task output directory before audit; report media must survive session-reference changes and restart.
+- Uploaded materials have account/comment information marked not applicable, without relaxing platform account identity checks.
+- Freeze filename/order/status mappings including failed assets in existing report coverage. Existing report Q&A must read stored OCR/ASR/visual/frame content without inventing evidence or re-analyzing.
+
+## Steps and review gates
+
+Every implementation step: targeted tests -> independent code-reviewer + architect -> resolve blockers -> record evidence -> next step. Review findings are implementation tasks, not permission handoffs.
+
+1. [COMPLETE] Uploaded assets, bounded validation, authorized upload/read API, durable attachment messages/recovery. Existing text turns remain valid.
+2. [IN PROGRESS] Upload source contracts, existing draft configuration tool and attachment mutations, resource validation, preview and frozen execution.
+3. [PENDING] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
+4. [PENDING] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
+5. [PENDING] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
+6. [PENDING] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
+
+## Acceptance
+
+Text and attachment-only/mixed turns, refresh and retries; formal/temporary rule adoption unchanged; draft revision races; post-confirm immutability; 31 mixed files processed; same-name and equal-content assets stay distinct; scoped reads; limits/invalid media/cancellation cleanup; restart and partial failures; no-author upload report; playable archived video; failed and successful same-name attachment Q&A; keyword/creator/detail/ordinary/geographic and historical snapshot regressions.
+
+## Evidence ledger
+
+- Initial baseline worktree clean at `026472e`; isolated implementation worktree created. No production or original baseline worktree mutations.
+
+### Step 1 — assets and durable messages
+
+- Implemented owner/session asset identities, isolated bounded decoding, authorized upload/list/Range reads, workspace attachment-only/mixed turns using existing message metadata and Agent, and workspace deletion cleanup.
+- Independent code-reviewer: APPROVE (15 files, zero unresolved findings); independent architect: CLEAR. Review fixes distinguish decoder infrastructure failures (503) from invalid media (422), retain bounded private diagnostics, honor explicit decoder configuration, and recover crashed uploads under cross-process lifecycle locks.
+- Final attachment suites: 45 passed including real MP4. Existing conversation/unified draft: 184 passed; ordinary deletion: 8 passed. Syntax checks and git diff --check passed.
+- Validation gap: one existing historical deletion test cannot initialize because the two gate-frozen historical archive databases are absent locally. No fixture was fabricated or assertion relaxed. Ruff/Pyflakes/Mypy unavailable in the supplied venv.
+- Architecture follow-through for Step 2: use one attachment context path including report collection branches; avoid unbounded repeated historical attachment metadata.

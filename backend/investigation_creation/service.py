@@ -70,6 +70,16 @@ class InvestigationCreationService:
         self.conversation_store = None
 
     @property
+    def attachments(self):
+        """Private uploaded sources, shared by API and isolated turn processes."""
+        from backend.uploaded_media import UploadedMediaStore
+        if not hasattr(self, '_attachments'):
+            self._attachments = UploadedMediaStore(
+                self.store.db_path, self.store.db_path.parent / 'attachments',
+            )
+        return self._attachments
+
+    @property
     def resource_management(self):
         from backend.resource_management.service import ResourceManagementService
         if not hasattr(self, '_resource_management'):

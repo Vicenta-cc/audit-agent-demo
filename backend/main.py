@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .api.investigation import create_investigation_router
+from .api.attachments import create_attachment_router
 from .api.historical_reports import create_historical_report_router
 from .api.investigation_conversation import create_investigation_conversation_router
 from .api.investigation_creation import create_investigation_creation_router
@@ -631,6 +632,9 @@ app.include_router(
         ),
     )
 )
+
+
+app.include_router(create_attachment_router(investigation_creation_conversation_service, principal_provider))
 
 
 def _looks_like_audio_url(url: str) -> bool:
