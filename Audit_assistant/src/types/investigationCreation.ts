@@ -4,7 +4,26 @@ import type {
 } from "./investigations";
 
 export type InvestigationPlatform = "xhs" | "dy" | "ks" | "wb";
-export type InvestigationCreationPlatform = InvestigationPlatform;
+export type InvestigationCreationPlatform = InvestigationPlatform | "local";
+
+export interface UploadedMediaAsset {
+  id: string;
+  filename: string;
+  media_type: "image" | "video";
+  content_type: string;
+  size: number;
+  sha256: string;
+}
+
+export interface UploadedAttachment extends UploadedMediaAsset {
+  status: "ready";
+  created_at: string;
+}
+
+export interface UploadManifest {
+  session_id: string;
+  assets: UploadedMediaAsset[];
+}
 export type InvestigationRunStatus =
   | "QUEUED"
   | "RUNNING"
@@ -66,7 +85,7 @@ export interface TemporaryRuleSetJudgement {
 export interface InvestigationDraftSuggestion {
   title: string;
   objective: string;
-  mode: "search" | "creator" | "detail";
+  mode: "search" | "creator" | "detail" | "upload";
   post_url?: string;
   creator_url: string;
   platform_options: InvestigationPlatformOption[];
@@ -143,7 +162,7 @@ export interface InvestigationDraftConfiguration {
   relevance_scope_state?: RelevanceScopeState;
   task_parameters?: InvestigationTaskParameters;
   schema_version: "investigation-draft-config-v4";
-  platform: InvestigationPlatform;
+  platform: InvestigationCreationPlatform;
   investigation:
     | {
         mode: "search";
@@ -162,7 +181,8 @@ export interface InvestigationDraftConfiguration {
             };
       }
     | { mode: "creator"; creator_url: string }
-    | { mode: "detail"; post_url: string };
+    | { mode: "detail"; post_url: string }
+    | { mode: "upload"; upload_manifest: UploadManifest };
   judgement: TemporaryRuleSetJudgement | {
     strategy: "existing_ruleset";
     ruleset_revision_id: string;
@@ -185,11 +205,12 @@ export interface PublicInvestigationDraft {
 }
 
 export interface ConfirmationPreview {
+  upload_manifest?: UploadManifest;
   geographic_strategy?: string;
   geographic_max_rounds?: number;
   relevance_scope?: RelevanceScope | null;
   relevance_scope_state?: RelevanceScopeState;
-  max_post_limit?: number;
+  max_post_limit?: number | null;
   task_settings_revision?: number;
   requested_parameters?: InvestigationTaskParameters;
   effective_parameters?: InvestigationTaskParameters;
@@ -198,9 +219,9 @@ export interface ConfirmationPreview {
   draft_revision: number;
   title: string;
   objective: string;
-  mode: "search" | "creator" | "detail";
+  mode: "search" | "creator" | "detail" | "upload";
   post_url?: string;
-  platform: InvestigationPlatform;
+  platform: InvestigationCreationPlatform;
   resolved_search_terms: string[];
   unused_search_terms?: string[];
   search_terms_notice?: string;
@@ -342,6 +363,7 @@ export interface InvestigationWorkspaceSession {
 }
 
 export interface InvestigationWorkspaceMessage {
+  attachments?: UploadedAttachment[];
   message_id: string;
   turn_id: string;
   role: "user" | "assistant";

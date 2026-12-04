@@ -25,8 +25,8 @@ Every implementation step: targeted tests -> independent code-reviewer + archite
 2. [COMPLETE] Upload source contracts, existing draft configuration tool and attachment mutations, resource validation, preview and frozen execution.
 3. [COMPLETE] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
 4. [COMPLETE] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
-5. [IN PROGRESS] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
-6. [PENDING] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
+5. [COMPLETE] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
+6. [IN PROGRESS] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
 
 ## Acceptance
 
@@ -64,3 +64,9 @@ Text and attachment-only/mixed turns, refresh and retries; formal/temporary rule
 - Independent code-reviewer APPROVE (25 Python files, zero unresolved findings); architect CLEAR. Review fixes preserve real pipeline chunk fields, propagate N/A through account comparisons and presentation re-projection, and remove the obsolete three-page directory ceiling without changing platform admission caps.
 - Upload/report regression: 169 passed. Account/content supplemental run: 56 passed. Final paging test passed including batch defaults/limit100. Final presentation tests: 12 passed, 13 skipped because historical report database environment paths are not configured. Independent final upload/unified graph rerun: 93 passed. Syntax and diff checks passed.
 - Actual PNG/MP4 archive and HTTP Range tests pass after original upload deletion. Live audit providers remain mocked. Broader old suites retain known WAL fixture failures and one fixture missing snapshot.statistics; representative baseline reproduction confirmed, no assertions relaxed.
+
+### Step 5 — existing frontend composer and cards
+
+- Added bounded concurrent attachment upload/retry/cancel, per-session pending files, attachment-only/mixed sends through existing turn API, saved message previews and full ordered draft manifests. Existing rule/configure/confirm/report flows remain shared. Unsent browser files require re-selection after refresh; sent attachments recover from workspace history.
+- Independent code-reviewer APPROVE (20 files, zero unresolved findings) and architect CLEAR. Fixed stale preview confirmation, exact upload revision locking, deletion during pending sends, and preserved non-upload historical snapshot confirmation semantics.
+- Browser regression: 86 passed after race fixes; latest recovery compatibility slice: 10 passed. Independent final upload browser run: 23 passed. Typecheck, build and diff checks passed. Narrow 390px/31-file layout verified. One existing source-string test excluded after baseline reproduction; live full chain remains Step 6.

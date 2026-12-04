@@ -1,8 +1,9 @@
 import { safeDouyinProfileUrl } from "./focusUsers";
-import { apiRequest, withQuery } from "./apiClient";
+import { API_BASE, apiRequest, withQuery } from "./apiClient";
 import { waitForTurn, type InvestigationTurnWaitOptions } from "./investigations";
 import type { InvestigationRiskSummary } from "../types/investigation";
 import type {
+  UploadedAttachment,
   ConfirmationPreview,
   InvestigationDraftConfiguration,
   InvestigationRunProjection,
@@ -105,7 +106,7 @@ export function getInvestigationWorkspaceState(workspaceSessionId: string) {
 
 export function sendInvestigationCreationTurn(
   workspaceSessionId: string,
-  request: { clientMessageId: string; content: string }
+  request: { clientMessageId: string; content: string; attachmentIds?: string[] }
 ) {
   return apiRequest<InvestigationTurnAcceptedResponse>(
     `/api/investigation-workspaces/${encodeURIComponent(workspaceSessionId)}/turns`,
@@ -113,10 +114,27 @@ export function sendInvestigationCreationTurn(
       method: "POST",
       body: JSON.stringify({
         client_message_id: request.clientMessageId,
-        content: request.content
+        content: request.content,
+        ...(request.attachmentIds?.length ? { attachment_ids: request.attachmentIds } : {})
       })
     }
   );
+}
+
+export async function uploadInvestigationAttachment(
+  workspaceSessionId: string, file: File, idempotencyKey: string, signal?: AbortSignal
+): Promise<UploadedAttachment> {
+  const body = new FormData();
+  body.append("file", file);
+  const result = await apiRequest<{ attachment: UploadedAttachment }>(
+    `/api/investigation-workspaces/${encodeURIComponent(workspaceSessionId)}/attachments`,
+    { method: "POST", body, headers: { "Idempotency-Key": idempotencyKey }, signal }
+  );
+  return result.attachment;
+}
+
+export function investigationAttachmentUrl(workspaceSessionId: string, attachmentId: string) {
+  return `${API_BASE()}/api/investigation-workspaces/${encodeURIComponent(workspaceSessionId)}/attachments/${encodeURIComponent(attachmentId)}`;
 }
 
 export function waitForInvestigationCreationTurn(

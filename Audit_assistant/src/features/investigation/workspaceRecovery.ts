@@ -41,6 +41,7 @@ function publicMessage(
   if (artifact?.presentation_stage === "suggestion" && artifact.suggestion) {
     const suggestion = artifact.suggestion;
     return {
+      attachments: message.attachments,
       occurredAt: message.created_at,
       id: message.message_id,
       sender: message.role,
@@ -50,13 +51,13 @@ function publicMessage(
       type: "task_proposal",
       proposalData: {
         taskName: suggestion.title,
-        taskType: suggestion.mode === "detail" ? "单条视频调查" : "平台话题采集",
+        taskType: suggestion.mode === "upload" ? "上传素材审核" : suggestion.mode === "detail" ? "单条视频调查" : "平台话题采集",
         subject: suggestion.objective,
         matchedRuleSet: suggestion.temporary_ruleset ? `本次使用临时规则：${suggestion.temporary_ruleset.content.name}` : suggestion.ruleset_revision?.name || "尚未绑定审核规则",
         ruleSetDescription: suggestion.ruleset_revision
           ? `已选择发布版本 v${suggestion.ruleset_revision.version}，包含 ${suggestion.ruleset_revision.enabled_rule_count} 条启用规则。`
           : suggestion.temporary_ruleset ? "本次使用临时规则，仅对当前调查生效。" : "等待选择已发布的研判规则。",
-        platformsSelected: [suggestion.selected_platform],
+        platformsSelected: suggestion.selected_platform === "local" ? [] : [suggestion.selected_platform],
         platformsConfirmed: confirmationVisible,
         interactionMode: "platform-selection"
       }
@@ -64,6 +65,7 @@ function publicMessage(
   }
   if (artifact?.presentation_stage === "confirmation") {
     return {
+      attachments: message.attachments,
       occurredAt: message.created_at,
       id: message.message_id,
       sender: message.role,
@@ -74,6 +76,7 @@ function publicMessage(
     };
   }
   return {
+    attachments: message.attachments,
     occurredAt: message.created_at,
     id: message.message_id,
     sender: message.role,
@@ -93,10 +96,11 @@ function taskDraftFromArtifact(artifact: InvestigationDraftArtifact): TaskDraft 
     taskName: artifact.draft.title,
     mode: preview.mode,
     ...(preview.mode === "detail" ? { postUrl: preview.post_url } : {}),
-    taskType: preview.mode === "detail" ? "单条视频调查" : preview.mode === "creator" ? "博主主页采集" : "平台话题采集",
+    taskType: preview.mode === "upload" ? "上传素材审核" : preview.mode === "detail" ? "单条视频调查" : preview.mode === "creator" ? "博主主页采集" : "平台话题采集",
     subject: artifact.draft.objective,
-    platforms: [(suggestion?.selected_platform || preview.platform) as PlatformCode],
-    keywords: preview.mode === "detail" ? [] : suggestion?.search_terms || preview.resolved_search_terms,
+    platforms: preview.mode === "upload" ? [] : [(suggestion?.selected_platform || preview.platform) as PlatformCode],
+    ...(preview.mode === "upload" ? { uploadManifest: preview.upload_manifest || (artifact.draft.configuration.investigation.mode === "upload" ? artifact.draft.configuration.investigation.upload_manifest : undefined) } : {}),
+    keywords: preview.mode === "detail" || preview.mode === "upload" ? [] : suggestion?.search_terms || preview.resolved_search_terms,
     matchedRuleSet: suggestion?.ruleset_revision?.name
       || preview.ruleset_revision?.name
       || (preview.temporary_ruleset ? `本次使用临时规则：${preview.temporary_ruleset.content.name}` : "")
@@ -221,13 +225,14 @@ export function restoreInvestigationWorkspace(
   creationMessages.forEach((message, index) => {
     const source = state.messages[index].artifact;
     if (source?.artifact_type !== "investigation_draft") return;
-    const confirmed = runs.some((item) => item.draft_id === source.draft_id);
-    if (confirmed || source.draft_id !== artifact?.draft_id) {
+    const confirmed = runs.some((item) => item.draft_id === source.draft_id
+      && (source.confirmation_preview.mode !== "upload" || item.draft_revision === source.draft_revision));
+    if (confirmed || source.draft_id !== artifact?.draft_id || source.confirmation_preview.mode === "upload") {
       message.draftData = { ...taskDraftFromArtifact(source), confirmed,
         status: confirmed ? "已创建" : "配置中" };
       message.confirmationPreview = source.confirmation_preview;
       message.draftArtifact = source;
-      if (message.proposalData) message.proposalData.platformsConfirmed = true;
+      if (message.proposalData && (confirmed || source.draft_id !== artifact?.draft_id)) message.proposalData.platformsConfirmed = true;
     }
   });
   const messages = restoreActivityTimelines(

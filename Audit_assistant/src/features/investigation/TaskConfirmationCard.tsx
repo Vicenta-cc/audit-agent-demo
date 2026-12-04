@@ -15,6 +15,7 @@ interface TaskConfirmationCardProps {
   preview?: ConfirmationPreview;
   onOpenKeywordEditor?: () => void;
   isConfirming?: boolean;
+  isReadOnly?: boolean;
   onSaveRelevanceScope?: (targetText: string, operationId: string, clarificationTargetText?: string) => Promise<void>;
   relevanceScopeDisabled?: boolean;
   error?: string;
@@ -27,6 +28,7 @@ export function TaskConfirmationCard({
   preview,
   onOpenKeywordEditor,
   isConfirming = false,
+  isReadOnly = false,
   onSaveRelevanceScope,
   relevanceScopeDisabled,
   error = ""
@@ -43,12 +45,12 @@ export function TaskConfirmationCard({
         <span className="task-final-ready-state">等待确认</span>
       </div>
 
-      <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} />
+      {view.mode !== "upload" ? <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} /> : null}
 
       <div className="task-final-fields">
         <div className="task-final-field">
-          <span>采集平台</span>
-          <strong>{view.platform}</strong>
+          <span>{view.upload ? "素材来源" : "采集平台"}</span>
+          <strong>{view.upload ? "上传文件" : view.platform}</strong>
         </div>
         {preview ? (
           <div className="task-final-field">
@@ -56,7 +58,11 @@ export function TaskConfirmationCard({
             <strong>{view.objective}</strong>
           </div>
         ) : null}
-        <div className="task-final-field">
+        {view.upload ? <div className="task-final-field">
+          <span>上传文件（{view.upload.count} 个）</span>
+          <ol>{view.upload.files.map(file => <li key={file.id}>{file.filename} · {file.mediaType}</li>)}</ol>
+          <p>全部文件逐一审核；账号、评论和地域筛选不适用。{!isReadOnly ? "确认前可在对话中添加、移除或替换附件。" : "此为历史配置快照。"}</p>
+        </div> : <div className="task-final-field">
           <span>{view.mode === "detail" ? "目标作品 URL" : view.mode === "creator" ? "创作者主页" : "最终搜索词"}</span>
           <div className="task-final-term-summary">
             <strong style={view.mode === "detail" ? { overflowWrap: "anywhere", minWidth: 0 } : undefined}>{view.mode === "detail" && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(view.termsOrCreator || "")
@@ -68,7 +74,7 @@ export function TaskConfirmationCard({
               </button>
             ) : null}
           </div>
-        </div>
+        </div>}
         {view.searchTermsNotice ? (
           <div className="task-final-field">
             <span>搜索词上限</span>
@@ -83,7 +89,7 @@ export function TaskConfirmationCard({
                 {view.ruleSet}
               </strong>
             </div>
-            <div className="task-final-field">
+            {!view.upload ? <><div className="task-final-field">
               <span>{view.mode === "detail" ? "调查范围" : "召回方式"}</span>
               <strong>
                 {view.recallStrategy}
@@ -98,7 +104,7 @@ export function TaskConfirmationCard({
                 <span>采集范围</span>
                 <strong>{view.mode === "detail" ? "仅指定作品 1 条" : `${preview.mode === "creator" ? "本任务最多" : "每词最多"} ${preview.max_posts_per_keyword} 条`}；每帖最多 {preview.max_comments_per_post} 条评论；{preview.get_sub_comment ? "含楼中楼" : "仅一级评论"}</strong>
               </div>
-            ) : null}
+            ) : null}</> : null}
           </>
         ) : null}
       </div>
@@ -110,7 +116,7 @@ export function TaskConfirmationCard({
           : "本次仅审核正文和实收评论，视频画面与声音不采集、不审核。"}
       </p> : null}
 
-      {preview?.effective_parameters ? <p aria-label="本次使用的统一设置">
+      {view.mode !== "upload" && preview?.effective_parameters ? <p aria-label="本次使用的统一设置">
         本次使用统一采集与分析设置：{preview.effective_parameters.max_items_per_minute} 条/分钟；
         实际采集内容全部自动审核。
         如需修改，请到左侧业务入口“采集与分析设置”；启动后本任务参数保持不变。
@@ -142,7 +148,7 @@ export function TaskConfirmationCard({
           type="button"
           className="mt-button mt-button-primary"
           onClick={onStartExecution}
-          disabled={!view.canConfirm || isConfirming}
+          disabled={isReadOnly || !view.canConfirm || isConfirming}
         >
           <Play size={14} aria-hidden="true" />
           {isConfirming ? "确认中" : "确认并开始调查"}

@@ -7,6 +7,7 @@ import { GeneratedRulesMessage } from "./GeneratedRulesMessage";
 import type { ConfirmationPreview } from "../../types/investigationCreation";
 import {
   buildRelevanceScopeView,
+  buildUploadManifestView,
   formatConfirmationBlockerMessage,
   formatCreationErrorMessage
 } from "./confirmationView";
@@ -73,13 +74,14 @@ export function TaskSuggestionCard({
   const [isKeywordsOverflowing, setIsKeywordsOverflowing] = useState(false);
   const keywordsRef = useRef<HTMLParagraphElement>(null);
   const mode = preview?.mode || draft.mode || "search";
+  const upload = mode === "upload" ? buildUploadManifestView(preview?.upload_manifest || draft.uploadManifest) : null;
   const postUrl = preview?.post_url || draft.postUrl;
   const postTarget = postUrl && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(postUrl)
     ? <a href={postUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{postUrl}</a>
     : postUrl || "目标作品未加载";
   const keywordsText = draft.keywords.join("、");
   const blockerLink = buildSuggestionBlockerLink(preview);
-  const relevanceScope = buildRelevanceScopeView(preview);
+  const relevanceScope = upload ? null : buildRelevanceScopeView(preview);
   const hasGeographicState = preview?.relevance_scope_state?.status === "resolved"
     || preview?.relevance_scope_state?.status === "pending";
   const hasPreviewBlocker = relevanceScope?.pending || preview?.blockers.some((blocker) => (
@@ -171,6 +173,7 @@ export function TaskSuggestionCard({
           <span className={`task-suggestion-status${isReadOnly ? " is-ready" : ""}`}>
             {isReadOnly
               ? "已生成配置"
+              : mode === "upload" ? "待核对文件"
               : mode === "detail"
                 ? "待核对作品"
                 : mode === "creator"
@@ -180,7 +183,12 @@ export function TaskSuggestionCard({
         </div>
 
         <div className="task-suggestion-sections">
-          <section className="task-suggestion-section">
+          {upload ? <section className="task-suggestion-section">
+            <span className="task-suggestion-label">上传文件（{upload.count} 个）</span>
+            <ol>{upload.files.map(file => <li key={file.id}>{file.filename} · {file.mediaType}</li>)}</ol>
+            <p>调查目标：{preview?.objective || draft.subject}</p>
+            <p>全部文件逐一审核；账号、评论和地域筛选不适用。</p>
+          </section> : <section className="task-suggestion-section">
             <div className="task-suggestion-label-row">
               <span className="task-suggestion-label">
                 {mode === "detail" ? "目标作品 URL" : mode === "creator" ? "博主主页 URL" : "本次实际搜索词"}
@@ -221,9 +229,9 @@ export function TaskSuggestionCard({
                 </button>
               ) : null}
             </div>
-          </section>
+          </section>}
 
-          {!relevanceScope?.pending ? <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} /> : null}
+          {!upload && !relevanceScope?.pending ? <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} /> : null}
 
           <section className="task-suggestion-section task-suggestion-plan-section">
             <div className="task-suggestion-label">推荐审核规则</div>
@@ -254,7 +262,7 @@ export function TaskSuggestionCard({
             </div>
           </section>
 
-          <section className="task-suggestion-section">
+          {!upload ? <section className="task-suggestion-section">
             <div className="task-suggestion-label">采集平台</div>
             <div className="task-suggestion-field-body task-suggestion-platforms" aria-label="采集平台单选">
               {displayPlatformOptions.map((platform) => {
@@ -275,7 +283,7 @@ export function TaskSuggestionCard({
                 );
               })}
             </div>
-          </section>
+          </section> : null}
         </div>
 
         {preview?.blockers.length ? (
@@ -305,7 +313,7 @@ export function TaskSuggestionCard({
           <button
             type="button"
             className="mt-button mt-button-primary"
-            disabled={isReadOnly || draft.platforms.length === 0 || Boolean(hasPreviewBlocker)}
+            disabled={isReadOnly || (!upload && draft.platforms.length === 0) || Boolean(hasPreviewBlocker)}
             onClick={onGenerateConfig}
           >
             生成任务配置

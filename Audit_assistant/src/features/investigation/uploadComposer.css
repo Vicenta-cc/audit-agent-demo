@@ -1,0 +1,18 @@
+.inv-upload-list { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
+.inv-upload-item { display: flex; align-items: center; gap: 8px; border: 1px solid #dbe2ea; border-radius: 8px; padding: 8px; font-size: 12px; max-width: 100%; background: #f8fafc; color: #334155; }
+.inv-upload-item > span { overflow-wrap: anywhere; }
+.inv-upload-item small { display: block; color: #64748b; }
+.inv-upload-item.is-failed small { color: #b91c1c; }
+.inv-upload-item button, .inv-attach-btn { border: 0; background: transparent; cursor: pointer; color: #475569; }
+.inv-upload-item button:disabled, .inv-attach-btn:disabled { opacity: .4; cursor: default; }
+.inv-message-attachment { display: flex; flex-direction: column; gap: 4px; max-width: 240px; color: inherit; }
+.inv-message-attachment img, .inv-message-attachment video { max-width: 100%; max-height: 180px; border-radius: 6px; object-fit: contain; }
+.inv-upload-hint { color: #64748b; font-size: 12px; margin: 4px 0; }
+
+.inv-composer-content { display: flex; flex-direction: column; width: 100%; max-width: 900px; min-width: 0; gap: 4px; }
+.inv-composer-content > .inv-upload-list { max-height: 128px; overflow-y: auto; flex-shrink: 0; }
+.inv-composer-content > p { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.inv-composer-content .inv-input-box-container { box-sizing: border-box; }
+.inv-message-attachment a { color: inherit; text-decoration: underline; overflow-wrap: anywhere; }
+.inv-upload-item button { flex-shrink: 0; }
+@media (max-width: 600px) { .inv-composer-content > .inv-upload-list { max-height: 104px; } }
