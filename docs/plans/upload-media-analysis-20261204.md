@@ -26,7 +26,7 @@ Every implementation step: targeted tests -> independent code-reviewer + archite
 3. [COMPLETE] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
 4. [COMPLETE] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
 5. [COMPLETE] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
-6. [IN PROGRESS] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
+6. [COMPLETE] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
 
 ## Acceptance
 
@@ -70,3 +70,13 @@ Text and attachment-only/mixed turns, refresh and retries; formal/temporary rule
 - Added bounded concurrent attachment upload/retry/cancel, per-session pending files, attachment-only/mixed sends through existing turn API, saved message previews and full ordered draft manifests. Existing rule/configure/confirm/report flows remain shared. Unsent browser files require re-selection after refresh; sent attachments recover from workspace history.
 - Independent code-reviewer APPROVE (20 files, zero unresolved findings) and architect CLEAR. Fixed stale preview confirmation, exact upload revision locking, deletion during pending sends, and preserved non-upload historical snapshot confirmation semantics.
 - Browser regression: 86 passed after race fixes; latest recovery compatibility slice: 10 passed. Independent final upload browser run: 23 passed. Typecheck, build and diff checks passed. Narrow 390px/31-file layout verified. One existing source-string test excluded after baseline reproduction; live full chain remains Step 6.
+
+### Step 6 — integrated acceptance and final regression
+
+- Added backend integration with 31 actual PNG/MP4 uploads through sent attachment references, frozen drafts, actual Worker/adapter/Pipeline, persisted results, unified report publication, ProductSession creation and existing report Q&A. Both full success and one missing source pass; same-name/equal-byte files remain distinct, source deletion preserves archives, item 31 is reachable and stored OCR/ASR/frame content is readable.
+- Fresh final attachment backend suite: 150 passed (40.44s). Frontend upload plus existing creation/admission/routes/structured-report suite: 94 passed (16.2s), excluding the documented baseline source-string assertion. Fresh frontend build/typecheck and git diff --check passed. Independent review lanes each reproduced both integrated cases.
+- Validation boundary: the integrated backend test uses direct service calls, stubs provider readiness and the media-analysis entry point, and therefore does not prove live providers or actual auditor orchestration/fusion. Prior HTTP and browser tests cover those separate entry boundaries; no continuous live browser-to-provider acceptance was performed. No services switched, production data used, push or deployment performed.
+- Final independent code-reviewer APPROVE (zero findings); architect CLEAR. Each independently reproduced the two integrated cases. No production changes were needed in Step 6.
+- Existing-mode broad run: 546 passed and 1 skipped before stopping to diagnose 20 failures/13 setup errors. Of these, 31 are historical geographic experiment manifest checks: baseline `026472e` and current `scope_search_plan.py` have the same SHA256 (`ccdd155…`), while the pinned experiment expects `6931b64…`. The remaining two macOS temporary-directory failures passed when parent/subprocess used consistent `TMPDIR=/tmp` and explicit `--basetemp`. No historical manifest or assertion was changed.
+- Separate remaining resource/draft/worker/platform regression: 740 passed, 12 failed (139.27s). All 12 exact failing node IDs were rerun against a pristine `git archive 026472e` and failed identically (3.10s): crawler-auth fixtures, a removed VerifyThenSuccessCrawler test import, and a fake result store missing risk_summaries_for_jobs. These are baseline validation gaps, not claimed passes. The full repository suite was not completed.
+- Final artifacts: `/tmp/upload-final-all.txt`, `/tmp/upload-final-browser.txt`, `/tmp/upload-final-build.txt`, `/tmp/upload-final-regression.txt`, `/tmp/upload-final-regression-remaining.txt`, `/tmp/upload-final-baseline-failures.txt`. All six implementation/review gates complete; local-only delivery.
