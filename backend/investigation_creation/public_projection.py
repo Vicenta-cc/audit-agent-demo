@@ -80,7 +80,7 @@ class PublicInvestigationRunProjection(StrictModel):
 class InvestigationDraftSuggestion(StrictModel):
     title: str
     objective: str
-    mode: Literal["search", "creator", "detail"]
+    mode: Literal["search", "creator", "detail", "upload"]
     creator_url: str = ""
     post_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     platform_options: list[PlatformOption]

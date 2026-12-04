@@ -60,12 +60,14 @@ class Platform(str, Enum):
     DOUYIN = "dy"
     KUAISHOU = "ks"
     WEIBO = "wb"
+    LOCAL = "local"
 
 
 class CrawlMode(str, Enum):
     SEARCH = "search"
     CREATOR = "creator"
     DETAIL = "detail"
+    UPLOAD = "upload"
 
 
 class KeywordSource(str, Enum):
@@ -223,8 +225,39 @@ class DetailInvestigationMode(StrictModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class UploadedMediaAsset(StrictModel):
+    id: StrictStr = Field(pattern=r"^attachment:[0-9a-f]{32}$")
+    filename: StrictStr = Field(min_length=1, max_length=255)
+    media_type: Literal["image", "video"]
+    content_type: Literal["image/jpeg", "image/png", "image/webp", "video/mp4", "video/quicktime"]
+    size: StrictInt = Field(gt=0)
+    sha256: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_media_type(self):
+        if not self.content_type.startswith(self.media_type + "/"):
+            raise ValueError("attachment media type differs from content type")
+        return self
+
+
+class UploadManifest(StrictModel):
+    session_id: StrictStr = Field(min_length=1)
+    assets: list[UploadedMediaAsset] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        if len({asset.id for asset in self.assets}) != len(self.assets):
+            raise ValueError("attachment identities must be unique")
+        return self
+
+
+class UploadInvestigationMode(StrictModel):
+    mode: Literal["upload"]
+    upload_manifest: UploadManifest
+
+
 InvestigationMode = Annotated[
-    SearchInvestigationMode | CreatorInvestigationMode | DetailInvestigationMode,
+    SearchInvestigationMode | CreatorInvestigationMode | DetailInvestigationMode | UploadInvestigationMode,
     Field(discriminator="mode"),
 ]
 
@@ -348,6 +381,15 @@ class InvestigationDraftConfiguration(StrictModel):
     relevance_scope: RelevanceScope | None = None
     relevance_scope_state: RelevanceScopeState | None = None
 
+    @model_validator(mode="after")
+    def validate_upload_source(self):
+        upload = self.investigation.mode == "upload"
+        if upload != (self.platform == Platform.LOCAL):
+            raise ValueError("uploaded sources require platform=local; local requires uploaded sources")
+        if upload and (self.relevance_scope is not None or self.relevance_scope_state is not None):
+            raise ValueError("uploaded sources do not support geographic collection filtering")
+        return self
+
     @model_serializer(mode="wrap")
     def serialize_configuration(self, handler):
         payload = handler(self)
@@ -385,6 +427,7 @@ class InvestigationDraftConfiguration(StrictModel):
         return value
 
 class CollectionConfiguration(StrictModel):
+    upload_manifest: UploadManifest | None = Field(default=None, exclude_if=lambda value: value is None)
     crawl_mode: CrawlMode = CrawlMode.SEARCH
     keyword_source: KeywordSource = KeywordSource.KEYWORD
     search_sort: Literal["general", "most_liked", "latest"] = "general"
@@ -394,10 +437,10 @@ class CollectionConfiguration(StrictModel):
     display_name: StrictStr = ""
     start_page: StrictInt = Field(default=1, ge=1)
     max_notes: StrictInt = Field(
-        default=5, ge=1, le=MAX_SUPPORTED_INVESTIGATION_POSTS
+        default=5, ge=1
     )
     max_total_notes: StrictInt = Field(
-        default=5, ge=1, le=MAX_SUPPORTED_INVESTIGATION_POSTS
+        default=5, ge=1
     )
     max_comments: StrictInt = Field(default=300, ge=0, le=1000)
     max_concurrency: StrictInt = Field(default=1, ge=1, le=3)
@@ -440,6 +483,20 @@ class CollectionConfiguration(StrictModel):
 
     @model_validator(mode="after")
     def validate_mode(self) -> "CollectionConfiguration":
+        if self.crawl_mode == CrawlMode.UPLOAD:
+            if self.upload_manifest is None or self.run_crawler or self.source_output_id is not None:
+                raise ValueError("upload collection requires a manifest without crawler or output reuse")
+            if (self.keywords or self.creator_url or self.post_url is not None or self.crawler_account_id
+                    or self.collect_comments or self.get_sub_comment or self.max_comments
+                    or not self.collect_media or self.keyword_source != KeywordSource.KEYWORD):
+                raise ValueError("upload collection cannot contain platform collection inputs")
+            if self.max_notes != len(self.upload_manifest.assets) or self.max_total_notes != self.max_notes:
+                raise ValueError("upload collection count must match all manifest assets")
+            return self
+        if self.upload_manifest is not None:
+            raise ValueError("upload manifest is only allowed in upload mode")
+        if max(self.max_notes, self.max_total_notes) > MAX_SUPPORTED_INVESTIGATION_POSTS:
+            raise ValueError("platform collection count exceeds the supported limit")
         if not self.run_crawler and not self.source_output_id:
             raise ValueError(
                 "source_output_id is required when run_crawler is false"
@@ -513,6 +570,8 @@ class InvestigationConfiguration(StrictModel):
 
     @model_validator(mode="after")
     def validate_creator_scope(self) -> "InvestigationConfiguration":
+        if (self.collection.crawl_mode == CrawlMode.UPLOAD) != (self.platform == Platform.LOCAL):
+            raise ValueError("upload collection requires platform=local")
         if self.collection.crawl_mode == CrawlMode.DETAIL and self.platform != Platform.DOUYIN:
             raise ValueError("detail mode requires platform=dy")
         if self.collection.crawl_mode == CrawlMode.CREATOR:
@@ -658,7 +717,7 @@ class AuthoritativeDraftResolution(StrictModel):
 
 class QueryInvestigationOptions(StrictModel):
     domain_hint: StrictStr = Field(default="", max_length=200)
-    mode: Literal["search", "creator", "detail"] = "search"
+    mode: Literal["search", "creator", "detail", "upload"] = "search"
     platform: Platform | None = None
     ruleset_revision_ids: list[StrictStr] = Field(default_factory=list, max_length=20)
     lexicon_ids: list[StrictStr] = Field(default_factory=list, max_length=20)
@@ -736,6 +795,7 @@ class CrawlerAccountConfirmedState(StrictModel):
 
 
 class ConfirmationPreview(StrictModel):
+    upload_manifest: UploadManifest | None = Field(default=None, exclude_if=lambda value: value is None)
     geographic_strategy: Literal["geographic-mention-v1"] | None = None
     geographic_max_rounds: StrictInt | None = Field(default=None, ge=1, le=3)
     relevance_scope: RelevanceScope | None = None
@@ -750,7 +810,7 @@ class ConfirmationPreview(StrictModel):
                 payload.pop(key, None)
         return payload
 
-    max_post_limit: StrictInt = Field(
+    max_post_limit: StrictInt | None = Field(
         default=MAX_SUPPORTED_INVESTIGATION_POSTS,
         ge=1,
         le=MAX_SUPPORTED_INVESTIGATION_POSTS,
@@ -763,7 +823,7 @@ class ConfirmationPreview(StrictModel):
     draft_revision: StrictInt = Field(ge=1)
     title: StrictStr
     objective: StrictStr
-    mode: Literal["search", "creator", "detail"]
+    mode: Literal["search", "creator", "detail", "upload"]
     platform: Platform
     resolved_search_terms: list[StrictStr] = Field(default_factory=list)
     # Terms beyond the per-task cap, in original order; never searched.
@@ -776,12 +836,24 @@ class ConfirmationPreview(StrictModel):
     temporary_ruleset: TemporaryRuleSetJudgement | None = None
     max_notes: StrictInt = Field(default=1, ge=0)
     max_posts_per_keyword: StrictInt = Field(
-        default=1, ge=1, le=MAX_SUPPORTED_INVESTIGATION_POSTS
+        default=1, ge=1
     )
     max_comments_per_post: StrictInt = Field(default=300, ge=0, le=1000)
     get_sub_comment: StrictBool = False
     blockers: list[InvestigationBlocker] = Field(default_factory=list)
     can_confirm: StrictBool
+
+
+    @model_validator(mode="after")
+    def validate_source_preview(self):
+        if self.mode == "upload":
+            if self.platform != Platform.LOCAL or self.upload_manifest is None:
+                raise ValueError("upload preview requires a local manifest")
+            if self.max_notes != len(self.upload_manifest.assets) or self.estimated_max_contents != self.max_notes:
+                raise ValueError("upload preview must show every file")
+        elif self.upload_manifest is not None or self.max_posts_per_keyword > MAX_SUPPORTED_INVESTIGATION_POSTS:
+            raise ValueError("invalid platform preview count or uploaded manifest")
+        return self
 
 
 class InvestigationDraftView(StrictModel):
@@ -801,6 +873,7 @@ class AuditConfigRevisionSnapshot(StrictModel):
 
 
 class ResolvedExecutionConfiguration(StrictModel):
+    upload_manifest: UploadManifest | None = Field(default=None, exclude_if=lambda value: value is None)
     post_url: StrictStr | None = None
     geographic_plan: dict[str, Any] | None = None
     # Absent on historical snapshots; omit absent fields from canonical hashes.
@@ -808,7 +881,7 @@ class ResolvedExecutionConfiguration(StrictModel):
     collect_comments: StrictBool | None = None
     collect_media: StrictBool | None = None
     max_total_notes: StrictInt | None = Field(
-        default=None, ge=1, le=MAX_SUPPORTED_INVESTIGATION_POSTS
+        default=None, ge=1
     )
     search_sort: Literal["general", "most_liked", "latest"] | None = None
 
@@ -843,7 +916,7 @@ class ResolvedExecutionConfiguration(StrictModel):
     creator_url: StrictStr = ""
     creator_id: StrictStr = ""
     start_page: StrictInt = Field(ge=1)
-    max_notes: StrictInt = Field(ge=1, le=MAX_SUPPORTED_INVESTIGATION_POSTS)
+    max_notes: StrictInt = Field(ge=1)
     max_comments: StrictInt = Field(ge=0, le=1000)
     max_concurrency: StrictInt = Field(ge=1, le=3)
     max_items_per_minute: StrictInt = Field(ge=1, le=5)
@@ -861,6 +934,24 @@ class ResolvedExecutionConfiguration(StrictModel):
 
     @model_validator(mode="after")
     def validate_execution_mode(self) -> "ResolvedExecutionConfiguration":
+        if self.crawl_mode == CrawlMode.UPLOAD:
+            if self.platform != Platform.LOCAL or self.upload_manifest is None:
+                raise ValueError("upload execution requires a local manifest")
+            if (self.run_crawler or self.source_output_id is not None or self.crawler_account_id
+                    or self.crawler_account_display_name or self.crawler_account_confirmed_state is not None
+                    or self.collect_comments is not False or self.get_sub_comment or self.max_comments
+                    or self.collect_media is not True or self.keyword or self.lexicon_keywords
+                    or self.lexicon_category or self.library_ids or self.creator_url or self.creator_id
+                    or self.post_url is not None or self.geographic_plan is not None
+                    or self.keyword_source != KeywordSource.KEYWORD):
+                raise ValueError("upload execution cannot contain platform collection inputs")
+            if self.max_notes != len(self.upload_manifest.assets) or self.max_total_notes != self.max_notes or self.analyze_limit != self.max_notes:
+                raise ValueError("upload execution must analyze every manifest asset")
+            return self
+        if self.platform == Platform.LOCAL or self.upload_manifest is not None:
+            raise ValueError("local manifest is only allowed in upload execution")
+        if self.max_notes > MAX_SUPPORTED_INVESTIGATION_POSTS or (self.max_total_notes or 0) > MAX_SUPPORTED_INVESTIGATION_POSTS:
+            raise ValueError("platform execution count exceeds the supported limit")
         if self.crawl_mode == CrawlMode.DETAIL:
             if not self.post_url or validate_post_url(self.platform.value, self.post_url) != self.post_url:
                 raise ValueError("detail execution requires a canonical post_url")
@@ -979,7 +1070,7 @@ class FrozenRuleSetSource(StrictModel):
 
 class ConfirmationResolution(FrozenRuleSetSource):
     requested_parameters: InvestigationTaskParameters | None = None
-    mode: Literal["search", "creator", "detail"]
+    mode: Literal["search", "creator", "detail", "upload"]
     platform: Platform
     resolved_search_terms: list[StrictStr] = Field(default_factory=list)
     creator_url: StrictStr = ""
@@ -989,11 +1080,11 @@ class ConfirmationResolution(FrozenRuleSetSource):
 
     @model_validator(mode="after")
     def validate_resolution(self) -> "ConfirmationResolution":
-        if self.mode == "detail" or self.execution.crawl_mode == CrawlMode.DETAIL:
+        if self.mode in {"detail", "upload"} or self.execution.crawl_mode in {CrawlMode.DETAIL, CrawlMode.UPLOAD}:
             if self.mode != self.execution.crawl_mode or self.platform != self.execution.platform:
-                raise ValueError("detail resolution must match execution mode and platform")
+                raise ValueError("source resolution must match execution mode and platform")
             if self.resolved_search_terms or self.recall_plan is not None or self.creator_url or self.unused_search_terms:
-                raise ValueError("detail resolution cannot contain recall or creator inputs")
+                raise ValueError("source resolution cannot contain recall or creator inputs")
         elif self.mode == "search":
             if not self.resolved_search_terms or self.creator_url or self.recall_plan is None:
                 raise ValueError("search resolution requires terms and a recall plan")
@@ -1132,12 +1223,12 @@ class ConfirmedConfigurationSnapshotV4(FrozenRuleSetSource):
     draft_revision: StrictInt = Field(ge=1)
     title: StrictStr
     objective: StrictStr
-    mode: Literal["search", "creator", "detail"]
+    mode: Literal["search", "creator", "detail", "upload"]
     platform: Platform
     resolved_search_terms: list[StrictStr] = Field(default_factory=list)
     creator_url: StrictStr = ""
     recall_plan: ConfirmedRecallPlanSnapshot | None = None
-    max_notes: StrictInt = Field(ge=1, le=MAX_SUPPORTED_INVESTIGATION_POSTS)
+    max_notes: StrictInt = Field(ge=1)
     execution: ResolvedExecutionConfiguration
     config_hash: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
     confirmed_by: StrictStr

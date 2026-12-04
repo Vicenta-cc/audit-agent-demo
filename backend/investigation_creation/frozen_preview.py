@@ -35,17 +35,22 @@ def confirmed_run_preview(run: InvestigationRun) -> ConfirmationPreview:
     # Never read today's global settings, account availability or resource library.
     # Older runs may omit optional execution fields; use their saved request where
     # available, keeping effective values from the execution snapshot authoritative.
-    parameters = (
-        snapshot.requested_parameters.model_dump(mode="json")
-        if snapshot.requested_parameters is not None else {}
-    )
-    parameters.update({
-        key: value for key, value in execution.model_dump(mode="json").items()
-        if key in InvestigationTaskParameters.model_fields and value is not None
-    })
-    total = execution.max_total_notes or snapshot.max_notes
-    parameters["max_total_notes"] = total
-    effective = InvestigationTaskParameters.model_validate(parameters)
+    upload_manifest = execution.upload_manifest
+    if snapshot.mode == "upload":
+        total = len(upload_manifest.assets)
+        effective = None
+    else:
+        parameters = (
+            snapshot.requested_parameters.model_dump(mode="json")
+            if snapshot.requested_parameters is not None else {}
+        )
+        parameters.update({
+            key: value for key, value in execution.model_dump(mode="json").items()
+            if key in InvestigationTaskParameters.model_fields and value is not None
+        })
+        total = execution.max_total_notes or snapshot.max_notes
+        parameters["max_total_notes"] = total
+        effective = InvestigationTaskParameters.model_validate(parameters)
     # The snapshot parser has validated the v5 plan and its binding to this run.
     # Restore geography from that frozen input, never the current mutable draft.
     geographic_configuration = (
@@ -80,6 +85,8 @@ def confirmed_run_preview(run: InvestigationRun) -> ConfirmationPreview:
         temporary_ruleset=snapshot.temporary_ruleset,
         requested_parameters=snapshot.requested_parameters,
         effective_parameters=effective,
+        upload_manifest=upload_manifest,
+        **({"max_post_limit": None} if snapshot.mode == "upload" else {}),
         estimated_max_contents=total,
         max_notes=total,
         max_posts_per_keyword=execution.max_notes,

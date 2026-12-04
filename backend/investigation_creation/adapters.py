@@ -450,6 +450,13 @@ class InvestigationConfigurationResolver:
             "policy_id": "",
             "audit_config_revision": revision_payload,
         }
+        if crawl_mode == "upload":
+            resolved.update(
+                upload_manifest=collection.upload_manifest.model_dump(mode="json"),
+                collect_comments=False,
+                collect_media=True,
+                auto_analyze=True,
+            )
         if crawl_mode == "detail":
             resolved["post_url"] = collection.post_url
         return ResolvedExecutionConfiguration.model_validate(resolved).model_dump(

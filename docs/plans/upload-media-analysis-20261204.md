@@ -22,8 +22,8 @@ Branch: `codex/upload-media-analysis-20261204`. No push, deployment, or running-
 Every implementation step: targeted tests -> independent code-reviewer + architect -> resolve blockers -> record evidence -> next step. Review findings are implementation tasks, not permission handoffs.
 
 1. [COMPLETE] Uploaded assets, bounded validation, authorized upload/read API, durable attachment messages/recovery. Existing text turns remain valid.
-2. [IN PROGRESS] Upload source contracts, existing draft configuration tool and attachment mutations, resource validation, preview and frozen execution.
-3. [PENDING] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
+2. [COMPLETE] Upload source contracts, existing draft configuration tool and attachment mutations, resource validation, preview and frozen execution.
+3. [IN PROGRESS] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
 4. [PENDING] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
 5. [PENDING] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
 6. [PENDING] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
@@ -43,3 +43,10 @@ Text and attachment-only/mixed turns, refresh and retries; formal/temporary rule
 - Final attachment suites: 45 passed including real MP4. Existing conversation/unified draft: 184 passed; ordinary deletion: 8 passed. Syntax checks and git diff --check passed.
 - Validation gap: one existing historical deletion test cannot initialize because the two gate-frozen historical archive databases are absent locally. No fixture was fabricated or assertion relaxed. Ruff/Pyflakes/Mypy unavailable in the supplied venv.
 - Architecture follow-through for Step 2: use one attachment context path including report collection branches; avoid unbounded repeated historical attachment metadata.
+
+### Step 2 — existing draft and confirmation flow
+
+- Added the local upload source to existing contracts/configure/resolution/preview/freeze. Formal and temporary rules keep existing adoption semantics. Only sent owner/session assets bind; source switching is rejected; ordered full-list updates preserve omitted fields; confirmation and copied rounds retain independent immutable inputs.
+- Independent code-reviewer APPROVE and architect CLEAR. Review fix moves complete byte hashing outside resource/creation write locks and removes full scans from draft edits. Store transactions retain canonical metadata/stat/order checks; Step 3 must rehash staged copies before analysis.
+- Final focused integration and old hash suite: 77 passed. Original conversation/single-post/resource suites: 230 passed. Resource/task-settings/geographic/frozen slice: 169 passed and 23 subtests passed. Independent architecture suite: 83 passed. Report-collection-context integration: 17 passed. Syntax and diff checks passed.
+- Existing unrelated validation limitation: test_draft_owned_by_other_principal_cannot_be_bound expects DRAFT_NOT_AUTHORIZED but receives INVESTIGATION_CREATION_ERROR; executor reproduced the same result with the original HEAD service loaded in memory, then excluded that one in its 86-pass approval/frozen run. No authorization bypass was observed; no unrelated error-contract rewrite included.

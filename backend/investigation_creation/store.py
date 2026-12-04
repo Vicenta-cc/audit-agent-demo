@@ -1051,6 +1051,8 @@ class InvestigationCreationStore:
                 draft_id, revision = f"investigation-draft:{uuid4().hex}", 1
                 title, objective = creation.title, creation.objective
             configuration = normalize(configuration, previous=draft.configuration if command.draft_id else None)
+            self._validate_upload_source(connection, configuration, principal=principal,
+                previous=draft.configuration if command.draft_id else None)
             from .scope_intent import bind_draft_state
             configuration = bind_draft_state(configuration, draft_id, principal)
             if (configuration.investigation.mode == "search"
@@ -1096,6 +1098,13 @@ class InvestigationCreationStore:
             result = self._draft(self._owned_draft_row(connection, draft_id, principal))
         return result
 
+    def _validate_upload_source(self, connection, configuration, *, principal, previous=None):
+        from .upload_source import validate_records, validate_transition
+        value = validate_transition(configuration, previous)
+        if value is not None:
+            validate_records(connection, value, principal=principal,
+                             root=self.db_path.parent / 'attachments')
+
     def create_draft(
         self,
         *,
@@ -1129,6 +1138,7 @@ class InvestigationCreationStore:
             from .scope_intent import bind_draft_state
             configuration = bind_draft_state(configuration, draft_id, principal,
                 copied_from_draft_id=copy_source[1] if copy_source else '')
+            self._validate_upload_source(connection, configuration, principal=principal)
             configuration_json = self._json(configuration.model_dump(mode="json"))
             connection.execute(
                 """
@@ -1212,6 +1222,8 @@ class InvestigationCreationStore:
                 raise DraftRevisionConflictError(
                     f"expected revision {expected_revision}, current revision is {current_revision}"
                 )
+            self._validate_upload_source(connection, configuration or self._draft(row).configuration,
+                principal=principal, previous=self._draft(row).configuration)
             next_revision = current_revision + 1
             next_title = title if title is not None else str(row["title"])
             next_objective = objective if objective is not None else str(row["objective"])
@@ -1434,6 +1446,18 @@ class InvestigationCreationStore:
                     json.loads(revision_row["configuration_json"]), persisted.configuration.model_dump(mode="json")
                 ):
                     reject("CONFIGURATION_INVALID", "Persisted Draft revision content mismatch.")
+                from .upload_source import manifest
+                upload = manifest(persisted.configuration)
+                if (upload is not None or snapshot.get('mode') == 'upload'
+                        or snapshot['execution'].get('upload_manifest') is not None
+                        or resolved_configuration.get('upload_manifest') is not None):
+                    if (upload is None or snapshot.get('mode') != 'upload'
+                            or snapshot['execution'].get('crawl_mode') != 'upload'
+                            or snapshot['execution'].get('platform') != 'local'
+                            or not same_payload(snapshot['execution'].get('upload_manifest'), upload.model_dump(mode='json'))
+                            or not same_payload(snapshot['execution'], resolved_configuration)):
+                        reject('CONFIGURATION_INVALID', 'Frozen upload source differs from expected Draft revision.')
+                    self._validate_upload_source(connection, persisted.configuration, principal=principal)
                 judgement = persisted.configuration.judgement
                 if (persisted.configuration.investigation.mode == "detail"
                         or snapshot.get("mode") == "detail"
