@@ -58,6 +58,13 @@ def available_job_actions(job: dict[str, Any], stats: dict[str, Any]) -> dict[st
     has_failed = int(stats.get("failed_analysis_count") or 0) > 0
     has_analyzing = int(stats.get("analyzing_count") or 0) > 0
     has_retriable = has_pending or has_failed
+    # A paused upload may precede ingestion or retain a crashed analysis claim.
+    # The Worker verifies its source and resets claims under the execution fence.
+    has_pending_upload = (
+        job.get("platform") == "local" and job.get("crawl_mode") == "upload"
+        and bool((job.get("upload_manifest") or {}).get("assets"))
+        and (int(stats.get("ingested_count") or 0) == 0 or has_analyzing)
+    )
     deleting_or_stopping_all = status == "stopping" or bool(
         control.get("stop_all_requested")
     )
@@ -110,7 +117,7 @@ def available_job_actions(job: dict[str, Any], stats: dict[str, Any]) -> dict[st
         "pause_analysis": analysis_active,
         "resume_analysis": analysis_status
         in {"paused", "stopped", "pending", "partial", "failed"}
-        and (has_retriable or crawl_active)
+        and (has_retriable or crawl_active or has_pending_upload)
         and not deleting_or_stopping_all,
         "stop_analysis": analysis_active,
         "backfill_analysis": can_backfill,

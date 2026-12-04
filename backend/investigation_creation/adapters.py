@@ -555,6 +555,8 @@ class AuditPipelineExecutionAdapter:
                     "analysis_batch_size",
                 )
             }
+            if configuration["crawl_mode"] == "upload":
+                frozen_task_config["upload_manifest"] = configuration["upload_manifest"]
             if configuration["crawl_mode"] == "detail":
                 frozen_task_config["post_url"] = configuration["post_url"]
             frozen_task_config["auto_analyze"] = bool(
@@ -574,6 +576,7 @@ class AuditPipelineExecutionAdapter:
                     auto_analyze=frozen_task_config["auto_analyze"],
                     requested_config=requested_config,
                     effective_config=frozen_task_config,
+                    **({"upload_manifest": configuration["upload_manifest"]} if configuration.get("upload_manifest") is not None else {}),
                     **{key: configuration[key] for key in ("collect_comments", "collect_media") if key in configuration},
                     **{
                         key: configuration.get(key)
@@ -848,6 +851,10 @@ class AuditPipelineExecutionAdapter:
             # The pipeline invokes this at consumption, and receives a detached copy
             # of the exact Job/revision records validated against the frozen Run.
             pipeline._m3_snapshot_validator = lambda: self.verify_run_job(run)
+            if run.confirmed_configuration.get("execution", {}).get("crawl_mode") == "upload":
+                from backend.uploaded_media import UploadedMediaStore
+                pipeline._upload_asset_store = UploadedMediaStore(store.db_path, store.db_path.parent / "attachments")
+                pipeline._upload_owner = run.owner_principal
             pipeline._collection_recovery_summary_reader = lambda: self.collection_recovery_summary(run)
             if run.confirmed_configuration.get("schema_version") == "investigation-run-config-v5":
                 from .errors import LeaseLostError
@@ -902,7 +909,15 @@ class AuditPipelineExecutionAdapter:
             verified = self.verify_run_job(run)
             self.ingestion_store.bind_task_scope(job_id, verified["platform"],
                 verified["post_url"].rsplit("/", 1)[-1])
-        return self.ingestion_store.validated_selection_for_task(job_id)
+        selection = self.ingestion_store.validated_selection_for_task(job_id)
+        if (job.get("crawl_mode") == "upload" or (run is not None
+                and run.confirmed_configuration.get("execution", {}).get("crawl_mode") == "upload")):
+            if run is None:
+                raise ValueError("uploaded evidence requires its frozen Run")
+            from .upload_source import validate_selected_upload
+            verified = self.verify_run_job(run)
+            validate_selected_upload(verified["upload_manifest"], *selection)
+        return selection
 
     @staticmethod
     def job_id_for_run(run_id: str) -> str:
@@ -944,6 +959,16 @@ class AuditPipelineExecutionAdapter:
         job_id: str = "",
     ) -> None:
         from backend.audit_agent.limits import MAX_SUPPORTED_INVESTIGATION_POSTS
+
+        if (configuration.get("crawl_mode") == "upload" or configuration.get("platform") == "local"
+                or configuration.get("upload_manifest") is not None):
+            ResolvedExecutionConfiguration.model_validate({key: value for key, value in configuration.items()
+                if key in ResolvedExecutionConfiguration.model_fields})
+            try:
+                self._provider_validator(configuration)
+            except Exception as exc:
+                raise AuthoritativeAuditProviderUnavailableError("审核服务当前不可用") from exc
+            return
 
         max_notes_limit = MAX_SUPPORTED_INVESTIGATION_POSTS
         if not 1 <= int(configuration.get("max_notes") or 0) <= max_notes_limit:

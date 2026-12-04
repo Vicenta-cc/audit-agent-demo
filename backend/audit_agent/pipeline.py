@@ -428,6 +428,7 @@ class AuditPipeline:
             job_store.update_control(self.job_id, failure={})
             job_store.log(self.job_id, "开始任务")
             verified = verified if geographic_entry else self._verified_m3_snapshot()
+            self._configure_upload_source(verified, request.crawl_mode)
             if request.crawl_mode == 'detail' and verified is None:
                 raise ValueError('single-post execution requires a verified frozen Run')
             if getattr(request, "geographic_plan", None) and verified is None:
@@ -536,6 +537,8 @@ class AuditPipeline:
                 if confirmed_limit_value is not None and getattr(request, "auto_analyze", None) is None
                 else None
             )
+            if getattr(self, "_upload_manifest", None):
+                selection_limit = None
             dy_creator = request.run_crawler and request.platform == "dy" and request.crawl_mode == "creator"
             membership_options = {"complete_only": True} if dy_creator else {}
             selected_memberships: list[dict] = []
@@ -1617,6 +1620,16 @@ class AuditPipeline:
                     job_store.log(self.job_id, f"MediaCrawler command: {shlex.join(map(str, output.command))}")
                 if crawl_stop_requested():
                     job_store.log(self.job_id, "采集已暂停，不再抓取新内容")
+            elif getattr(self, "_upload_manifest", None):
+                source_root = settings.outputs_dir / self.job_id
+                crawl_dir = source_root
+                output = self._normalize_upload_output()
+                crawl_finished.set()
+                results = list(job_snapshot.get("items") or [])
+                analyzed_ids = {str(item.get("note_id") or "") for item in results}
+                analyze_limit = len(self._upload_manifest["assets"])
+                skip_final_supplement = False
+                crawler_concurrency = request.max_concurrency
             else:
                 source_root = self._resolve_source_root(request.source_output_id)
                 crawl_dir = source_root / "crawler"
@@ -1714,7 +1727,7 @@ class AuditPipeline:
                     comments=output.comments,
                     keyword=request.keyword if request.crawl_mode == "search" else (request.creator_url or request.creator_id),
                     category=request.lexicon_category if getattr(request, "keyword_source", "keyword") == "lexicon" else "",
-                    **({"media_source_task_id": source_root.name} if not request.run_crawler else {}),
+                    **({"media_source_task_id": source_root.name} if not request.run_crawler and not getattr(self, "_upload_manifest", None) else {}),
                 )
                 if selection_limit is not None:
                     (
@@ -1731,6 +1744,10 @@ class AuditPipeline:
                             "completed",
                             task_id=self.job_id,
                         )
+            if getattr(self, "_upload_manifest", None):
+                upload_refs = self._validated_upload_refs()
+                output.contents = [ref["item"] for ref in upload_refs]
+                ingested_refs_by_key = self._refs_by_content_key(upload_refs)
             subject_contents = output.contents
             if getattr(self, "_triage_local_media", False):
                 completed_keys = {str(ref.get("content_key")) for ref in
@@ -2284,7 +2301,10 @@ class AuditPipeline:
         content_blocked = is_content_blocked(exc)
         self._begin_subject_audit()
         folder = settings.outputs_dir / self.job_id / "post_failures"
-        if oom:
+        from backend.uploaded_media.staging import UploadMediaNotReady
+        if isinstance(exc, UploadMediaNotReady):
+            reason, error_code = str(exc), "upload_media_not_ready"
+        elif oom:
             reason = "语音转写 GPU 显存不足，当前帖子未完成审核"
             error_code = "asr_gpu_out_of_memory"
         elif content_blocked:
@@ -2313,6 +2333,11 @@ class AuditPipeline:
                   "stage": getattr(self, "_current_audit_stage", "post_audit"),
                   "error_type": type(exc).__name__, "cause_types": [type(e).__name__ for e in chain],
                   "http_statuses": statuses, "action": "skip_post"}
+        if getattr(self, "_upload_manifest", None):
+            for order, asset in enumerate(self._upload_manifest["assets"]):
+                if asset["id"] == subject.note_id:
+                    record.update(upload_attachment=dict(asset), upload_order=order)
+                    break
         record["diagnostic_paths"] = list(dict.fromkeys(
             path for error in chain
             for path in getattr(error, "diagnostic_paths", [])
@@ -2424,6 +2449,7 @@ class AuditPipeline:
             if not job:
                 return
             verified = self._verified_m3_snapshot()
+            self._configure_upload_source(verified, job.get("crawl_mode"))
             if job.get('crawl_mode') == 'detail' and verified is None:
                 raise ValueError('single-post analysis requires a verified frozen Run')
             if (verified or job).get('crawl_mode') == 'detail' and not getattr(self, '_ordinary_recovery_enabled', False):
@@ -2438,7 +2464,7 @@ class AuditPipeline:
             job_store = self._fenced_job_store()
             if verified is not None:
                 job = {**job, **verified, "current_audit_config_revision_id": verified["_verified_audit_config_revision_id"]}
-                analyze_limit = verified["analyze_limit"]
+                analyze_limit = len(self._upload_manifest["assets"]) if getattr(self, "_upload_manifest", None) else verified["analyze_limit"]
                 analysis_batch_size = verified["analysis_batch_size"]
                 self.authoritative_m3 = True
             platform = str(job.get("platform") or "xhs")
@@ -2446,7 +2472,18 @@ class AuditPipeline:
             collect_media = bool(job.get("collect_media", True))
             self._geographic_collect_media = collect_media
             source_root = self._resume_source_root(job)
-            refs = self.ingestion.pending_for_task(self.job_id, limit=max(0, analyze_limit))
+            if getattr(self, "_upload_manifest", None):
+                memberships, _ = self.ingestion.validated_selection_for_task(self.job_id)
+                if not memberships:
+                    output = self._normalize_upload_output()
+                    self._ingest_loaded_output(platform="local", contents=output.contents,
+                                               comments=[], keyword="")
+                self._validated_upload_refs()
+                self.ingestion.reset_analyzing_for_task(self.job_id)
+                refs = [ref for ref in self._validated_upload_refs()
+                        if ref["analyze_status"] in {"queued", "failed"}]
+            else:
+                refs = self.ingestion.pending_for_task(self.job_id, limit=max(0, analyze_limit))
             existing_items = job.get("items") or []
             results = list(existing_items)
             analyzed_ids = {str(item.get("note_id") or "") for item in results if item.get("note_id")}
@@ -2476,7 +2513,7 @@ class AuditPipeline:
                     retryable=False,
                     action="skip_image_and_video_analysis",
                 )
-            if self._analysis_media_scope() == "image_text":
+            if self._analysis_media_scope() == "image_text" and not getattr(self, "_upload_manifest", None):
                 job_store.log(self.job_id, "继续分析范围：仅分析图文内容，视频内容将跳过")
             job_store.log(self.job_id, f"继续分析开始：待处理 {len(refs)} 条")
             batch_size = max(1, analysis_batch_size)
@@ -2883,6 +2920,8 @@ class AuditPipeline:
         return "all"
 
     def _should_analyze_subject(self, subject: AuditSubject) -> bool:
+        if getattr(self, "_upload_manifest", None) and subject.platform == "local":
+            return True
         if self._analysis_media_scope() != "image_text":
             return True
         if getattr(self, "_geographic_entry", False) and getattr(self, "_geographic_collect_media", True):
@@ -3822,6 +3861,43 @@ class AuditPipeline:
             return f"{base}请检查 MediaCrawler 日志：{stderr_path}"
         return base
 
+    def _configure_upload_source(self, verified, requested_mode):
+        self._upload_manifest = None
+        if requested_mode == "upload" or (verified or {}).get("crawl_mode") == "upload":
+            if (not verified or verified.get("platform") != "local"
+                    or verified.get("crawl_mode") != "upload" or verified.get("run_crawler") is not False):
+                raise ValueError("upload execution requires a verified frozen Run")
+            manifest = verified.get("upload_manifest")
+            if not isinstance(manifest, dict) or not manifest.get("assets"):
+                raise ValueError("upload execution requires a frozen asset manifest")
+            self._upload_manifest = manifest
+
+    def _validated_upload_refs(self):
+        from backend.investigation_creation.upload_source import validate_selected_upload
+        memberships, refs = self.ingestion.validated_selection_for_task(self.job_id)
+        validate_selected_upload(self._upload_manifest, memberships, refs)
+        by_id = {ref["content_key"]: ref for ref in refs}
+        return [by_id[asset["id"]] for asset in self._upload_manifest["assets"]]
+
+    def _ready_upload_asset(self, asset_id):
+        from backend.uploaded_media.staging import stage_asset, UploadMediaNotReady
+        asset = next((a for a in self._upload_manifest["assets"] if a["id"] == asset_id), None)
+        if asset is None:
+            raise UploadMediaNotReady("附件不属于冻结清单")
+        path = stage_asset(settings.outputs_dir / self.job_id, asset,
+            store=getattr(self, "_upload_asset_store", None), owner=getattr(self, "_upload_owner", ""),
+            session_id=self._upload_manifest["session_id"], stop=self._capacity_stop_requested)
+        return path, asset
+
+    def _normalize_upload_output(self):
+        contents = []
+        for order, asset in enumerate(self._upload_manifest["assets"]):
+            item = dict(note_id=asset["id"], title=asset["filename"],
+                        upload_attachment=dict(asset), upload_order=order)
+            contents.append(item)
+        return CrawlOutput(platform="local", contents=contents, comments=[],
+                           output_dir=settings.outputs_dir / self.job_id)
+
     def _resume_source_root(self, job: dict) -> Path:
         current_root = settings.outputs_dir / self.job_id
         if job.get("run_crawler"):
@@ -3979,7 +4055,10 @@ class AuditPipeline:
             if getattr(self, "_triage_local_media", False) and "triage_media_binding" not in item:
                 from .geographic_media import GeographicMediaNotReady
                 raise GeographicMediaNotReady("selected triage content has no prepared media binding")
-            if "triage_media_binding" in item:
+            if getattr(self, "_upload_manifest", None) and platform == "local":
+                # Readiness is checked inside the per-subject failure boundary.
+                local_video_paths, local_image_paths, image_urls, video_urls = [], [], [], []
+            elif "triage_media_binding" in item:
                 ready, media_readiness = self._triage_ready_media(item, platform, media_root, include_media)
                 local_video_paths, local_image_paths = ready["videos"], ready["images"]
                 image_urls, video_urls = [], []
@@ -4205,6 +4284,12 @@ class AuditPipeline:
             subject.image_urls, subject.video_urls = [], []
         from backend.task_admission.resources import analysis_capacity
         with analysis_capacity(self._capacity_stop_requested) if settings.app_auth_mode == "required" else nullcontext():
+            if getattr(self, "_upload_manifest", None):
+                self._current_audit_stage = "upload_media_readiness"
+                path, asset = self._ready_upload_asset(subject.note_id)
+                subject.local_image_paths = [str(path)] if asset["media_type"] == "image" else []
+                subject.local_video_paths = [str(path)] if asset["media_type"] == "video" else []
+                subject.image_urls, subject.video_urls = [], []
             if subject.media_readiness is not None:
                 from .geographic_media import TriageMediaReadiness
                 handoff = subject.media_readiness

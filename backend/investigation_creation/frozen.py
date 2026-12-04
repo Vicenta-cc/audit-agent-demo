@@ -48,6 +48,10 @@ def compilation_hash(compiled):
 
 def validate_execution_payload(execution):
     """Check duplicated frozen values and the existing compilation hash, offline."""
+    if execution.get("crawl_mode") == "upload" or execution.get("upload_manifest") is not None:
+        from .contracts import ResolvedExecutionConfiguration
+        ResolvedExecutionConfiguration.model_validate({key: value for key, value in execution.items()
+            if key in ResolvedExecutionConfiguration.model_fields})
     if execution.get("geographic_plan") is not None:
         from .scope_search_plan import parse_confirmed_scope_search_plan
         raw = execution["geographic_plan"]

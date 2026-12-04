@@ -82,3 +82,30 @@ def validate_configuration(application, configuration, *, principal, session_id=
     if value != canonical:
         invalid('上传素材元数据与已保存附件不一致。')
     return configuration
+
+
+def validate_selected_upload(value, memberships, refs, results=None):
+    """Validate actual persisted input/result identities against the frozen list."""
+    from .contracts import UploadManifest
+    value = UploadManifest.model_validate(value)
+    expected = {asset.id: (index, asset.model_dump(mode='json')) for index, asset in enumerate(value.assets)}
+    members = {item['content_key']: item for item in memberships}
+    sources = {item['content_key']: item for item in refs}
+    if (len(members) != len(memberships) or len(sources) != len(refs)
+            or set(members) != set(expected) or set(sources) != set(expected)):
+        raise ValueError('uploaded membership differs from the complete frozen list')
+    for key, (index, asset) in expected.items():
+        item = dict(sources[key]['item'])
+        # Generic ingestion adds the route field to every hydrated item.
+        if item.get('collection_route_provenance') is None:
+            item.pop('collection_route_provenance', None)
+        canonical = dict(note_id=key, title=asset['filename'],
+                         upload_attachment=asset, upload_order=index)
+        if (members[key]['platform'] != 'local' or sources[key]['platform'] != 'local'
+                or item != canonical or sources[key].get('comments')):
+            raise ValueError('uploaded material identity, metadata or order differs from frozen input')
+    if results is not None:
+        completed = {key for key, item in members.items() if item['analyze_status'] == 'completed'}
+        actual = {item.get('content_key') for item in results}
+        if actual != completed or len(actual) != len(results):
+            raise ValueError('uploaded results differ from completed frozen materials')

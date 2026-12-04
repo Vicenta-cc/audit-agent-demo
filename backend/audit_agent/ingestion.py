@@ -1358,6 +1358,7 @@ class IngestionStore:
                 content_key = content_identity(item, platform)
                 if not content_key:
                     continue
+                uploaded = platform == "local" and isinstance(item.get("upload_attachment"), dict)
                 prepared_binding = None
                 if "triage_media_binding" in item:
                     from .geographic_media import TriageMediaReadiness
@@ -1395,7 +1396,7 @@ class IngestionStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
                     """,
                         (platform, content_key, note_id, '' if scope else url, '' if scope else title,
-                         '' if scope else str(canonical_raw_path), 'pending' if scope else 'complete', now, now),
+                         '' if scope or uploaded else str(canonical_raw_path), 'pending' if scope else 'complete', now, now),
                 )
                 inserted = cursor.rowcount == 1
                 row = conn.execute(
@@ -1405,17 +1406,23 @@ class IngestionStore:
                 if not row:
                     continue
                 content_id = int(row["id"])
-                if prepared_binding is not None:
+                if prepared_binding is not None or uploaded:
                     previous_task = conn.execute(
-                        "SELECT analyze_status FROM task_contents WHERE task_id = ? AND content_id = ?",
+                        "SELECT analyze_status, raw_item_path FROM task_contents WHERE task_id = ? AND content_id = ?",
                         (task_id, content_id),
                     ).fetchone()
+                    if uploaded and previous_task:
+                        raw_path = Path(previous_task["raw_item_path"])
+                        saved = json.loads(raw_path.read_text(encoding="utf-8"))
+                        if any(saved.get(key) != raw_payload.get(key) for key in
+                               ("task_id", "platform", "item", "comments", "keyword", "category")):
+                            raise ValueError("uploaded task evidence is immutable")
                     # Once claimed, the task's evidence and its audit association
                     # cannot be replaced by a later capture of the same post.
                     if previous_task and previous_task["analyze_status"] not in {"queued", "failed"}:
                         processed += 1
                         continue
-                if scope is None and (prepared_binding is None or inserted or row["collection_status"] != "complete"):
+                if scope is None and not uploaded and (prepared_binding is None or inserted or row["collection_status"] != "complete"):
                     conn.execute(
                         """
                         UPDATE contents
@@ -1466,7 +1473,7 @@ class IngestionStore:
                 # Prepared selections bind local media to this task's exact
                 # capture. Shared evidence remains immutable, but cannot replace
                 # the new task's item, comments, source or media identity.
-                if prepared_binding is not None:
+                if prepared_binding is not None or uploaded:
                     if raw_path.exists():
                         saved = json.loads(raw_path.read_text(encoding="utf-8"))
                         if any(saved.get(key) != raw_payload.get(key) for key in
@@ -1479,7 +1486,7 @@ class IngestionStore:
                 elif not shared_complete or inserted:
                     publish_json(raw_path, raw_payload, health=conn.execution_health)
                     task_raw_path = str(raw_path)
-                if scope is None and (not shared_complete or inserted):
+                if scope is None and not uploaded and (not shared_complete or inserted):
                     if prepared_binding is not None:
                         # Shared content carries evidence, never a task-local media capability.
                         shared_payload = {**raw_payload, "item": {
@@ -1491,12 +1498,12 @@ class IngestionStore:
                         "collected_at = COALESCE(collected_at, ?), comments_count = ?, get_sub_comment = ? WHERE id = ?",
                         (str(canonical_raw_path), now, len(content_comments), int(bool(payload.get("get_sub_comment"))) if "get_sub_comment" in payload else None, content_id),
                     )
-                elif prepared_binding is None:
+                elif prepared_binding is None and not uploaded:
                     conn.execute(
                         "UPDATE task_contents SET raw_item_path = ? WHERE task_id = ? AND content_id = ?",
                         (shared_raw_path, task_id, content_id),
                     )
-                if shared_complete and not inserted and prepared_binding is None:
+                if shared_complete and not inserted and prepared_binding is None and not uploaded:
                     task_raw_path = shared_raw_path
                     raw_payload = json.loads(Path(shared_raw_path).read_text(encoding="utf-8"))
                 if task_status in {"queued", "failed"}:
@@ -1688,6 +1695,11 @@ class IngestionStore:
                 raise SelectedContentPayloadUnavailableError(
                     task_content_id, "raw payload identity does not match SQL selection"
                 )
+            if platform == "local" and isinstance(item.get("upload_attachment"), dict):
+                if payload.get("task_id") != task_id:
+                    raise SelectedContentPayloadUnavailableError(
+                        task_content_id, "uploaded payload belongs to another task"
+                    )
             scope = self._task_scope(task_id)
             if scope is not None:
                 if (platform, content_key) != scope or (membership.get('use_context') or {}).get('media_source_task_id') not in (None, task_id):

@@ -23,8 +23,8 @@ Every implementation step: targeted tests -> independent code-reviewer + archite
 
 1. [COMPLETE] Uploaded assets, bounded validation, authorized upload/read API, durable attachment messages/recovery. Existing text turns remain valid.
 2. [COMPLETE] Upload source contracts, existing draft configuration tool and attachment mutations, resource validation, preview and frozen execution.
-3. [IN PROGRESS] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
-4. [PENDING] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
+3. [COMPLETE] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
+4. [IN PROGRESS] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
 5. [PENDING] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
 6. [PENDING] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
 
@@ -50,3 +50,10 @@ Text and attachment-only/mixed turns, refresh and retries; formal/temporary rule
 - Independent code-reviewer APPROVE and architect CLEAR. Review fix moves complete byte hashing outside resource/creation write locks and removes full scans from draft edits. Store transactions retain canonical metadata/stat/order checks; Step 3 must rehash staged copies before analysis.
 - Final focused integration and old hash suite: 77 passed. Original conversation/single-post/resource suites: 230 passed. Resource/task-settings/geographic/frozen slice: 169 passed and 23 subtests passed. Independent architecture suite: 83 passed. Report-collection-context integration: 17 passed. Syntax and diff checks passed.
 - Existing unrelated validation limitation: test_draft_owned_by_other_principal_cannot_be_bound expects DRAFT_NOT_AUTHORIZED but receives INVESTIGATION_CREATION_ERROR; executor reproduced the same result with the original HEAD service loaded in memory, then excluded that one in its 86-pass approval/frozen run. No authorization bypass was observed; no unrelated error-contract rewrite included.
+
+### Step 3 — existing Worker and media execution
+
+- Added immutable Job manifest persistence, task-owned verified media archives, task-local raw evidence, full-list ingestion and pre-model validation, and upload execution through existing claim/audit/result/Worker paths. Images and videos are independent subjects; platform caps/scope filtering do not truncate uploads.
+- Independent code-reviewer APPROVE and architect CLEAR. Fixed review findings before approval: validate all frozen raw fields before resume/model use; ingest metadata before per-file staging; recover expired upload leases through existing analysis continuation; reset crashed claims under existing execution fences; retain user pause/stop and expose explicit resume even before first ingestion.
+- Focused upload plus existing Worker/startup suite: 76 passed. Final recovery/action suite: 25 passed, including six actual Worker -> adapter -> Pipeline -> persisted-results completion cases; auditors mocked, real media bytes used. Earlier platform review/media suite: 49 passed; single-post/authority/geographic: 34 passed; ingestion/triage/limits: 55 passed. Syntax and diff checks passed.
+- Existing validation limitation: five old triage pipeline tests have mocks missing author_profile_url; executor reproduced failure against HEAD pipeline code. Unrelated fixture repair excluded. Live provider calls remain untested.
