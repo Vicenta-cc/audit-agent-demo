@@ -187,8 +187,12 @@ test("confirmation reloads changed upload revision before a second explicit clic
     return route.fulfill({ json: { items: [] } });
   });
   await page.goto(`/investigation/${encodeURIComponent(a)}`);
+  await page.getByLabel("最终任务确认卡").getByRole("button", { name: "查看文件清单", exact: true }).click();
   await expect(page.getByText(/visible-0.png/)).toBeVisible();
   await page.getByRole("button", { name: "确认并开始调查", exact: true }).click();
+  await expect(page.getByLabel("最终任务确认卡")).toContainText(/2\s*个文件/);
+  const expand = page.getByLabel("最终任务确认卡").getByRole("button", { name: "查看文件清单", exact: true });
+  if (await expand.isVisible()) await expand.click();
   await expect(page.getByText(/changed-1.mp4/)).toBeVisible();
   await expect(page.getByText("配置刚刚发生变化，已载入最新内容，请重新核对。", { exact: true })).toBeVisible();
   expect(confirmations).toHaveLength(0);

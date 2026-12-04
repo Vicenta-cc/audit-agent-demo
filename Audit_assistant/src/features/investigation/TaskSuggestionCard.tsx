@@ -1,3 +1,4 @@
+import { UploadFileSummary } from "./UploadFileSummary";
 import { RelevanceScopeEditor } from "./RelevanceScopeEditor";
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bot, Check, Edit3, ExternalLink } from "lucide-react";
@@ -167,7 +168,7 @@ export function TaskSuggestionCard({
             </button>
           </div>
         </section>
-      ) : showSuggestionCard ? <section className={`task-suggestion-card${isReadOnly ? " is-read-only" : ""}`} aria-label="任务建议卡片">
+      ) : showSuggestionCard ? <section className={`task-suggestion-card${upload ? " is-upload" : ""}${isReadOnly ? " is-read-only" : ""}`} aria-label="任务建议卡片">
         <div className="task-suggestion-header">
           <h3>{draft.taskName}</h3>
           <span className={`task-suggestion-status${isReadOnly ? " is-ready" : ""}`}>
@@ -183,12 +184,14 @@ export function TaskSuggestionCard({
         </div>
 
         <div className="task-suggestion-sections">
-          {upload ? <section className="task-suggestion-section">
-            <span className="task-suggestion-label">上传文件（{upload.count} 个）</span>
-            <ol>{upload.files.map(file => <li key={file.id}>{file.filename} · {file.mediaType}</li>)}</ol>
-            <p>调查目标：{preview?.objective || draft.subject}</p>
-            <p>全部文件逐一审核；账号、评论和地域筛选不适用。</p>
-          </section> : <section className="task-suggestion-section">
+          {upload ? <>
+            <div className="task-suggestion-section"><UploadFileSummary upload={upload} /></div>
+            <section className="task-suggestion-section task-upload-objective">
+              <h4 className="task-upload-section-title">调查目标</h4>
+              <p>{preview?.objective || draft.subject}</p>
+              <p className="task-upload-scope-note">账号、评论和地域筛选不适用。</p>
+            </section>
+          </> : <section className="task-suggestion-section">
             <div className="task-suggestion-label-row">
               <span className="task-suggestion-label">
                 {mode === "detail" ? "目标作品 URL" : mode === "creator" ? "博主主页 URL" : "本次实际搜索词"}
@@ -310,6 +313,7 @@ export function TaskSuggestionCard({
         ) : null}
 
         <div className="task-suggestion-actions">
+          {upload ? <span className="task-upload-footer-note">{isReadOnly ? "此为历史草案快照" : "确认前可在对话中调整文件"}</span> : null}
           <button
             type="button"
             className="mt-button mt-button-primary"

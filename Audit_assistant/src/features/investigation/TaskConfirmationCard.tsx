@@ -1,3 +1,4 @@
+import { UploadFileSummary } from "./UploadFileSummary";
 import { RelevanceScopeEditor } from "./RelevanceScopeEditor";
 import { AlertTriangle, Edit3, ExternalLink, FileText, Play, ShieldCheck } from "lucide-react";
 import type { TaskDraft } from "../../types/investigation";
@@ -36,33 +37,33 @@ export function TaskConfirmationCard({
   const view = buildConfirmationCardView(draft, preview);
 
   return (
-    <section className="task-final-confirm-card" aria-label="最终任务确认卡">
+    <section className={`task-final-confirm-card${view.upload ? " is-upload" : ""}`} aria-label="最终任务确认卡">
       <div className="task-final-heading">
         <div>
           <span className="task-final-eyebrow"><ShieldCheck size={14} aria-hidden="true" />配置确认</span>
           <h3>{view.title}</h3>
         </div>
-        <span className="task-final-ready-state">等待确认</span>
+        <span className={`task-final-ready-state${view.upload && isReadOnly ? " is-history" : ""}`}>{view.upload && isReadOnly ? "历史配置" : "等待确认"}</span>
       </div>
 
       {view.mode !== "upload" ? <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} /> : null}
 
       <div className="task-final-fields">
-        <div className="task-final-field">
-          <span>{view.upload ? "素材来源" : "采集平台"}</span>
-          <strong>{view.upload ? "上传文件" : view.platform}</strong>
-        </div>
-        {preview ? (
+        {view.upload ? <UploadFileSummary upload={view.upload} /> : <div className="task-final-field">
+          <span>采集平台</span>
+          <strong>{view.platform}</strong>
+        </div>}
+        {view.upload ? <section className="task-upload-objective">
+          <h4 className="task-upload-section-title">调查目标</h4>
+          <p>{view.objective}</p>
+          <p className="task-upload-scope-note">账号、评论和地域筛选不适用。</p>
+        </section> : preview ? (
           <div className="task-final-field">
             <span>调查目标</span>
             <strong>{view.objective}</strong>
           </div>
         ) : null}
-        {view.upload ? <div className="task-final-field">
-          <span>上传文件（{view.upload.count} 个）</span>
-          <ol>{view.upload.files.map(file => <li key={file.id}>{file.filename} · {file.mediaType}</li>)}</ol>
-          <p>全部文件逐一审核；账号、评论和地域筛选不适用。{!isReadOnly ? "确认前可在对话中添加、移除或替换附件。" : "此为历史配置快照。"}</p>
-        </div> : <div className="task-final-field">
+        {!view.upload ? <div className="task-final-field">
           <span>{view.mode === "detail" ? "目标作品 URL" : view.mode === "creator" ? "创作者主页" : "最终搜索词"}</span>
           <div className="task-final-term-summary">
             <strong style={view.mode === "detail" ? { overflowWrap: "anywhere", minWidth: 0 } : undefined}>{view.mode === "detail" && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(view.termsOrCreator || "")
@@ -74,7 +75,7 @@ export function TaskConfirmationCard({
               </button>
             ) : null}
           </div>
-        </div>}
+        </div> : null}
         {view.searchTermsNotice ? (
           <div className="task-final-field">
             <span>搜索词上限</span>
@@ -139,6 +140,7 @@ export function TaskConfirmationCard({
       ) : null}
       {error ? <p className="task-final-error" role="alert">{formatCreationErrorMessage(error)}</p> : null}
 
+      {view.upload ? <p className="task-upload-footer-note">{isReadOnly ? "此为历史配置快照。" : "确认前可在对话中添加、移除或替换附件。"}</p> : null}
       <div className="task-final-actions">
         <button type="button" className="mt-button mt-button-secondary" onClick={onOpenConfig}>
           <FileText size={14} aria-hidden="true" />
