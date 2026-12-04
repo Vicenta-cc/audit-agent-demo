@@ -9,6 +9,14 @@ from .tool_results import success_result
 
 class ReportAccountQueries:
     def _report_statistics(self, repository, spec):
+        if spec.get("accounts_applicability") == "not_applicable":
+            return {}, {
+                "accounts_applicability": "not_applicable", "comments_applicability": "not_applicable",
+                "scope": "uploaded_materials", "scope_description": "上传素材的账号和评论信息不适用。",
+                **dict.fromkeys(("publisher_account_count", "commenter_account_count", "distinct_account_count",
+                                 "published_post_count", "comment_count", "unresolved_comment_count", "unresolved_post_count")),
+                "account_counts_complete": False, "count_basis": "not_applicable",
+            }
         counts, _ = self._counts(repository, [spec])
         entries = counts[spec["task_id"]]
         totals, unresolved = Counter(), Counter()
@@ -97,6 +105,7 @@ class ReportAccountQueries:
                 "position": len(specs) + 1, "is_current_report": task_id == current,
                 "snapshot_hash": str(report.snapshot_hash),
                 "content_hash": str(report.content_hash),
+                **({"accounts_applicability": "not_applicable"} if getattr(report, "comment_audit_coverage", {}).get("applicability") == "not_applicable" else {}),
             })
         revision = self._query_hash([repository.corpus_revision, specs])
         return specs, revision
@@ -113,6 +122,7 @@ class ReportAccountQueries:
         )
         return {key: spec[key] for key in ("title", "position", "is_current_report")} | {
             "report_ref": token,
+            **({"accounts_applicability": "not_applicable"} if spec.get("accounts_applicability") == "not_applicable" else {}),
         }
 
     def _select_reports(self, session_id, tokens, specs, revision):
@@ -221,6 +231,21 @@ class ReportAccountQueries:
         repository = self._load_repository()
         specs, revision = self._report_catalog(repository)
         selected = self._select_reports(session_id, tokens, specs, revision)
+        if any(spec.get("accounts_applicability") == "not_applicable" for spec in selected):
+            tool = "compare_authorized_report_accounts"
+            _, _, page = self._query_page(
+                session_id, args, [], tool=tool,
+                query={"tasks": [spec["task_id"] for spec in selected], "role": role}, revision=revision,
+            )
+            return self._report_query_result(tool, {
+                "reports_compared": [self._report_card(session_id, spec, revision) for spec in selected],
+                "accounts_applicability": "not_applicable", "role": role,
+                "match_semantics": "not_applicable", "has_common_accounts": None,
+                "common_account_count": None, "common_publisher_count": None,
+                "common_commenter_count": None, "matched_account_count": None,
+                "accounts": [], "comparison_complete_for_stable_accounts": False,
+                "unresolved_activity_count": None, **page,
+            })
         counts, unresolved = self._counts(repository, selected)
 
         def intersection(kind):
@@ -259,6 +284,17 @@ class ReportAccountQueries:
         repository = self._load_repository()
         specs, revision = self._report_catalog(repository)
         selected = self._select_reports(session_id, [args["report_ref"]], specs, revision)
+        if selected[0].get("accounts_applicability") == "not_applicable":
+            tool = "list_report_accounts"
+            _, _, page = self._query_page(
+                session_id, args, [], tool=tool,
+                query={"task": selected[0]["task_id"], "role": role}, revision=revision,
+            )
+            return self._report_query_result(tool, {
+                "report": self._report_card(session_id, selected[0], revision),
+                "accounts_applicability": "not_applicable", "role": role,
+                "account_count": None, "accounts": [], "unresolved_activity_count": None, **page,
+            })
         counts, unresolved = self._counts(repository, selected)
         entries = counts[selected[0]["task_id"]]
         ordered = self._ordered(repository, {
@@ -279,12 +315,14 @@ class ReportAccountQueries:
 
     @staticmethod
     def _report_query_result(tool, data):
+        not_applicable = (data.get("accounts_applicability") == "not_applicable"
+                          or data.get("statistics", {}).get("accounts_applicability") == "not_applicable")
         return success_result(
-            tool=tool, result_kind=tool, content_state="bounded_directory_with_complete_counts",
+            tool=tool, result_kind=tool, content_state="not_applicable" if not_applicable else "bounded_directory_with_complete_counts",
             scope={"account_activity_scope": "selected_authorized_unified_reports"},
             authority_basis="current_authorized_unified_report_account_corpus",
-            data=data, not_loaded=["account activity details", "historical AuditFinding or Evidence"],
-            limitations=[
+            data=data, not_loaded=[] if not_applicable else ["account activity details", "historical AuditFinding or Evidence"],
+            limitations=["所选报告包含上传素材；平台账号统计及共同账号比较不适用，不能据此推断没有共同账号。"] if not_applicable else [
                 "Counts cover the full selected scope; accounts/reports contain only this page.",
                 "Only stable identities are compared; unresolved activities are excluded, not merged by nickname.",
                 "Session references are for tool navigation only and must not be displayed to users.",

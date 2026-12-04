@@ -10,6 +10,9 @@ from langgraph.graph import END, START, StateGraph
 from backend.audit_agent.manual_review import is_pending_report_review
 from backend.reporting.account_overview import (
     ReportAccountOverviewProjector,
+    UPLOAD_NOT_APPLICABLE,
+    is_uploaded_snapshot,
+    uploaded_account_projection,
     public_account_overview_projection,
 )
 from backend.reporting.comment_statistics import snapshot_comment_coverage
@@ -98,7 +101,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
                 "creator_account": self.report_source.creator_account_identity(snapshot.task_id),
                 "explicit_creator_target": self.report_source.has_explicit_creator_target(snapshot.task_id),
             }
-        projection = ReportAccountOverviewProjector.from_snapshot(
+        projection = uploaded_account_projection(snapshot) if is_uploaded_snapshot(snapshot) else ReportAccountOverviewProjector.from_snapshot(
             snapshot
         ).build(
             snapshot,
@@ -121,7 +124,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
     def _validate_snapshot(snapshot):
         from backend.audit_agent.limits import MAX_SUPPORTED_INVESTIGATION_POSTS
 
-        if not 1 <= len(snapshot.posts) <= MAX_SUPPORTED_INVESTIGATION_POSTS:
+        if not snapshot.posts or (not is_uploaded_snapshot(snapshot) and len(snapshot.posts) > MAX_SUPPORTED_INVESTIGATION_POSTS):
             raise ReportValidationError(
                 "validate_unified_snapshot",
                 [
@@ -173,7 +176,8 @@ class UnifiedAuditReportGraph(PassReportGraph):
                     "validate_unified_snapshot",
                     ["a safe post cannot contain a completed risk comment"],
                 )
-        return snapshot_comment_coverage(post.payload for post in snapshot.posts)
+        return snapshot_comment_coverage((post.payload for post in snapshot.posts),
+                                         applicable=not is_uploaded_snapshot(snapshot))
 
     @staticmethod
     def _section(
@@ -267,6 +271,8 @@ class UnifiedAuditReportGraph(PassReportGraph):
             )
         snapshot = self._snapshot(state["report_version_id"])
         comment_coverage = self._validate_snapshot(snapshot)
+        uploaded = is_uploaded_snapshot(snapshot)
+        subject = "上传文件" if uploaded else "帖子"
         groups = classify_unified_findings(snapshot.findings)
         findings = {finding.ref: finding for finding in snapshot.findings}
         counts = Counter(
@@ -305,6 +311,8 @@ class UnifiedAuditReportGraph(PassReportGraph):
             f"本报告汇总任务“{snapshot.display_name}”在{platform}平台完成的 "
             f"{len(snapshot.posts)} 条帖子审核结果：{'、'.join(outcome_parts)}。"
         )
+        if uploaded:
+            overview = f"本报告汇总任务“{snapshot.display_name}”的 {len(snapshot.posts)} 个上传文件审核结果：{'、'.join(outcome_parts)}。"
         if manual_count:
             collected = (snapshot.statistics.get("source_coverage") or {}).get("candidate_posts", len(snapshot.posts))
             overview = (
@@ -325,7 +333,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
         risk_refs = groups["reject"] + groups["review"]
         if risk_refs:
             paragraphs = [
-                f"本次共有 {len(risk_refs)} 条风险帖子，以下按处置优先级展示。"
+                f"本次共有 {len(risk_refs)} 条风险{subject}，以下按处置优先级展示。"
             ]
             claims = []
             for label, key in (("建议拒绝", "reject"), ("建议复审", "review")):
@@ -340,14 +348,14 @@ class UnifiedAuditReportGraph(PassReportGraph):
                 sections,
                 number="2",
                 kind="risk_post_analysis",
-                title="风险帖子分析",
+                title=f"风险{subject}分析",
                 paragraphs=paragraphs,
                 claims=claims,
             )
 
         if groups["safe"]:
             paragraphs = [
-                f"本次共有 {len(groups['safe'])} 条帖子审核通过。"
+                f"本次共有 {len(groups['safe'])} 条{subject}审核通过。"
             ]
             claims = []
             for ref in groups["safe"]:
@@ -358,7 +366,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
                 sections,
                 number="3",
                 kind="safe_post_analysis",
-                title="安全帖子分析",
+                title=f"安全{subject}分析",
                 paragraphs=paragraphs,
                 claims=claims,
             )
@@ -366,9 +374,9 @@ class UnifiedAuditReportGraph(PassReportGraph):
         if groups["pending"]:
             paragraphs = []
             if manual_count:
-                paragraphs.append(f"{manual_count} 条帖子因供应商拦截而未能判定风险等级，需人工复核。")
+                paragraphs.append(f"{manual_count} 条{subject}因供应商拦截而未能判定风险等级，需人工复核。")
             if pending_count > manual_count:
-                paragraphs.append("以下帖子存在审核决定与风险等级不一致的情况，不能直接归为安全。")
+                paragraphs.append(f"以下{subject}存在审核决定与风险等级不一致的情况，不能直接归为安全。")
             claims = []
             for ref in groups["pending"]:
                 text, claim = self._post_claim(snapshot, findings[ref])
@@ -378,7 +386,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
                 sections,
                 number="4",
                 kind="pending_post_analysis",
-                title="待人工复核" if pending_count == manual_count else "待确认帖子分析",
+                title="待人工复核" if pending_count == manual_count else f"待确认{subject}分析",
                 paragraphs=paragraphs,
                 claims=claims,
             )
@@ -389,7 +397,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
             number="5",
             kind="account_activity_overview",
             title="账号关联分析",
-            paragraphs=[
+            paragraphs=[UPLOAD_NOT_APPLICABLE] if uploaded else [
                 f"本次冻结样本记录到具有稳定标识的发布账号 "
                 f"{account_statistics['post_author_account_count']} 个、评论账号 "
                 f"{account_statistics['comment_author_account_count']} 个，去重后共 "
@@ -399,9 +407,9 @@ class UnifiedAuditReportGraph(PassReportGraph):
         )
         recommendations = list(coverage_note)
         if counts["reject"]:
-            recommendations.append("优先复核并处置建议拒绝的帖子及其直接证据。")
+            recommendations.append(f"优先复核并处置建议拒绝的{subject}及其直接证据。")
         if groups["review"]:
-            recommendations.append("对建议复审的帖子补充上下文后再作最终处置。")
+            recommendations.append(f"对建议复审的{subject}补充上下文后再作最终处置。")
         if manual_count:
             recommendations.append("请人工复核供应商拦截的环节，补齐依据后再判定风险等级。")
         if pending_count > manual_count:
@@ -432,13 +440,20 @@ class UnifiedAuditReportGraph(PassReportGraph):
                 "部分帖子的评论列表没有完整保存，因此不能据此判断“没有评论风险”。"
             )
         methodology_paragraphs = [
-            f"本报告只覆盖当前列出的 {len(snapshot.posts)} 条帖子和已经完成审核的评论，"
+            f"本报告只覆盖当前列出的 {len(snapshot.posts)} 条{subject}和已经完成审核的评论，"
             "不代表相关账号的其他内容或后续内容。",
             "报告由系统根据生成时保存的审核结果自动整理；"
             "每条结论都可以回到对应帖子和原审核记录核对。",
             comment_scope,
             *partial_coverage_paragraphs(snapshot),
         ]
+        if uploaded:
+            methodology_paragraphs = [
+                f"本报告仅覆盖当前列出的 {len(snapshot.posts)} 个上传文件的已完成审核内容。",
+                "每条结论可回到对应上传文件和原审核记录核对；未完成审核的材料不作为安全依据。",
+                UPLOAD_NOT_APPLICABLE,
+                *partial_coverage_paragraphs(snapshot),
+            ]
         self._section(
             sections,
             number="7",
@@ -453,10 +468,10 @@ class UnifiedAuditReportGraph(PassReportGraph):
             title="附录",
             paragraphs=[
                 (
-                    f"附录收录本报告全部 {len(snapshot.posts)} 条帖子、审核结论和相关依据，"
+                    f"附录收录本报告全部 {len(snapshot.posts)} 条{subject}、审核结论和相关依据，"
                     "可用于逐条核对。"
                     if snapshot.evidence
-                    else f"附录收录本报告全部 {len(snapshot.posts)} 条帖子及其审核结论，"
+                    else f"附录收录本报告全部 {len(snapshot.posts)} 条{subject}及其审核结论，"
                     "可用于逐条核对。"
                 )
             ],
@@ -493,6 +508,9 @@ class UnifiedAuditReportGraph(PassReportGraph):
         )
         document = body["report_document"]
         body["account_model"] = public_projection
+        if account_projection["statistics"].get("accounts_applicability") == "not_applicable":
+            document["statistics"].pop("source_task_identity", None)
+            document["report_metadata"]["investigation_scope"] = "结论仅适用于本次实际完成审核的上传文件及所用审核规则。"
         for key in (
             "account_coverage_statistics",
             "default_active_comment_entries",

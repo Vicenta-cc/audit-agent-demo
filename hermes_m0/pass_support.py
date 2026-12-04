@@ -21,6 +21,61 @@ from .schemas import M2_ACCOUNT_ACTIVITY_TOOLS, REPORT_STATISTICS_DESCRIPTION
 from .service import ToolInputError, _require_string
 
 
+# Content-only fields from persisted image/video analyses. Provider diagnostics,
+# raw responses and storage locations are deliberately outside this projection.
+_MEDIA_CONTENT_FIELDS = frozenset({
+    "index", "position", "frame_id", "frame_ids", "frame_index", "frame_number",
+    "segment_id", "state_id", "timestamp", "start", "end", "start_ts", "end_ts",
+    "duration", "text", "text_zh", "translation_zh", "original_text",
+    "translated_text", "language", "ocr_text", "ocr_text_zh", "ocr_language",
+    "visual_summary", "segment_summary", "summary", "benign_context", "safe_context",
+    "audit_status", "completion_status", "segment_score", "segment_level",
+    "risk_level", "reason", "description", "confidence", "translation",
+    "segments", "states", "frames", "analysis", "ocr_chunks", "asr_chunks",
+    "visual_risks", "ocr_risks", "asr_risks", "risk_items", "library_reviews",
+    "risk_library_id", "risk_library_label", "rule_id", "rule_name",
+    "matched_exemption_ids", "evidence", "content", "translated",
+    "items", "source_text", "ocr_chunk_id", "asr_chunk_id", "source_segment_ids",
+    "source_segment_id", "source_text_dolphin", "source_text_mms", "consistency",
+})
+
+
+def _media_content(value):
+    if isinstance(value, dict):
+        return {key: _media_content(child) for key, child in value.items()
+                if key in _MEDIA_CONTENT_FIELDS}
+    if isinstance(value, list):
+        return [_media_content(child) for child in value]
+    return value
+
+
+def project_frozen_media_content(payload, content):
+    """Enrich existing caption/transcript contracts from frozen content only."""
+    source = payload.get("source_content") or {}
+    if source.get("image_analyses"):
+        content["images"] = [_media_content(image) for image in source["image_analyses"]]
+    for video, projected in zip(source.get("video_results") or [], content["videos"]):
+        for key in ("duration", "timeline_frames", "frames", "segment_reviews", "ocr_track"):
+            if key in video:
+                projected[key] = _media_content(video[key])
+        transcript = video.get("transcript")
+        if isinstance(transcript, dict):
+            speech = projected["speech_transcript"]
+            speech.setdefault("original_text", str(transcript.get("text") or ""))
+            translation = transcript.get("translation") or {}
+            speech.setdefault("translated_text", str(transcript.get("text_zh") or translation.get("text") or ""))
+            for key in ("segments", "language", "completion_status"):
+                if key in transcript:
+                    speech[key] = _media_content(transcript[key])
+    attachment = payload.get("upload_attachment")
+    if isinstance(attachment, dict):
+        content["upload_attachment"] = {key: deepcopy(attachment[key]) for key in
+            ("id", "attachment_id", "filename", "media_type", "order") if key in attachment}
+        if "upload_order" in payload:
+            content["upload_order"] = payload["upload_order"]
+    return content
+
+
 def project_pass_content(payload):
     source = payload.get("source_content") or {}
     videos = []
@@ -49,7 +104,7 @@ def project_pass_content(payload):
                 },
             }
         )
-    return {
+    return project_frozen_media_content(payload, {
         "author_caption": str(
             source.get("desc")
             or source.get("title")
@@ -60,7 +115,7 @@ def project_pass_content(payload):
             source.get("desc_zh") or source.get("title_zh") or ""
         ),
         "videos": videos,
-    }
+    })
 
 
 class SnapshotAccountData:
@@ -110,6 +165,8 @@ class SnapshotAccountData:
             if task in self._tasks:
                 raise ValueError("duplicate authorized task")
             self._tasks[task] = {"task_display_name": repo.report.title}
+            if getattr(repo, "comment_audit_coverage", {}).get("applicability") == "not_applicable":
+                continue
             if getattr(repo, "account_source", "") != "report_snapshot" and repo.template_kind not in {"all_pass", "single_risk_post", "unified_audit", "selected_existing_audits"}:
                 if (
                     legacy_corpus is None
@@ -366,9 +423,9 @@ class PassReportToolService(ReportTaskInvestigationToolService):
                     "preview": p.body[:700],
                     "decision": finding.decision,
                     "risk_level": finding.risk_level,
-                    "comment_count": len(
+                    "comment_count": (None if self.repository.comment_audit_coverage.get("applicability") == "not_applicable" else len(
                         self.repository._report_comments_by_post.get(p.id, ())
-                    ),
+                    )),
                 }
             )
         with_batch.commit()
@@ -533,6 +590,17 @@ class PassReportToolService(ReportTaskInvestigationToolService):
         record = self.refs.resolve(session_id, args["post_ref"], expected_kind="post")
         post = self.repository.post(record.object_id)
         self._validate_post_record(record, post)
+        if self.repository.comment_audit_coverage.get("applicability") == "not_applicable":
+            return self._success(
+                tool="list_post_comments", result_kind="snapshot_comments",
+                content_state="not_applicable",
+                data={"post_ref": args["post_ref"], "risk_filter": risk_filter,
+                      "applicability": "not_applicable", "scope": "uploaded_materials",
+                      "total_count": None, "matched_count": None, "returned_count": 0,
+                      "comments": [], "cursor": None, "has_more": False,
+                      "audit_coverage": dict(self.repository.comment_audit_coverage)},
+                not_loaded=[], limitations=["上传素材的账号和评论信息不适用。"],
+            )
         all_comments = self.repository._report_comments_by_post.get(post.id, ())
         comments = tuple(
             comment

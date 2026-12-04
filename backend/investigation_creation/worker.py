@@ -666,7 +666,7 @@ class InvestigationWorker:
                         run.job_id,
                         on_generation_started=bind_generation,
                         **({'verified_configuration': self.execution_adapter.verify_run_job(run)}
-                           if parse_confirmed_configuration_snapshot(run.confirmed_configuration).execution.crawl_mode == 'detail' else {}),
+                           if parse_confirmed_configuration_snapshot(run.confirmed_configuration).execution.crawl_mode in {'detail', 'upload'} else {}),
                     )
                     lease.assert_owned()
             return self._complete_published_report(run, report_version_id)

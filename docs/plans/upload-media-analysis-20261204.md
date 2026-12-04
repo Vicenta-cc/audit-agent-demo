@@ -24,8 +24,8 @@ Every implementation step: targeted tests -> independent code-reviewer + archite
 1. [COMPLETE] Uploaded assets, bounded validation, authorized upload/read API, durable attachment messages/recovery. Existing text turns remain valid.
 2. [COMPLETE] Upload source contracts, existing draft configuration tool and attachment mutations, resource validation, preview and frozen execution.
 3. [COMPLETE] Task staging and ingestion, worker/pipeline reuse, count/scope behavior, cancellation and recovery.
-4. [IN PROGRESS] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
-5. [PENDING] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
+4. [COMPLETE] Unified report account applicability, archived media, full frozen content and failed coverage for existing Q&A.
+5. [IN PROGRESS] Actual investigation composer, upload states, attachment messages and draft previews; no old mock UI.
 6. [PENDING] Integrated tests, old-mode regressions, real tiny media smoke, final independent review.
 
 ## Acceptance
@@ -57,3 +57,10 @@ Text and attachment-only/mixed turns, refresh and retries; formal/temporary rule
 - Independent code-reviewer APPROVE and architect CLEAR. Fixed review findings before approval: validate all frozen raw fields before resume/model use; ingest metadata before per-file staging; recover expired upload leases through existing analysis continuation; reset crashed claims under existing execution fences; retain user pause/stop and expose explicit resume even before first ingestion.
 - Focused upload plus existing Worker/startup suite: 76 passed. Final recovery/action suite: 25 passed, including six actual Worker -> adapter -> Pipeline -> persisted-results completion cases; auditors mocked, real media bytes used. Earlier platform review/media suite: 49 passed; single-post/authority/geographic: 34 passed; ingestion/triage/limits: 55 passed. Syntax and diff checks passed.
 - Existing validation limitation: five old triage pipeline tests have mocks missing author_profile_url; executor reproduced failure against HEAD pipeline code. Unrelated fixture repair excluded. Live provider calls remain untested.
+
+### Step 4 — frozen reports and existing report Q&A
+
+- Extended the existing verified report source to freeze full upload identity/order and failed-file coverage, actual OCR/ASR/visual/frame content, task archives, and explicit account/comment non-applicability. Existing report/detail/comment/account tools and presentation APIs reuse that frozen data; directories use actual report size, so item 31 is reachable.
+- Independent code-reviewer APPROVE (25 Python files, zero unresolved findings); architect CLEAR. Review fixes preserve real pipeline chunk fields, propagate N/A through account comparisons and presentation re-projection, and remove the obsolete three-page directory ceiling without changing platform admission caps.
+- Upload/report regression: 169 passed. Account/content supplemental run: 56 passed. Final paging test passed including batch defaults/limit100. Final presentation tests: 12 passed, 13 skipped because historical report database environment paths are not configured. Independent final upload/unified graph rerun: 93 passed. Syntax and diff checks passed.
+- Actual PNG/MP4 archive and HTTP Range tests pass after original upload deletion. Live audit providers remain mocked. Broader old suites retain known WAL fixture failures and one fixture missing snapshot.statistics; representative baseline reproduction confirmed, no assertions relaxed.

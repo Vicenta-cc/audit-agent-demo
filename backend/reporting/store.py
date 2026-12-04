@@ -993,6 +993,8 @@ class ReportStore:
             snapshot_body["collection_recovery_hash"] = stable_hash(recovery)
         if statistics.get("geographic_coverage"):
             snapshot_body["geographic_coverage_hash"] = stable_hash(statistics["geographic_coverage"])
+        if (statistics.get("source_task_identity") or {}).get("media_source") == "upload":
+            snapshot_body["source_coverage_hash"] = stable_hash(statistics["source_coverage"])
         snapshot_hash = stable_hash(snapshot_body)
         if manifest.get("snapshot_hash") and manifest["snapshot_hash"] != snapshot_hash:
             raise ReportGenerationError("frozen Snapshot hash does not match payloads")
@@ -1408,7 +1410,13 @@ class ReportStore:
                 "ReportVersion Account projection disagrees with the published body"
             )
         entries = projection.get("entries") or []
-        if not isinstance(entries, list) or not entries:
+        from backend.reporting.account_overview import is_uploaded_snapshot, uploaded_account_projection
+        uploaded = projection.get("statistics", {}).get("accounts_applicability") == "not_applicable"
+        if uploaded:
+            snapshot = self.load_immutable_snapshot(report_version_id)
+            if not is_uploaded_snapshot(snapshot) or projection != uploaded_account_projection(snapshot):
+                raise ReportGenerationError("report Account not-applicable projection lacks frozen upload identity")
+        if not isinstance(entries, list) or (not entries and not uploaded):
             raise ReportGenerationError("report Account projection has no entries")
         targets = [item for item in entries if item.get("is_target_account")]
         post_authors = [item for item in entries if "post_author" in item.get("roles", [])]
@@ -1426,6 +1434,8 @@ class ReportStore:
             "default_active_comment_account_count": len(defaults),
             "full_account_index_available": True,
         }
+        if uploaded:
+            expected_statistics.update(full_account_index_available=False, accounts_applicability="not_applicable", comments_applicability="not_applicable")
         if projection.get("statistics") != expected_statistics:
             raise ReportGenerationError("report Account statistics do not match entries")
         if sorted(int(item["target_display_ordinal"]) for item in targets) != list(
@@ -1965,6 +1975,10 @@ class ReportStore:
         }
         if stable_hash(identity) != projection["projection_hash"]:
             raise ReportGenerationError("stored report Account projection hash mismatch")
+        if is_account_overview and projection["statistics"].get("accounts_applicability") == "not_applicable":
+            from backend.reporting.account_overview import uploaded_account_projection
+            if projection != uploaded_account_projection(self.load_immutable_snapshot(report_version_id)):
+                raise ReportGenerationError("stored Account applicability differs from frozen upload source")
         if include_internal:
             return projection
 

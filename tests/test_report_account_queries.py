@@ -276,3 +276,81 @@ def test_statistics_scope_and_reference_validation(query_service):
     service.authorized_report_repositories = reports[1:]
     assert not call("get_report_account_statistics", args)["ok"]
     assert not call("get_report_account_statistics")["ok"]
+
+
+@pytest.fixture
+def upload_query_service(query_service):
+    service, repository, reports, call, old_refs, bind = query_service
+    reports[2].comment_audit_coverage = {'applicability': 'not_applicable'}
+    catalog = call('list_authorized_reports')['data']['reports']
+    return service, call, catalog, old_refs
+
+
+def test_upload_report_card_and_directory_are_not_applicable(upload_query_service):
+    _, call, catalog, _ = upload_query_service
+    assert 'accounts_applicability' not in catalog[0]
+    assert catalog[2]['accounts_applicability'] == 'not_applicable'
+    result = call('list_report_accounts', {'report_ref': catalog[2]['report_ref']})
+    assert result['ok'], result
+    assert result['content_state'] == 'not_applicable'
+    assert result['data']['account_count'] is None
+    assert result['data']['unresolved_activity_count'] is None
+    assert result['data']['accounts'] == []
+    assert result['data']['report'] == catalog[2]
+    assert result['not_loaded'] == []
+
+
+@pytest.mark.parametrize('role', ['any', 'post_author', 'comment_author'])
+def test_upload_selected_comparison_is_not_zero_common_accounts(upload_query_service, role):
+    _, call, catalog, _ = upload_query_service
+    selected = [catalog[i]['report_ref'] for i in (0, 2)]
+    result = call('compare_authorized_report_accounts', {'report_refs': selected, 'role': role})
+    assert result['ok'], result
+    assert result['content_state'] == 'not_applicable'
+    data = result['data']
+    assert data['accounts_applicability'] == 'not_applicable'
+    assert data['comparison_complete_for_stable_accounts'] is False
+    for field in ('has_common_accounts', 'common_account_count', 'common_publisher_count',
+                  'common_commenter_count', 'matched_account_count', 'unresolved_activity_count'):
+        assert data[field] is None
+    assert data['reports_compared'] == [catalog[i] for i in (0, 2)]
+    assert data['accounts'] == [] and not data['has_more']
+    # Other authorized uploads do not change a platform-only selection.
+    platform = call('compare_authorized_report_accounts', {
+        'report_refs': [catalog[i]['report_ref'] for i in (0, 1)]})
+    assert platform['data']['common_account_count'] == 27
+    assert platform['data']['comparison_complete_for_stable_accounts'] is True
+
+
+@pytest.mark.parametrize('tool', ['list_report_accounts', 'compare_authorized_report_accounts'])
+@pytest.mark.parametrize('extra', [{'limit': 0}, {'limit': 21}, {'limit': True}, {'cursor': 'invented'}, {'role': 'bad'}])
+def test_not_applicable_still_validates_query_parameters(upload_query_service, tool, extra):
+    _, call, catalog, _ = upload_query_service
+    args = {'report_ref': catalog[2]['report_ref']} if tool == 'list_report_accounts' else {
+        'report_refs': [catalog[i]['report_ref'] for i in (0, 2)]}
+    assert not call(tool, {**args, **extra})['ok']
+
+
+def test_upload_queries_still_enforce_session_revision_and_authorization(upload_query_service):
+    service, call, catalog, old_refs = upload_query_service
+    refs = [catalog[i]['report_ref'] for i in (0, 2)]
+    assert not call('compare_authorized_report_accounts', {'report_refs': refs}, 'second')['ok']
+    assert not call('compare_authorized_report_accounts', {'report_refs': [refs[1], refs[1]]})['ok']
+    assert not call('list_report_accounts', {'report_ref': old_refs[2]})['ok']
+    service.authorized_report_repositories = service.authorized_report_repositories[:2]
+    assert not call('compare_authorized_report_accounts', {'report_refs': refs})['ok']
+    assert not call('list_report_accounts', {'report_ref': refs[1]})['ok']
+
+
+def test_two_upload_reports_cannot_produce_a_completed_account_comparison(query_service):
+    _, _, reports, call, _, _ = query_service
+    for report in reports[:2]:
+        report.comment_audit_coverage = {'applicability': 'not_applicable'}
+    catalog = call('list_authorized_reports')['data']['reports']
+    response = call('compare_authorized_report_accounts', {
+        'report_refs': [report['report_ref'] for report in catalog[:2]]})
+    assert response['ok'], response
+    assert response['data']['common_account_count'] is None
+    assert response['data']['comparison_complete_for_stable_accounts'] is False
+    assert all(report['accounts_applicability'] == 'not_applicable'
+               for report in response['data']['reports_compared'])

@@ -24,6 +24,20 @@ SCOPE = "结论仅适用于本次实际完成审核的帖子、已审核评论�
 
 def partial_coverage_paragraphs(snapshot) -> list[str]:
     coverage = snapshot.statistics.get("source_coverage") or {}
+    from backend.reporting.account_overview import is_uploaded_snapshot
+    if is_uploaded_snapshot(snapshot):
+        materials = coverage.get("uploaded_materials") or []
+        paragraphs = [
+            f"本任务共有 {len(materials)} 个上传文件，{len(snapshot.posts)} 个已保存审核记录并纳入报告；未完成审核的文件不计入风险比例。"
+        ]
+        for material in materials:
+            if material.get("status") != "completed":
+                paragraphs.append(
+                    f"上传文件 {material.get('filename') or material.get('asset_id') or '未记录'}："
+                    f"状态 {material.get('status') or '未完成'}；"
+                    f"原因 {material.get('reason') or '尚无完整审核记录'}。"
+                )
+        return paragraphs
     failures = coverage.get("excluded_failed_posts") or []
     paragraphs = []
     if coverage.get("collection_incomplete"):

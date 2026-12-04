@@ -11,7 +11,11 @@ from typing import Any
 COUNT_FIELDS = ('total', 'completed', 'failed', 'pending', 'unknown', 'risk', 'no_risk', 'risk_unknown')
 
 
-def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicable: bool = True) -> dict[str, Any]:
+    if not applicable:
+        return {"available": False, "applicability": "not_applicable",
+                "scope": "uploaded_media_without_platform_comments",
+                "missing_post_count": 0, **dict.fromkeys(COUNT_FIELDS)}
     statuses: Counter[str] = Counter()
     risks: Counter[str] = Counter()
     missing_posts = 0

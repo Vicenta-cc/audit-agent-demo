@@ -4142,6 +4142,8 @@ class AuditPipeline:
         return keys
 
     def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
         creator = {}
         for key in self._author_keys(item):
             creator = (creators_by_key or {}).get(key) or {}

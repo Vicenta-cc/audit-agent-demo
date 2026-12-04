@@ -1414,8 +1414,8 @@ class R31ReportAdapter:
     def _verified_source_options(self, task_id, configuration):
         if configuration is None:
             return {}
-        if configuration.get("crawl_mode") != "detail":
-            raise ValueError("task-scoped report source requires a single-post configuration")
+        if configuration.get("crawl_mode") not in {"detail", "upload"}:
+            raise ValueError("task-scoped report source requires a supported frozen configuration")
         from backend.reporting.integration_source import CanonicalReportSource
         return {"source": CanonicalReportSource(self.store.db_path, settings.outputs_dir,
             task_id=task_id, verified_execution=configuration)}

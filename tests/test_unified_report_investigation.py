@@ -41,9 +41,9 @@ def test_unified_overview_prompt_and_schema_support_bounded_post_directory():
     assert "报告的大概内容是什么" in UNIFIED_REPORT_SYSTEM_PROMPT
     assert "先调用read_report" in UNIFIED_REPORT_SYSTEM_PROMPT
     assert "不得只讲风险帖而遗漏安全帖" in UNIFIED_REPORT_SYSTEM_PROMPT
-    assert "1至30条帖子" in read_report["description"]
+    assert "当前冻结统一审核报告" in read_report["description"]
     assert "第一页最多10条" in read_report["description"]
-    assert list_report_posts["parameters"]["properties"]["page"]["maximum"] == 3
+    assert "maximum" not in list_report_posts["parameters"]["properties"]["page"]
     assert list_post_comments["parameters"]["properties"]["risk_filter"][
         "enum"
     ] == ["all", "risk", "no_risk", "unknown"]

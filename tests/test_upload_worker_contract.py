@@ -15,8 +15,8 @@ from test_investigation_creation_conversation import creation_stack
 from test_upload_draft_binding import source, P
 
 
-def prepared(stack, count=31, validator=None, pipeline_factory=None):
-    app, session, assets, command = source(stack, count=count)
+def prepared(stack, count=31, validator=None, pipeline_factory=None, uploads=None):
+    app, session, assets, command = source(stack, count=count, uploads=uploads)
     draft = app.create_draft(command, principal=P, session_id=session.id)
     queued = app.confirm_and_queue(ConfirmAndQueueCommand(draft_id=draft.id, expected_revision=1,
         confirmed=True, idempotency_key='worker'), principal=P)

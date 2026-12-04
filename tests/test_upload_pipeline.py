@@ -62,6 +62,7 @@ def task(tmp_path, monkeypatch):
         calls.append(subject.note_id)
         assert len(subject.local_image_paths + subject.local_video_paths) == 1
         assert not subject.image_urls and not subject.video_urls
+        assert subject.author == {}
         return dict(note_id=subject.note_id, title=subject.title, platform='local', summary='checked',
                     risk_level='none', decision='pass', evidence=[], comments=[], categories=[])
     monkeypatch.setattr(module.AuditPipeline, '_analyze_subject_with_capacity', audit)

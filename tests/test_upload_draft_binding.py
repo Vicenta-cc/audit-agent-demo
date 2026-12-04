@@ -8,10 +8,18 @@ from test_ruleset_proposal_presentation import content
 from test_investigation_rounds import rounds
 
 
-def source(stack, count=2):
+def source(stack, count=2, uploads=None):
     app = stack['app_service']
     session = stack['conversation'].create_session(principal=P)
-    assets = [upload(stack, session.id, str(i)) for i in range(count)]
+    if uploads is None:
+        assets = [upload(stack, session.id, str(i)) for i in range(count)]
+    else:
+        import asyncio
+        from io import BytesIO
+        from starlette.datastructures import UploadFile
+        assets = [asyncio.run(app.attachments.receive(UploadFile(BytesIO(data), filename=name),
+            principal=P.id, session_id=session.id, idempotency_key=str(i)))
+            for i, (name, data) in enumerate(uploads)]
     stack['conversation'].accept_message(session.id, client_message_id='sent', content='', principal=P,
                                          attachment_ids=[a['id'] for a in assets])
     manifest = app.build_upload_manifest([a['id'] for a in assets], principal=P, session_id=session.id)

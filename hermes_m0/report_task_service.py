@@ -1121,7 +1121,9 @@ class ReportTaskInvestigationToolService:
                     "display_name": post.author.display_name,
                     "platform": post.author.platform,
                 }
-                if self.account_activity is not None:
+                if self._real_repository().comment_audit_coverage.get("applicability") == "not_applicable":
+                    author["applicability"] = "not_applicable"
+                elif self.account_activity is not None:
                     author_account_ref = self.account_activity.expose_post_author(
                         session_id,
                         task_id=self.repository.fixture.provenance.source_task_id,

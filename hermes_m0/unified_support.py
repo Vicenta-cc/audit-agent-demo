@@ -1,11 +1,9 @@
-"""Read-only tools for published one-to-thirty-post unified audit reports."""
+"""Read-only tools for the authorized frozen unified audit report."""
 
 from __future__ import annotations
 
 import json
 from copy import deepcopy
-
-from backend.audit_agent.limits import MAX_SUPPORTED_INVESTIGATION_POSTS
 
 from .comment_batches import COMMENT_SOURCE_CONTEXT, READ_COMMENT_DELIVERY, read_delivery
 from .pass_support import PassReportToolService, pass_tool_schemas
@@ -19,9 +17,6 @@ from .service import (
 
 
 POST_DIRECTORY_PAGE_SIZE = 10
-MAX_POST_DIRECTORY_PAGES = (
-    MAX_SUPPORTED_INVESTIGATION_POSTS + POST_DIRECTORY_PAGE_SIZE - 1
-) // POST_DIRECTORY_PAGE_SIZE
 DEFAULT_PUBLISHER_ENTRY_LIMIT = 5
 DEFAULT_COMMENTER_ENTRY_LIMIT = 5
 
@@ -40,7 +35,6 @@ LIST_REPORT_POSTS = {
             "page": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": MAX_POST_DIRECTORY_PAGES,
                 "description": "从1开始的目录页码；每页固定最多10条。",
             }
         },
@@ -141,6 +135,11 @@ class UnifiedAuditReportToolService(PassReportToolService):
     def _list_post_comments(self, session_id, args, *, turn_id=""):
         from .comment_batches import read_batch, session_state
         if "batch_action" in args:
+            if self.repository.comment_audit_coverage.get("applicability") == "not_applicable":
+                if args["batch_action"] not in {"start", "continue"}:
+                    raise ToolInputError("invalid_arguments", "invalid comment batch action")
+                return self._comment_page(session_id,
+                    {"limit": 5, **{key: value for key, value in args.items() if key != "batch_action"}}, max_limit=100)
             return read_batch(self, session_id, args, turn_id)
         if turn_id in session_state(self, session_id)["pages"]:
             raise ToolInputError("comment_batch_turn_limit", "本轮已准备一批评论，请结束回答，等待用户继续。")
@@ -198,20 +197,13 @@ class UnifiedAuditReportToolService(PassReportToolService):
 
     def _list_report_posts(self, session_id, args):
         _require_exact_keys(args, {"page"}, required={"page"})
-        page = _require_int(
-            args["page"], "page", minimum=1, maximum=MAX_POST_DIRECTORY_PAGES
-        )
         posts = tuple(self.repository.ordered_posts())
         page_count = max(
             1,
             (len(posts) + POST_DIRECTORY_PAGE_SIZE - 1)
             // POST_DIRECTORY_PAGE_SIZE,
         )
-        if page > page_count:
-            raise ToolInputError(
-                "invalid_arguments",
-                f"page must be between 1 and {page_count} for this report",
-            )
+        page = _require_int(args["page"], "page", minimum=1, maximum=page_count)
         offset = (page - 1) * POST_DIRECTORY_PAGE_SIZE
         selected = posts[offset : offset + POST_DIRECTORY_PAGE_SIZE]
         cards = self._post_cards(session_id, selected, "list_report_posts")
@@ -255,6 +247,11 @@ class UnifiedAuditReportToolService(PassReportToolService):
         }
 
     def _default_account_entries(self, session_id):
+        if self.repository.comment_audit_coverage.get("applicability") == "not_applicable":
+            return [], {"applicability": "not_applicable", "scope": "上传文件不包含平台账号信息。",
+                        "publisher_account_count": None, "commenter_account_count": None,
+                        "distinct_account_count": None, "displayed_publisher_count": 0,
+                        "displayed_commenter_count": 0}
         if self.account_activity is None:
             return [], {
                 "publisher_account_count": 0,
@@ -361,7 +358,7 @@ def unified_tool_schemas():
             schema["parameters"]["required"] = ["post_ref"]
         if schema["name"] == "read_report":
             schema["description"] = (
-                "读取当前1至30条帖子新增统一审核报告的概览、完整统计、第一页最多10条"
+                "读取当前冻结统一审核报告的概览、完整统计、第一页最多10条"
                 "冻结帖子预览，以及最多5个默认发帖者和5个活跃评论者入口。"
                 "回答报告概况时先使用本工具；帖子超过10条时使用list_report_posts读取"
                 "其他目录页。预览包含可供read_posts继续读取的当前会话引用。"
@@ -379,7 +376,7 @@ def unified_tool_schemas():
     return schemas
 
 
-UNIFIED_REPORT_SYSTEM_PROMPT = f"""你是新增统一审核报告的问答助手。当前报告包含1至{MAX_SUPPORTED_INVESTIGATION_POSTS}条冻结帖子，可能同时存在审核通过、建议复审、建议拒绝或待确认结果。只使用当前会话工具返回的已授权资料，禁止自行重新审核、改变既有结论、猜测缺失内容或泄露内部标识和路径。
+UNIFIED_REPORT_SYSTEM_PROMPT = f"""你是新增统一审核报告的问答助手。当前报告包含已冻结的帖子或上传文件，可能同时存在审核通过、建议复审、建议拒绝或待确认结果。只使用当前会话工具返回的已授权资料，禁止自行重新审核、改变既有结论、猜测缺失内容或泄露内部标识和路径。
 用户询问“这个报告的大概内容是什么”、报告概览或结果分布时，先调用read_report。read_report返回完整统计和第一页最多{POST_DIRECTORY_PAGE_SIZE}条帖子目录；概览问题可据此回答并说明当前展示数量，不要为概览自动展开正文。用户明确要求列出全部帖子、全部安全帖或全部风险帖时，继续调用list_report_posts读取所有尚未加载的目录页，再完整回答，不得只讲风险帖而遗漏安全帖，也不得把预览扩写成尚未读取的正文。
 用户要求展开“第几条帖子”“第几条安全帖”、帖子正文、ASR、翻译、完整审核理由或多个帖子的比较时，优先复用当前会话历史目录中已验证的引用；尚未展示目标时，调用read_report或直接调用包含该全局序号的list_report_posts页面，再调用read_posts。read_posts每次最多读取5条，可以分批读取后统一回答；不使用主题发现工具。需要按主题判断时读取相关目录页和帖子，证据不足就明确说明，不能拿不相关帖子补足。
 解释为什么通过、复审或拒绝，必须归因于read_posts返回的原审核说明及可核对材料。需要材料目录时调用list_evidence，需要具体材料原文时调用read_evidence；没有独立材料时明确说明结论依据仅为原审核说明，不能伪造Finding或Evidence。所有评论使用list_post_comments；未审核或审核失败的评论不等于无风险，帖子风险不能传递给评论。
