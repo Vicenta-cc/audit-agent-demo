@@ -7,14 +7,14 @@
   },
   "inference_settings": {
     "comment_audit": {
-      "model": "qwen3.7-plus",
-      "enable_thinking": true,
+      "model": "qwen3.8-max",
+      "enable_thinking": false,
       "max_tokens": 6000,
       "request_timeout": 120
     },
     "fusion_audit": {
-      "model": "qwen3.7-plus",
-      "enable_thinking": true,
+      "model": "qwen3.8-max",
+      "enable_thinking": false,
       "max_tokens": 3000,
       "request_timeout": 120
     }
