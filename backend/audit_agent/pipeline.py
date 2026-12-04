@@ -4750,7 +4750,8 @@ class AuditPipeline:
                 allowed_risk_levels = {"low", "medium", "high"}
                 if allow_none_risk_level:
                     allowed_risk_levels.add("none")
-                if container["risk_level"] not in allowed_risk_levels:
+                if (not isinstance(container["risk_level"], str)
+                        or container["risk_level"] not in allowed_risk_levels):
                     raise AuditProviderCallError(
                         "visual Provider response has invalid risk_level"
                     )
@@ -4812,12 +4813,10 @@ class AuditPipeline:
                     )
                 normalized["risk_library_id"] = library_id
                 normalized["risk_library_label"] = library_label
-            if "segment_level" in value and value["segment_level"] not in {
-                "none",
-                "low",
-                "medium",
-                "high",
-            }:
+            if "segment_level" in value and (
+                not isinstance(value["segment_level"], str)
+                or value["segment_level"] not in {"none", "low", "medium", "high"}
+            ):
                 raise AuditProviderCallError(
                     "visual Provider response has invalid segment_level"
                 )
@@ -9365,11 +9364,17 @@ class AuditPipeline:
         """Atomic private files; a diagnostics failure must not hide audit errors."""
         folder = settings.outputs_dir / self.job_id / "assets" / subject.note_id / folder_name
         path = folder / f"attempt-{diagnostic['attempt']}-{diagnostic['trace_id']}.json"
+        return self._save_audit_trace(
+            path, diagnostic, paths, write_errors, label=f"笔记 {subject.note_id}：图片"
+        )
+
+    def _save_audit_trace(self, path, diagnostic, paths, write_errors, *, label) -> str | None:
+        """Share private atomic diagnostic writes without hiding audit failures."""
         temporary = None
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=folder, delete=False
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
             ) as stream:
                 temporary = Path(stream.name)
                 json.dump(diagnostic, stream, ensure_ascii=False, indent=2, default=str)
@@ -9381,11 +9386,15 @@ class AuditPipeline:
             return str(path)
         except Exception as exc:
             write_errors.append({"path": str(path), "error_type": type(exc).__name__})
-            job_store.log(
-                self.job_id,
-                f"笔记 {subject.note_id}：图片诊断写入失败，path={path}，error_type={type(exc).__name__}",
-                level="warning",
-            )
+            try:
+                job_store.log(
+                    self.job_id,
+                    f"{label}诊断写入失败，path={path}，error_type={type(exc).__name__}",
+                    level="warning",
+                )
+            except Exception:
+                # Diagnostic logging is best effort, just like the file write.
+                pass
             return None
         finally:
             if temporary is not None and temporary.exists():
@@ -10458,7 +10467,12 @@ class AuditPipeline:
             "ocr_chunk_ids": [item["ocr_chunk_id"] for item in sheet.get("ocr_chunks") or []],
             "asr_chunk_ids": [item["asr_chunk_id"] for item in sheet.get("asr_chunks") or []],
         }
+        diagnostic_paths: list[str] = []
+        write_errors: list[dict] = []
         for attempt in range(1, attempts + 1):
+            trace_id = str(time_ns())
+            raw = None
+            phase = "provider_call"
             trace = {
                 "protocol": "video-rule-codes-v1", "attempt": attempt,
                 "segment_id": sheet.get("segment_id"), "rule_code_mapping": mapping,
@@ -10466,20 +10480,20 @@ class AuditPipeline:
                 "model": settings.qwen_contact_sheet_model, "max_tokens": settings.fusion_max_tokens,
                 "allowed_ids": allowed, "status": "requesting",
             }
-            trace_path = None
-            if is_v2:
-                directory = settings.outputs_dir / self.job_id / "video_review_requests"
-                directory.mkdir(parents=True, exist_ok=True)
-                trace_path = directory / f"{time_ns()}-{attempt}.json"
-                trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
-            raw = self.qwen.analyze_image(
-                job["sheet_path"], prompt,
-                max_tokens=settings.fusion_max_tokens,
-                model=settings.qwen_contact_sheet_model,
-            )
-            capture = getattr(self.qwen, "last_raw_response", None)
-            trace.update(parsed_response=raw, raw_provider_response=capture() if callable(capture) else None)
+            trace_path = settings.outputs_dir / self.job_id / "video_review_requests" / f"{trace_id}-{attempt}.json"
+            label = f"视频分段 {sheet.get('segment_id')}："
+            self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
             try:
+                raw = self.qwen.analyze_image(
+                    job["sheet_path"], prompt,
+                    max_tokens=settings.fusion_max_tokens,
+                    model=settings.qwen_contact_sheet_model,
+                )
+                trace.update(parsed_response=raw, raw_provider_response=self._image_raw_response(),
+                             status="response_received")
+                # Persist before validation or normalization can fail.
+                self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
+                phase = "contract_validation"
                 validated = (
                     self._validated_authoritative_visual_response(
                         raw,
@@ -10493,30 +10507,71 @@ class AuditPipeline:
                     if authoritative_m3
                     else raw
                 )
+                phase = "rule_code_decoding"
                 decoded = self._decode_video_rule_codes(validated, mapping) if is_v2 else validated
+                phase = "normalization"
                 analysis = self._normalize_segment_review(
                     decoded, sheet, job["frames"], library_policy=job.get("library_policy") or {},
                 )
-            except (FusionAuditContractError, AuditProviderCallError) as exc:
-                if not is_v2:
-                    raise
-                # Persist outside temporary video directories, including image.
-                directory = settings.outputs_dir / self.job_id / "video_review_failures" / f"{time_ns()}-{attempt}"
-                directory.mkdir(parents=True, exist_ok=False)
-                image_path = Path(job["sheet_path"])
-                shutil.copy2(image_path, directory / ("sheet" + image_path.suffix))
+            except Exception as exc:
+                chain = []
+                cause = exc
+                while cause is not None and id(cause) not in {id(error) for error in chain}:
+                    chain.append(cause)
+                    cause = cause.__cause__ or cause.__context__
+                contract_error = (
+                    phase != "provider_call"
+                    and isinstance(exc, (FusionAuditContractError, AuditProviderCallError))
+                    and not is_content_blocked(exc)
+                )
+                retry = bool(is_v2 and contract_error and attempt < attempts)
                 returned = [
                     str(item.get("rule_id") or item.get("id") or "")
                     for field in ("visual_risks", "ocr_risks", "asr_risks")
                     for values in [raw.get(field)] if isinstance(values, list)
                     for item in values if isinstance(item, dict)
                 ] if isinstance(raw, dict) else []
-                trace.update(status="contract_invalid", error=str(exc), returned_rule_codes=returned)
-                serialized = json.dumps(trace, ensure_ascii=False, indent=2)
-                (directory / "failure.json").write_text(serialized, encoding="utf-8")
-                trace_path.write_text(serialized, encoding="utf-8")
-                job_store.log(self.job_id, f"视频分段 {sheet.get('segment_id')}：结构校验失败 {attempt}/{attempts}，error={exc}，已保存失败输入与响应")
-                if attempt == attempts:
+                trace.update(
+                    status="contract_invalid" if contract_error else "failed",
+                    phase=phase, error=str(exc) if contract_error else type(exc).__name__,
+                    error_type=type(exc).__name__, cause_types=[type(error).__name__ for error in chain],
+                    # Never include exception messages, source text or locals here:
+                    # transport failures may embed request credentials.
+                    exception_chain=[{
+                        "error_type": type(error).__name__,
+                        "stack_frames": [{"file": frame.filename, "line": frame.lineno,
+                                          "function": frame.name}
+                                         for frame in traceback.extract_tb(error.__traceback__)],
+                    } for error in chain],
+                    will_retry=retry, returned_rule_codes=returned,
+                    parsed_response=raw, raw_provider_response=self._image_raw_response(),
+                )
+                self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
+                directory = settings.outputs_dir / self.job_id / "video_review_failures" / f"{trace_id}-{attempt}"
+                saved = self._save_audit_trace(
+                    directory / "failure.json", trace, diagnostic_paths, write_errors, label=label
+                )
+                # Preserve the existing failure-sheet artifact; copying cannot
+                # replace the original model/validation exception.
+                if saved:
+                    image_path = Path(job["sheet_path"])
+                    copy_path = directory / ("sheet" + image_path.suffix)
+                    try:
+                        with image_path.open("rb") as source, os.fdopen(
+                            os.open(copy_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                        ) as target:
+                            shutil.copyfileobj(source, target)
+                    except Exception as copy_error:
+                        write_errors.append({"path": str(copy_path), "error_type": type(copy_error).__name__})
+                exc.diagnostic_paths = list(diagnostic_paths)
+                exc.diagnostic_write_errors = list(write_errors)
+                try:
+                    job_store.log(self.job_id,
+                                  f"{label}审核失败 {attempt}/{attempts}，phase={phase}，"
+                                  f"error_type={type(exc).__name__}，已保存诊断={bool(saved)}")
+                except Exception:
+                    pass
+                if not retry:
                     raise
                 correction = "请按具体错误纠正输出结构或规则、证据引用。"
                 if "risk_level" in str(exc):
@@ -10530,9 +10585,8 @@ class AuditPipeline:
                     "error": str(exc), "returned_rule_codes": returned, "allowed_ids": allowed,
                 }, ensure_ascii=False)
                 continue
-            if trace_path is not None:
-                trace.update(status="validated", normalized_analysis=analysis)
-                trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
+            trace.update(status="validated", normalized_analysis=analysis)
+            self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
             return analysis
         raise AssertionError("video review attempts exhausted without a result")
 

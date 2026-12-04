@@ -344,6 +344,10 @@ class QwenClient:
 
     def _parse_chat_json(self, text: str) -> dict:
         result = self._parse_json_object(text, fallback={"raw_response": str(text)})
+        if not isinstance(result, dict):
+            # Keep malformed output for the existing caller contract checks;
+            # never synthesize a successful audit from a non-object response.
+            result = {"raw_response": str(text)}
         metadata = getattr(text, "metadata", None)
         if isinstance(metadata, dict) and metadata:
             result["_llm_meta"] = metadata
