@@ -1929,7 +1929,19 @@ class InvestigationCreationStore:
             if (frozen.get('crawl_mode') == 'detail' or payload.get('crawl_mode') == 'detail') and (
                     not marked or payload.get('crawl_mode') != 'detail'):
                 raise ValueError('单帖恢复合同无效，不能使用旧任务恢复入口')
-            if marked:
+            upload = frozen.get('crawl_mode') == 'upload' or payload.get('crawl_mode') == 'upload'
+            if upload:
+                if (frozen.get('platform') != 'local' or frozen.get('crawl_mode') != 'upload'
+                        or not frozen.get('upload_manifest')
+                        or action not in {'resume_analysis', 'backfill_analysis'}):
+                    raise ValueError('上传恢复合同无效')
+                if self.admission.enabled and (admission is None or admission['kind'] != 'investigation'
+                        or any(payload.get(key) != value for key, value in frozen.items())):
+                    raise ValueError('上传恢复准入配置与冻结配置不一致')
+                if owner != row['owner_principal']:
+                    raise ValueError('只能恢复自己的上传任务')
+            admitted_recovery = marked or (upload and self.admission.enabled)
+            if admitted_recovery:
                 if (owner != row['owner_principal'] or owner != admission['owner_id']
                         or admission['job_id'] != job_id or admission['state'] != 'RESERVED'
                         or admission['decision'] != 'OPEN'):
@@ -1942,7 +1954,7 @@ class InvestigationCreationStore:
                 if (old["run_id"], old["action"], old["analyze_limit"]) != (row["id"], action, analyze_limit):
                     raise ValueError("同一恢复请求不能改变内容")
                 return False
-            if marked and admission['queue_state'] != 'HELD':
+            if admitted_recovery and admission['queue_state'] != 'HELD':
                 raise ValueError('请等待当前任务执行结束后再恢复')
             if analyze_limit and analyze_limit != int(frozen.get("analyze_limit") or 0):
                 raise ValueError("恢复不能修改已确认的分析数量")
@@ -1968,7 +1980,7 @@ class InvestigationCreationStore:
             db.execute("UPDATE investigation_resume_commands SET state='superseded' WHERE run_id=? AND state='queued'", (row["id"],))
             db.execute("INSERT INTO investigation_resume_commands (request_key,run_id,action,analyze_limit,state,created_at) VALUES (?,?,?,?,?,?)",
                        (request_key, row["id"], action, analyze_limit, "queued", self._now_text()))
-            if marked:
+            if admitted_recovery:
                 payload.pop('resume_action', None)
                 db.execute("UPDATE task_admissions SET queue_state='QUEUED',execution_token='',payload_json=?,updated_at=? WHERE id=?",
                     (json.dumps(payload), self._now_text(), admission['id']))
@@ -2024,7 +2036,15 @@ class InvestigationCreationStore:
                     payload = json.loads(admission['payload_json']) if admission else {}
                     # Even a malformed marked contract must retain its admission fence.
                     protocol = payload.get('collection_recovery_protocol')
-                    if type(protocol) is int and protocol in {1, 2}:
+                    run = db.execute('SELECT * FROM investigation_runs WHERE id=?', (run_id,)).fetchone()
+                    frozen = json.loads(run['confirmed_configuration_json'])['execution']
+                    upload = frozen.get('crawl_mode') == 'upload' or payload.get('crawl_mode') == 'upload'
+                    if upload and (admission is None or admission['kind'] != 'investigation'
+                            or admission['owner_id'] != run['owner_principal']
+                            or admission['job_id'] != run['job_id']
+                            or any(payload.get(key) != value for key, value in frozen.items())):
+                        raise LeaseLostError('Upload recovery admission changed before prepare')
+                    if (type(protocol) is int and protocol in {1, 2}) or upload:
                         if (admission['decision'] != 'OPEN' or admission['state'] != 'RESERVED'
                                 or admission['execution_token'] != claim_token):
                             raise LeaseLostError('Recovery command admission changed before prepare')

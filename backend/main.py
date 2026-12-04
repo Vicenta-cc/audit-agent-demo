@@ -3378,7 +3378,11 @@ def control_job(
             or (bound_run is not None and bound_run.confirmed_configuration.get('execution', {}).get('crawl_mode') == 'detail'))
         if detail and (not marked or payload.get('crawl_mode') != 'detail'):
             raise HTTPException(409, detail='单帖恢复合同无效，不能使用旧任务恢复入口。')
-        if marked and (_authz_enabled() or detail):
+        upload = (job.get('crawl_mode') == 'upload' or payload.get('crawl_mode') == 'upload'
+            or (bound_run is not None and bound_run.confirmed_configuration.get('execution', {}).get('crawl_mode') == 'upload'))
+        if upload and request.action not in {'resume_analysis', 'backfill_analysis'}:
+            raise HTTPException(409, detail='上传任务只能恢复分析。')
+        if (marked and (_authz_enabled() or detail)) or upload:
             if not isinstance(idempotency_key, str) or not idempotency_key.strip():
                 raise HTTPException(400, detail='恢复任务需要请求标识。')
             if request.action == 'resume_crawl' and (job.get('control') or {}).get('collection_finalized'):
