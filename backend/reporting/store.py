@@ -743,12 +743,21 @@ class ReportStore:
             "prompt_version": prompt_version,
         }
 
-    def save_source_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def save_source_snapshot(
+        self,
+        payload: dict[str, Any],
+        *,
+        payloads: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
         version_id = str(payload["report_version_id"])
         existing = self.get_source_snapshot(version_id)
         if existing:
             if existing["snapshot_hash"] != payload["snapshot_hash"]:
                 raise ReportGenerationError("source snapshot already exists with a different hash")
+            if payloads is not None:
+                # An older interrupted two-step write must fail closed, not be repaired
+                # from potentially changed live data.
+                self.load_immutable_snapshot(version_id)
             return existing
         with self._connect() as connection:
             connection.execute(
@@ -783,6 +792,8 @@ class ReportStore:
                 "UPDATE report_versions SET source_snapshot_id = ? WHERE id = ? AND status = 'draft'",
                 (payload["snapshot_id"], version_id),
             )
+            if payloads is not None:
+                self._write_snapshot_payloads(connection, version_id, **payloads)
         return self.get_source_snapshot(version_id) or {}
 
     def get_source_snapshot(self, report_version_id: str) -> dict[str, Any] | None:
@@ -814,48 +825,61 @@ class ReportStore:
     ) -> None:
         """Persist the complete immutable payload behind a source snapshot."""
         with self._connect() as connection:
-            for item in posts:
-                connection.execute(
-                    """
-                    INSERT INTO report_snapshot_posts
-                        (id, report_version_id, post_ref, canonical_key, revision, payload_json, payload_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(report_version_id, post_ref) DO NOTHING
-                    """,
-                    (
-                        f"snapshot-post:{uuid4().hex}", report_version_id, item["ref"],
-                        item["canonical_key"], item["revision"], self._json(item["payload"]), item["payload_hash"],
-                    ),
-                )
-            for item in findings:
-                connection.execute(
-                    """
-                    INSERT INTO report_snapshot_findings
-                        (id, report_version_id, finding_ref, audit_result_id, post_ref, payload_json, payload_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(report_version_id, finding_ref) DO NOTHING
-                    """,
-                    (
-                        f"snapshot-finding:{uuid4().hex}", report_version_id, item["ref"],
-                        int(item["audit_result_id"]), item["post_ref"], self._json(item["payload"]), item["payload_hash"],
-                    ),
-                )
-            for item in evidence:
-                connection.execute(
-                    """
-                    INSERT INTO report_snapshot_evidence
-                        (id, report_version_id, evidence_ref, audit_result_id, post_ref, finding_ref,
-                         support_type, source_formats_json, payload_json, payload_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(report_version_id, evidence_ref) DO NOTHING
-                    """,
-                    (
-                        f"snapshot-evidence:{uuid4().hex}", report_version_id, item["ref"],
-                        int(item["audit_result_id"]), item["post_ref"], item["finding_ref"],
-                        item["support_type"], self._json(item["source_formats"]),
-                        self._json(item["payload"]), item["payload_hash"],
-                    ),
-                )
+            self._write_snapshot_payloads(
+                connection, report_version_id, posts=posts, findings=findings, evidence=evidence,
+            )
+
+    def _write_snapshot_payloads(
+        self,
+        connection: sqlite3.Connection,
+        report_version_id: str,
+        *,
+        posts: list[dict[str, Any]],
+        findings: list[dict[str, Any]],
+        evidence: list[dict[str, Any]],
+    ) -> None:
+        for item in posts:
+            connection.execute(
+                """
+                INSERT INTO report_snapshot_posts
+                    (id, report_version_id, post_ref, canonical_key, revision, payload_json, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_version_id, post_ref) DO NOTHING
+                """,
+                (
+                    f"snapshot-post:{uuid4().hex}", report_version_id, item["ref"],
+                    item["canonical_key"], item["revision"], self._json(item["payload"]), item["payload_hash"],
+                ),
+            )
+        for item in findings:
+            connection.execute(
+                """
+                INSERT INTO report_snapshot_findings
+                    (id, report_version_id, finding_ref, audit_result_id, post_ref, payload_json, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_version_id, finding_ref) DO NOTHING
+                """,
+                (
+                    f"snapshot-finding:{uuid4().hex}", report_version_id, item["ref"],
+                    int(item["audit_result_id"]), item["post_ref"], self._json(item["payload"]), item["payload_hash"],
+                ),
+            )
+        for item in evidence:
+            connection.execute(
+                """
+                INSERT INTO report_snapshot_evidence
+                    (id, report_version_id, evidence_ref, audit_result_id, post_ref, finding_ref,
+                     support_type, source_formats_json, payload_json, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_version_id, evidence_ref) DO NOTHING
+                """,
+                (
+                    f"snapshot-evidence:{uuid4().hex}", report_version_id, item["ref"],
+                    int(item["audit_result_id"]), item["post_ref"], item["finding_ref"],
+                    item["support_type"], self._json(item["source_formats"]),
+                    self._json(item["payload"]), item["payload_hash"],
+                ),
+            )
 
     def list_snapshot_payloads(self, report_version_id: str) -> dict[str, list[dict[str, Any]]]:
         with self._connect() as connection:

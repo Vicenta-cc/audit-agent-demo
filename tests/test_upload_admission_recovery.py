@@ -201,30 +201,41 @@ def test_cancel_queued_upload_resume_never_stages(paused_upload, monkeypatch):
     assert app.store.admission.for_task(run.id)['state'] == 'RELEASED'
 
 
-def test_frozen_report_retry_does_not_require_live_raw_files(creation_stack, tmp_path, monkeypatch):
+@pytest.mark.parametrize(('failure_node', 'remove_raw'), [
+    ('_draft_pass_report', True),
+    ('_freeze_source_snapshot', False),
+    ('_freeze_source_snapshot', True),
+], ids=['after-freeze-without-raw', 'before-checkpoint', 'before-checkpoint-without-raw'])
+def test_frozen_report_retry_does_not_require_live_raw_files(
+        creation_stack, tmp_path, monkeypatch, failure_node, remove_raw):
     from pathlib import Path
     app, run, adapter, worker = prepared(creation_stack, count=1)
     run, _ = ingest_complete(app, run, adapter, tmp_path)
     reports = authenticated(app, run, adapter, worker, tmp_path, monkeypatch)
     with app.store.admission.connect() as db:
         db.execute("UPDATE task_admissions SET quota_policy='report_v1',charge_state='LEGACY',collection_phase='UNKNOWN'")
-    original = UnifiedAuditReportGraph._draft_pass_report
+    original = getattr(UnifiedAuditReportGraph, failure_node)
     failed = []
     def fail_once(graph, state):
         if not failed:
+            if failure_node == '_freeze_source_snapshot':
+                original(graph, state)
             failed.append(True)
-            raise RuntimeError('temporary report drafting failure')
+            raise RuntimeError('temporary report node failure')
         return original(graph, state)
-    monkeypatch.setattr(UnifiedAuditReportGraph, '_draft_pass_report', fail_once)
+    monkeypatch.setattr(UnifiedAuditReportGraph, failure_node, fail_once)
     with app.store._connect() as db:
         db.execute("UPDATE investigation_runs SET status='RUNNING',recovery_required=1,claim_token='',heartbeat_at='' WHERE id=?", (run.id,))
     worker.run_once()
     binding = app.store.get_report_binding(run.id)
     assert failed and reports.get_source_snapshot(binding.report_version_id)
+    frozen_source = reports.get_source_snapshot(binding.report_version_id)
+    frozen_payloads = reports.list_snapshot_payloads(binding.report_version_id)
     assert app.store.admission.for_task(run.id)['reason'] == 'report_generation_failed'
     memberships = adapter.ingestion_store.selection_membership_for_task(run.job_id)
-    for member in memberships:
-        Path(member['raw_item_path']).unlink()
+    if remove_raw:
+        for member in memberships:
+            Path(member['raw_item_path']).unlink()
     main.retry_admitted_report(run.id, Principal(run.owner_principal), idempotency_key='retry-frozen-report')
     worker.run_once()
     final = app.store.get_run_for_worker(run.id)
@@ -232,3 +243,5 @@ def test_frozen_report_retry_does_not_require_live_raw_files(creation_stack, tmp
     assert final.report_version_id == binding.report_version_id
     assert app.store.get_report_binding(run.id).r31_run_id == binding.r31_run_id
     assert reports.get_version(final.report_version_id)['status'] == 'published'
+    assert reports.get_source_snapshot(final.report_version_id) == frozen_source
+    assert reports.list_snapshot_payloads(final.report_version_id) == frozen_payloads

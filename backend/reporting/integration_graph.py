@@ -14,7 +14,7 @@ from backend.domain.repository import DomainRepository
 from backend.domain.pagination import Pagination
 from backend.domain.identity import stable_hash
 from backend.reporting.contracts import ClaimType, FrozenSourceSnapshot, ReportMetric, SectionKind
-from backend.reporting.errors import ReportValidationError
+from backend.reporting.errors import ReportGenerationError, ReportValidationError
 from backend.reporting.graph import ReportGenerationGraph
 from backend.reporting.integration_source import (
     CanonicalReportSource,
@@ -87,6 +87,27 @@ class IntegrationReportGraph(ReportGenerationGraph):
         return self._snapshot(version_id)
 
     def _freeze_source_snapshot(self, state: dict[str, Any]) -> dict[str, Any]:
+        version_id = state["report_version_id"]
+        run = self.store.get_run(state["run_id"])
+        version = self.store.get_version(version_id)
+        if (
+            run is None or version is None
+            or run["task_id"] != state["task_id"]
+            or run["report_version_id"] != version_id
+            or version["generation_run_id"] != state["run_id"]
+        ):
+            raise ReportGenerationError("source snapshot generation identity mismatch")
+        persisted = self.store.get_source_snapshot(version_id)
+        if persisted is not None:
+            snapshot = self.store.load_immutable_snapshot(version_id)
+            if snapshot.task_id != state["task_id"]:
+                raise ReportGenerationError("source snapshot task identity mismatch")
+            self._snapshots[version_id] = snapshot
+            self._active_version_by_task[snapshot.task_id] = version_id
+            return {
+                "source_snapshot": {**persisted, "snapshot_id": persisted["id"]},
+                "warnings": persisted["data_quality_warnings"],
+            }
         if hasattr(self.report_source, "frozen_snapshot"):
             from dataclasses import replace
             snapshot = replace(
@@ -95,7 +116,8 @@ class IntegrationReportGraph(ReportGenerationGraph):
             )
         else:
             snapshot = build_immutable_snapshot(self.report_source, state["task_id"])
-        self._snapshots[state["report_version_id"]] = snapshot
+        if snapshot.task_id != state["task_id"]:
+            raise ReportGenerationError("source snapshot task identity mismatch")
         task_status = (
             self.report_source.task_status(state["task_id"])
             if hasattr(self.report_source, "task_status")
@@ -140,13 +162,16 @@ class IntegrationReportGraph(ReportGenerationGraph):
             relation_hash=snapshot.relation_hash,
             statistics=snapshot.statistics,
         )
-        persisted = self.store.save_source_snapshot(manifest.model_dump(mode="json"))
-        self.store.save_snapshot_payloads(
-            state["report_version_id"],
-            posts=[item.__dict__ for item in snapshot.posts],
-            findings=[item.__dict__ for item in snapshot.findings],
-            evidence=[item.__dict__ for item in snapshot.evidence],
+        persisted = self.store.save_source_snapshot(
+            manifest.model_dump(mode="json"),
+            payloads={
+                "posts": [item.__dict__ for item in snapshot.posts],
+                "findings": [item.__dict__ for item in snapshot.findings],
+                "evidence": [item.__dict__ for item in snapshot.evidence],
+            },
         )
+        self._snapshots[version_id] = snapshot
+        self._active_version_by_task[snapshot.task_id] = version_id
         return {
             "source_snapshot": {
                 **persisted,
