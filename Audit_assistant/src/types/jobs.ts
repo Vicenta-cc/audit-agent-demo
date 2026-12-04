@@ -343,8 +343,12 @@ export interface AuditResult {
   risk_frames?: unknown[];
   ocr_items?: unknown[];
   asr_segments?: unknown[];
-  timeline_frames?: Array<{ ocr_text?: string; ocr_text_zh?: string }>;
+  timeline_frames?: AuditMediaAsset[];
   image_analyses?: Array<{
+    index?: number;
+    ocr_text_zh?: string;
+    ocr_error?: string;
+    ocr_engine?: string;
     ocr_text?: string;
     visual_summary?: string;
     asset_rel?: string;
@@ -353,6 +357,9 @@ export interface AuditResult {
     url?: string;
   }>;
   video_results?: Array<{
+    index?: number;
+    ocr_metrics?: { enabled?: boolean };
+    ocr_track?: { metrics?: { enabled?: boolean } };
     transcript?: {
       segments?: unknown[];
       text?: string;
@@ -385,6 +392,7 @@ export interface AuditResult {
       url?: string;
       ocr_text?: string;
       ocr_text_zh?: string;
+      ocr_engine?: string;
       visual_summary?: string;
       benign_context?: string;
     }>;
@@ -441,6 +449,13 @@ export interface AuditResult {
 }
 
 export interface AuditMediaAsset {
+  timestamp?: number | string | null;
+  video_index?: number;
+  video_source?: string;
+  ocr_text?: string;
+  ocr_text_zh?: string;
+  ocr_engine?: string;
+  ocr_error?: string;
   asset_rel?: string;
   local_path?: string;
   original_path?: string;

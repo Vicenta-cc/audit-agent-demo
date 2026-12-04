@@ -1,11 +1,11 @@
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import { TaskOutputDetailPage } from "../src/features/task-outputs/TaskOutputDetailPage";
 
-export function mountEvidenceTime(host: HTMLElement) {
+export function mountEvidenceTime(host: HTMLElement, initialEntry = "/tasks/time-preview/123") {
   createRoot(host).render(
-    <MemoryRouter initialEntries={["/tasks/time-preview/123"]}>
-      <Routes><Route path="/tasks/:taskId/:outputId" element={<TaskOutputDetailPage />} /></Routes>
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <Routes><Route element={<Outlet context={{ openProfileInvestigation() {} }} />}><Route path="/tasks/:taskId/:outputId" element={<TaskOutputDetailPage />} /></Route></Routes>
     </MemoryRouter>
   );
 }

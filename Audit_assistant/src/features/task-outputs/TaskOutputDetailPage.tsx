@@ -56,6 +56,8 @@ import type { RiskLevel, TaskOutputItem } from "../../types/taskOutputs";
 import { formatDetailDateTime, getOutputKey, isNoRiskOutput, mapAuditResultToTaskOutput } from "./taskOutputUtils";
 import { evidenceSeconds, formatEvidenceTime, formatEvidenceRange, formatFramePosition, frameTimeRange } from "./evidenceTime";
 
+import { buildOcrText } from "./recognitionText";
+
 type EvidenceType = "text" | "ocr" | "asr" | "comment" | "vision";
 
 interface MediaItem {
@@ -121,7 +123,16 @@ export function TaskOutputDetailPage() {
   const [error, setError] = useState("");
   const [mediaIndex, setMediaIndex] = useState(0);
   const [activeEvidenceType, setActiveEvidenceType] = useState<EvidenceType>("text");
-  const [contentDialogOpen, setContentDialogOpen] = useState(false);
+  const [contentDialog, setContentDialog] = useState<"body" | "asr" | "ocr" | null>(null);
+  const contentTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const closeContentDialog = useCallback(() => {
+    setContentDialog(null);
+    contentTriggerRef.current?.focus();
+  }, []);
+  const openContentDialog = (kind: "body" | "asr" | "ocr", trigger: HTMLButtonElement) => {
+    contentTriggerRef.current = trigger;
+    setContentDialog(kind);
+  };
   const [commentsDrawerOpen, setCommentsDrawerOpen] = useState(false);
   const [linkDraft, setLinkDraft] = useState<FocusUserDraft | null>(null);
   const [savedLink, setSavedLink] = useState<SavedFocusUser | null>(null);
@@ -185,6 +196,7 @@ export function TaskOutputDetailPage() {
   const originalText = useMemo(() => (detail ? buildOriginalText(detail.audit_result) : ""), [detail]);
   const translatedText = useMemo(() => (detail ? buildTranslatedText(detail.audit_result) : ""), [detail]);
   const transcript = useMemo(() => (detail ? buildTranscript(detail.audit_result) : { source: "", translation: "" }), [detail]);
+  const ocrText = useMemo(() => buildOcrText(detail?.audit_result || {}), [detail]);
   const comments = useMemo(() => (detail ? normalizeComments(detail.audit_result.comments || []) : []), [detail]);
   const visibleComments = comments.slice(0, INITIAL_COMMENT_RENDER_COUNT);
   const currentMedia = mediaItems.length ? mediaItems[Math.min(mediaIndex, mediaItems.length - 1)] : null;
@@ -199,7 +211,7 @@ export function TaskOutputDetailPage() {
 
   useEffect(() => {
     setMediaIndex(0);
-    setContentDialogOpen(false);
+    setContentDialog(null);
     setCommentsDrawerOpen(false);
   }, [outputId]);
 
@@ -208,13 +220,13 @@ export function TaskOutputDetailPage() {
   }, [activeEvidenceType]);
 
   useEffect(() => {
-    if (!contentDialogOpen) return;
+    if (!contentDialog) return;
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setContentDialogOpen(false);
+      if (event.key === "Escape") closeContentDialog();
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [contentDialogOpen]);
+  }, [contentDialog, closeContentDialog]);
 
   useEffect(() => {
     if (pendingSeek === null || !videoRef.current || currentMedia?.type !== "video") return;
@@ -482,7 +494,7 @@ export function TaskOutputDetailPage() {
           </div>
 
           <div className="detail-content-previews">
-            <button className="detail-content-preview" type="button" aria-haspopup="dialog" onClick={() => setContentDialogOpen(true)}>
+            <button className="detail-content-preview" type="button" aria-haspopup="dialog" onClick={(event) => openContentDialog("body", event.currentTarget)}>
               <span className="detail-content-preview-head">
                 <strong>正文</strong>
                 <ChevronRight size={15} />
@@ -498,21 +510,27 @@ export function TaskOutputDetailPage() {
               ) : null}
             </button>
 
-            {transcript.source || transcript.translation ? (
-              <button className="detail-content-preview detail-transcript-preview" type="button" aria-haspopup="dialog" onClick={() => setContentDialogOpen(true)}>
-                <span className="detail-content-preview-head">
-                  <strong>音视频 ASR</strong>
-                  <ChevronRight size={15} />
-                </span>
-                {transcript.source ? <span className="detail-content-preview-copy">{transcript.source}</span> : null}
-                {transcript.translation ? (
-                  <span className="detail-content-preview-translation">
-                    <strong>中文译文</strong>
-                    <span>{transcript.translation}</span>
+            <div className={`detail-recognition-previews${transcript.source || transcript.translation ? "" : " is-single"}`}>
+              {transcript.source || transcript.translation ? (
+                <button className="detail-content-preview detail-transcript-preview" type="button" aria-haspopup="dialog" onClick={(event) => openContentDialog("asr", event.currentTarget)}>
+                  <span className="detail-content-preview-head">
+                    <strong>音视频 ASR</strong>
+                    <ChevronRight size={15} />
                   </span>
-                ) : null}
+                  {transcript.source ? <span className="detail-content-preview-copy">{transcript.source}</span> : null}
+                  {transcript.translation ? (
+                    <span className="detail-content-preview-translation">
+                      <strong>中文译文</strong>
+                      <span>{transcript.translation}</span>
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
+              <button className="detail-content-preview detail-ocr-preview" type="button" aria-haspopup="dialog" onClick={(event) => openContentDialog("ocr", event.currentTarget)}>
+                <span className="detail-content-preview-head"><strong>画面 OCR</strong><ChevronRight size={15} /></span>
+                <span className="detail-content-preview-copy">{ocrText.preview}</span>
               </button>
-            ) : null}
+            </div>
           </div>
         </article>
 
@@ -606,48 +624,59 @@ export function TaskOutputDetailPage() {
         </article>
       </section>
 
-      {contentDialogOpen ? (
+      {contentDialog ? (
         <div className="detail-transcript-backdrop" role="presentation" onMouseDown={(event) => {
-          if (event.currentTarget === event.target) setContentDialogOpen(false);
+          if (event.currentTarget === event.target) closeContentDialog();
         }}>
           <section className="detail-transcript-dialog" role="dialog" aria-modal="true" aria-labelledby="detail-transcript-title">
             <header>
               <div>
                 <span>原始内容</span>
-                <h2 id="detail-transcript-title">正文与音视频文字</h2>
+                <h2 id="detail-transcript-title">{contentDialog === "ocr" ? "画面 OCR 原文" : contentDialog === "asr" ? "音视频 ASR 原文" : "正文原文"}</h2>
               </div>
-              <IconButton type="button" aria-label="关闭文字详情" onClick={() => setContentDialogOpen(false)}>
+              <IconButton type="button" aria-label="关闭文字详情" onClick={closeContentDialog} autoFocus>
                 <X size={19} />
               </IconButton>
             </header>
-            <div className="detail-transcript-body">
-              {originalText ? (
+            <div className="detail-transcript-body is-single-column">
+              {contentDialog === "body" && originalText ? (
                 <section>
                   <h3>正文原文</h3>
                   <p dir="auto">{originalText}</p>
                 </section>
               ) : null}
-              {translatedText ? (
+              {contentDialog === "body" && translatedText ? (
                 <section>
                   <h3>正文中文译文</h3>
                   <p dir="auto">{translatedText}</p>
                 </section>
               ) : null}
-              {transcript.source ? (
+              {contentDialog === "asr" && transcript.source ? (
                 <section>
                   <h3>音视频 ASR 原文</h3>
                   <p dir="auto">{transcript.source}</p>
                 </section>
               ) : null}
-              {transcript.translation ? (
+              {contentDialog === "asr" && transcript.translation ? (
                 <section>
                   <h3>音视频 ASR 中文译文</h3>
                   <p dir="auto">{transcript.translation}</p>
                 </section>
               ) : null}
-              {!originalText && !translatedText && !transcript.source && !transcript.translation ? (
-                <div className="detail-transcript-empty">暂无可展示的正文或音视频文字</div>
-              ) : null}
+              {contentDialog === "body" && !originalText && !translatedText ? <div className="detail-transcript-empty">暂无原文正文</div> : null}
+              {contentDialog === "asr" && !transcript.source && !transcript.translation ? <div className="detail-transcript-empty">暂无音视频转写文字</div> : null}
+              {contentDialog === "ocr" ? ocrText.entries.length ? (
+                <dl className="detail-ocr-text-list">
+                  {ocrText.entries.map(entry => <div className="detail-ocr-text-row" key={entry.id}>
+                    <dt>{entry.label}</dt>
+                    <dd>
+                      {entry.source ? <p dir="auto">{entry.source}</p> : null}
+                      {entry.translation ? <div className="detail-ocr-translation"><h3>中文译文</h3><p dir="auto">{entry.translation}</p></div> : null}
+                      {entry.message ? <p className="detail-ocr-text-status">{entry.message}</p> : null}
+                    </dd>
+                  </div>)}
+                </dl>
+              ) : <div className="detail-transcript-empty">{ocrText.emptyMessage}</div> : null}
             </div>
           </section>
         </div>
