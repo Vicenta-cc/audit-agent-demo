@@ -2003,6 +2003,7 @@ class AuditPipeline:
             )
         except RecoveryDeferred as exc:
             self._assert_geographic_lease()
+            self._record_collection_error_diagnostic(exc, phase="recovery_deferred")
             # The fenced JobStore acquires the target writer first, then holds
             # health.commit_guard through COMMIT (never invert the lock order).
             try:
@@ -2014,7 +2015,7 @@ class AuditPipeline:
         except CollectionRouteError as exc:
             self._assert_geographic_lease()
             first_error = getattr(self, "_stream_route_error", None) or exc
-            self._record_route_block(first_error)
+            self._record_route_block(first_error, caught_error=exc)
             raise first_error from None
         except Exception as exc:
             self._assert_geographic_lease()
@@ -2022,11 +2023,13 @@ class AuditPipeline:
             secondary_route_error = (isinstance(exc, CrawlerVerificationError)
                                      and getattr(stream_route_error, 'code', None) == 'PROXY_UNAVAILABLE')
             if stream_route_error is not None and not secondary_route_error:
-                self._record_route_block(stream_route_error)
+                self._record_route_block(stream_route_error, caught_error=exc)
                 raise stream_route_error from None
             if getattr(request, "run_crawler", False) and not crawl_epoch_is_current():
                 job_store.log(self.job_id, f"旧采集轮次异常结束，未覆盖当前轮次状态：{exc}")
                 return
+            if getattr(request, "run_crawler", False):
+                self._record_collection_error_diagnostic(exc, phase="pipeline_exception")
             if isinstance(exc, CrawlerVerificationError):
                 if (crawler_account_id and not getattr(exc, "account_risk_recorded", False)
                         and not getattr(exc, "verification_delivery_pending", False)):
@@ -2302,7 +2305,59 @@ class AuditPipeline:
                 job_store.log(self.job_id, "代理来源停止标记写入失败；本任务已暂停", level="error",
                               error_code=exc.code, action="retry_after_recovery")
 
-    def _record_route_block(self, exc: CollectionRouteError) -> None:
+    def _record_collection_error_diagnostic(self, exc, *, phase, caught_error=None):
+        """Keep the actual throw sites without publishing transport secrets.
+
+        Diagnostics are observational: neither a write failure nor an additional
+        exception chain may change the existing recovery/stop decision.
+        """
+        try:
+            def describe(error):
+                chain, seen = [], set()
+                while error is not None and id(error) not in seen:
+                    seen.add(id(error))
+                    frames = [{"file": frame.filename, "line": frame.lineno,
+                               "function": frame.name}
+                              for frame in traceback.extract_tb(error.__traceback__)]
+                    record = {"error_type": type(error).__name__, "stack_frames": frames}
+                    # No raw exception text, source lines, locals or request URLs.
+                    for field in ("code", "reason"):
+                        value = getattr(error, field, None)
+                        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,128}", value):
+                            record[field] = value
+                    attempt_id = getattr(error, "crawler_attempt_id", None)
+                    if isinstance(attempt_id, str) and re.fullmatch(r"[a-f0-9]{32}", attempt_id):
+                        record["crawler_attempt_id"] = attempt_id
+                    chain.append(record)
+                    error = error.__cause__ or error.__context__
+                return chain
+
+            trace_id = str(time_ns())
+            record = {"trace_id": trace_id, "job_id": self.job_id, "phase": phase,
+                      "exception_chain": describe(exc)}
+            if caught_error is not None and caught_error is not exc:
+                record["caught_exception_chain"] = describe(caught_error)
+            path = settings.outputs_dir / self.job_id / "collection_failures" / f"{trace_id}.json"
+            saved = self._save_audit_trace(path, record, [], [], label="采集流程")
+            if saved:
+                origin = next((item["stack_frames"][-1] for item in reversed(record["exception_chain"])
+                               if item["stack_frames"]), None)
+                location = (f"{Path(origin['file']).name}:{origin['line']}:{origin['function']}"
+                            if origin else "无异常栈")
+                try:
+                    job_store.log(self.job_id,
+                        f"采集错误诊断已保存：阶段={phase}，异常={type(exc).__name__}，"
+                        f"位置={location}，诊断=collection_failures/{path.name}",
+                        stage="pipeline", level="warning")
+                except Exception:
+                    pass
+            return saved
+        except Exception:
+            # Preserve the original exception and its control-flow semantics.
+            return None
+
+    def _record_route_block(self, exc: CollectionRouteError, *, caught_error=None) -> None:
+        self._record_collection_error_diagnostic(exc, phase="route_block", caught_error=caught_error)
         deferred = exc.code in {"PROXY_BUSY", "SUPPLEMENT_DEFERRED"}
         self.ingestion.reset_analyzing_for_task(self.job_id)
         current = job_store.get(self.job_id) or {}

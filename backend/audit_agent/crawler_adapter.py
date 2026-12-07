@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 from contextlib import ExitStack
+from functools import wraps
+from datetime import datetime, timezone
+from uuid import uuid4
 import json
 import os
 import shutil
@@ -32,6 +35,119 @@ ACCOUNT_AUTH_INVALID_MARKER = "ACCOUNT_AUTH_INVALID"
 # Bounded terminal publication after a risk notification, not a new request,
 # resource-wait budget, or lease extension. Cancellation/fencing still wins.
 _VERIFICATION_DRAIN_GRACE_SECONDS = 15.0
+
+
+class _CrawlerAttemptDiagnostics:
+    """Best-effort private records; never participate in execution decisions."""
+    def __init__(self, root):
+        self.root = Path(root)
+        self.directory = None
+        self.phase = "setup"
+        self.process = self.read_operation = self.route = None
+        self.record = {"version": 1, "started_at": datetime.now(timezone.utc).isoformat(), "exceptions": []}
+
+    def log_paths(self):
+        paths = tuple(self.root / name for name in
+                      ("mediacrawler_stdout.log", "mediacrawler_stderr.log"))
+        try:
+            directory = self.root / "crawler_attempts" / uuid4().hex
+            directory.mkdir(parents=True, mode=0o700)
+            self.directory = directory
+            self.record["attempt_id"] = directory.name
+            # Crash recovery evidence: preserve the preceding root logs before
+            # the unchanged business writer opens them with truncation.
+            self._archive_logs(prefix="previous_")
+        except Exception:
+            self.directory = None
+        return paths
+
+    def _archive_logs(self, *, prefix=""):
+        for name in ("mediacrawler_stdout.log", "mediacrawler_stderr.log"):
+            try:
+                source = self.root / name
+                if source.is_file():
+                    shutil.copyfile(source, self.directory / (prefix + name))
+            except Exception as error:
+                self.record.setdefault("archive_errors", []).append({
+                    "file": prefix + name, "type": type(error).__name__})
+
+    def error(self, error, role):
+        try:
+            frames = []
+            tb = error.__traceback__
+            while tb is not None:
+                frames.append({"file": tb.tb_frame.f_code.co_filename,
+                               "line": tb.tb_lineno, "function": tb.tb_frame.f_code.co_name})
+                tb = tb.tb_next
+            self.record["exceptions"].append({"role": role, "phase": self.phase,
+                "type": type(error).__name__, "frames": frames})
+        except Exception:
+            pass
+
+    def finish(self):
+        if self.directory is None:
+            return
+        try:
+            # The wrapped call has exited its log-file context. Copies never
+            # replace or alias paths consumed by CreatorPageReceipts/adapters.
+            self._archive_logs()
+            record = dict(self.record, phase=self.phase,
+                          returncode=getattr(self.process, "returncode", None))
+            candidate = getattr(self.read_operation, "_candidate", None)
+            record["read_receipt"] = ({key: candidate.get(key) for key in
+                ("status", "kind", "scope", "code", "cleanup_complete", "effect")}
+                if isinstance(candidate, dict) else None)
+            if record["read_receipt"] is not None:
+                code = record["read_receipt"].get("code")
+                if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", code):
+                    record["read_receipt"]["code"] = "UNCLASSIFIED"
+            record["read_drained"] = bool(getattr(self.read_operation, "_drained", False))
+            record["route"] = {"child_active": bool(getattr(self.route, "child_active", False)),
+                "account_risk_recorded": bool(getattr(self.route, "account_risk_recorded", False)),
+                "has_route_error": bool(getattr(self.route, "route_error", None))}
+            markers = ("REQUEST_SCHEDULER_WAIT_EXCEEDED", "PLATFORM_RATE_LIMITED",
+                       "ACCOUNT_VERIFY", "ACCOUNT_AUTH_INVALID", "COLLECTION_INCOMPLETE",
+                       "SUPPLEMENT_DEFERRED", "SCHEDULER_DATABASE_BUSY", "Traceback (most recent call last)")
+            found = set()
+            stderr = self.root / "mediacrawler_stderr.log"
+            if stderr.is_file():
+                with stderr.open(errors="replace") as source:
+                    for line in source:
+                        found.update(marker for marker in markers if marker in line)
+            record["stderr_markers"] = sorted(found)
+            temporary = self.directory / "diagnostic.tmp"
+            with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                           "w", encoding="utf-8") as output:
+                json.dump(record, output, ensure_ascii=False, indent=2)
+            temporary.replace(self.directory / "diagnostic.json")
+        except Exception:
+            pass
+
+
+def _record_crawler_attempt(function):
+    @wraps(function)
+    def wrapped(self, command, save_root, platform, *args, **kwargs):
+        diagnostic = _CrawlerAttemptDiagnostics(save_root)
+        try:
+            return function(self, command, save_root, platform, *args,
+                            _attempt_diagnostics=diagnostic, **kwargs)
+        except BaseException as error:
+            if diagnostic.directory is not None:
+                try:
+                    error.crawler_attempt_id = diagnostic.directory.name
+                except Exception:
+                    pass
+            diagnostic.error(error, "propagated")
+            seen = {id(error)}
+            context = error.__cause__ or error.__context__
+            while context is not None and id(context) not in seen and len(seen) < 16:
+                seen.add(id(context))
+                diagnostic.error(context, "exception_context")
+                context = context.__cause__ or context.__context__
+            raise
+        finally:
+            diagnostic.finish()
+    return wrapped
 
 
 class CrawlerAuthenticationError(RuntimeError):
@@ -859,6 +975,7 @@ class MediaCrawlerAdapter:
                         raise
             sleep(0.1)
 
+    @_record_crawler_attempt
     def _run_command_locked(
         self, command: list[str], save_root: Path, platform: str, max_notes: int,
         progress_callback: ProgressCallback | None, content_callback: ContentCallback | None,
@@ -868,12 +985,15 @@ class MediaCrawlerAdapter:
         account_id: str = "",
         route_context=None,
         diagnostic_callback: Callable[[bool], None] | None = None,
+        _attempt_diagnostics=None,
     ) -> CrawlOutput:
         from .crawler_child_runtime import authority_for, child_environment, child_process_options, require_browser_available
         if platform == "dy":
             require_browser_available(account_id, store=getattr(route_context, "account_store", None))
         from .crawler_read_operation import current_read_operation, CrawlerReadError
         read_operation = current_read_operation()
+        diagnostic = _attempt_diagnostics
+        diagnostic.read_operation, diagnostic.route = read_operation, route_context
         if read_operation and platform != "dy":
             raise RuntimeError("TYPED_READ_PLATFORM_UNSUPPORTED")
         env = self._subprocess_env(auth_state, platform=platform, account_id=account_id)
@@ -891,6 +1011,7 @@ class MediaCrawlerAdapter:
         requested_save_root = save_root.expanduser().absolute()
         save_root = requested_save_root.resolve()
         save_root.mkdir(parents=True, exist_ok=True)
+        diagnostic.root = save_root
         spool = None
         completed = None
         route_pipe = receipt_pipe = authority = None
@@ -917,8 +1038,7 @@ class MediaCrawlerAdapter:
                 command = spool.rewrite_command(command)
                 command = spool.stage_inputs(command)
 
-            stdout_path = save_root / "mediacrawler_stdout.log"
-            stderr_path = save_root / "mediacrawler_stderr.log"
+            stdout_path, stderr_path = diagnostic.log_paths()
             with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_file, stderr_path.open(
                 "w", encoding="utf-8", errors="replace"
             ) as stderr_file:
@@ -958,6 +1078,7 @@ class MediaCrawlerAdapter:
                     env = child_environment(env)
                     env.update(authority.env)
                 try:
+                    diagnostic.phase = "launch"
                     completed = launch_crawler(
                         command,
                         pass_fds=tuple(set((*crawler_fds(), *(route_context.pass_fds if route_context else ()), *route_pipe.pass_fds, *(receipt_pipe.pass_fds if receipt_pipe else ()), *(authority.pass_fds if authority else ()), *(read_operation.pass_fds if read_operation else ())))),
@@ -971,11 +1092,14 @@ class MediaCrawlerAdapter:
                         start_new_session=os.name != "nt",
                         **(child_process_options() if platform == "dy" else {}),
                     )
+                    diagnostic.process = completed
                     if spool:
                         spool.bind_process_group(completed.pid)
                     if authority:
                         authority.bind_child(completed.pid)
-                except BaseException:
+                except BaseException as error:
+                    diagnostic.error(error, "launch")
+                    diagnostic.phase = "launch_cleanup"
                     if completed is not None:
                         from .crawler_route import _stop_probe_process_group
                         _stop_probe_process_group(completed)
@@ -1147,11 +1271,14 @@ class MediaCrawlerAdapter:
                     return False
 
                 try:
+                    diagnostic.phase = "running"
                     if started_callback:
                         started_callback()
                     while completed.poll() is None:
                         if spool:
+                            diagnostic.phase = "spool_sync"
                             spool.sync()
+                        diagnostic.phase = "running"
                         if stop_for_control():
                             break
                         if route_context and getattr(route_context,'account_risk_recorded',False):
@@ -1178,6 +1305,7 @@ class MediaCrawlerAdapter:
                             if progress_callback:
                                 progress_callback(min(current_count, max_notes), max_notes)
                         if content_callback:
+                            diagnostic.phase = "stream_emit"
                             self._emit_new_content(
                                 save_root,
                                 platform,
@@ -1200,6 +1328,7 @@ class MediaCrawlerAdapter:
                         from .crawler_route import _stop_probe_process_group, assert_profile_browser_stopped
                         _stop_probe_process_group(completed)
                         assert_profile_browser_stopped(account_id)
+                        diagnostic.phase = "spool_sync_final"
                         spool.sync_final()
                         stop_for_control()
                         if read_operation:
@@ -1211,6 +1340,7 @@ class MediaCrawlerAdapter:
                     if final_count != last_count and progress_callback:
                         progress_callback(min(final_count, max_notes), max_notes)
                     if content_callback:
+                        diagnostic.phase = "final_emit"
                         self._emit_new_content(
                             save_root,
                             platform,
@@ -1220,6 +1350,7 @@ class MediaCrawlerAdapter:
                             media_spool=spool, final=True,
                         )
 
+                    diagnostic.phase = "classify"
                     if read_operation:
                         candidate = read_operation._candidate
                         # A risk-driven stop may follow an already-published
@@ -1265,13 +1396,16 @@ class MediaCrawlerAdapter:
                     output.command = command
                     return output
                 except BaseException as exc:
+                    diagnostic.error(exc, "primary")
                     operation_error = exc
                     raise
                 finally:
+                    diagnostic.phase = "cleanup"
                     if completed.returncode is None:
                         try:
                             stop_process("exception_cleanup")
                         except BaseException as cleanup_exc:
+                            diagnostic.error(cleanup_exc, "cleanup")
                             append_stop_error(f"cleanup failed: {cleanup_exc}")
                     if completed.returncode is None:
                         append_stop_error("process still running after cleanup")
@@ -1282,6 +1416,7 @@ class MediaCrawlerAdapter:
                             _stop_probe_process_group(completed)
                             spool.cleanup(failed=True)
                         except (OSError, RuntimeError) as cleanup_exc:
+                            diagnostic.error(cleanup_exc, "cleanup")
                             append_stop_error(f"output cleanup failed: {type(cleanup_exc).__name__}")
                             cleanup_failed = True
                     route_pipe.close()
@@ -1299,6 +1434,10 @@ class MediaCrawlerAdapter:
                             f"MediaCrawler process cleanup failed: {stop_error}"
                         )
         finally:
+            active_error = sys.exc_info()[1]
+            if active_error is not None:
+                diagnostic.error(active_error, "before_outer_cleanup")
+            diagnostic.phase = "outer_cleanup"
             # Setup failures happen before the inner process-consumption cleanup.
             # Keep every private run and FD under this outer lifetime as well.
             try:
@@ -1320,6 +1459,7 @@ class MediaCrawlerAdapter:
             # Receipt/authority threads may report a fault while being joined.
             # Recheck after all finalizers, before exposing a reusable result.
             if stop_for_control is not None:
+                diagnostic.phase = "late_control"
                 try:
                     control_stopped = stop_for_control()
                 except BaseException:
