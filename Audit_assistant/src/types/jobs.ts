@@ -83,6 +83,11 @@ export interface JobAuditConfigRevision {
 }
 
 export interface AuditComment {
+  media_contract_version?: string;
+  coverage_summary?: { sampled_media?: number; failed_media?: number; description?: string };
+  findings?: Array<{ evidence_id: string; risk_level: string; rule_id: string; reason?: string; visual_quote?: string; frame_ids?: string[] }>;
+  media_audits?: Array<{ resource_id: string; audit_status: string; error?: string; reason?: string; coverage?: string }>;
+
   comment_id?: string;
   id?: string | number;
   create_time?: number | string;

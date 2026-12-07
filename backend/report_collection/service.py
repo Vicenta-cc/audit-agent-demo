@@ -287,6 +287,7 @@ class ReportCollectionService:
                         'account_ref':reference('account',[platform,stable]) if stable else '',
                         'account_name':c.author_display_name, 'text':c.text, 'risk_level':c.risk_level,
                         'audit_status':c.audit_status, 'published_at':c.published_at,
+                        'confirmed_findings':list(c.confirmed_findings), 'coverage_summary':c.coverage_summary, 'audit_scope':c.audit_scope,
                         'post_id':post.id, 'parent_author_ref':reference('account',[platform,str(author.get('sec_uid') or '').strip()]) if platform=='douyin' and author.get('sec_uid') else '',
                         'parent_author_name':str(author.get('nickname') or ''),
                         'links':{**post_links, '账号主页':('https://www.douyin.com/user/'+quote(stable,safe='') if stable else '')},

@@ -780,6 +780,9 @@ function CommentBody({ comment }: { comment: DetailComment }) {
         {comment.pictures.map((url, index) => <CommentPicture key={url} url={url} index={index} />)}
       </div>
     )}
+    {comment.raw.coverage_summary?.description && <p>{comment.raw.coverage_summary.description}</p>}
+    {comment.raw.findings?.map(finding => <p key={finding.evidence_id}>已确认风险 · {finding.rule_id} · {finding.reason} {finding.visual_quote} {finding.frame_ids?.join("、")}</p>)}
+    {comment.raw.media_audits?.filter(media => media.audit_status !== "completed").map(media => <p key={media.resource_id}>附件未完成：{media.error || media.reason || "未取得有效审核结果"}</p>)}
     {comment.auditStatus === "failed" && <p className="detail-comment-audit-failed">本条未完成审核，不计为 0 分</p>}
   </>;
 }

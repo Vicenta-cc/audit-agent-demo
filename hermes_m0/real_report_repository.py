@@ -193,6 +193,9 @@ class FrozenReportComment:
     platform: str = ""
     raw_available: bool = False
     identity_consistent: bool = True
+    confirmed_findings: tuple = ()
+    coverage_summary: dict | None = None
+    audit_scope: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -495,7 +498,7 @@ class PublishedReportRepository(InvestigationRepository):
         return tuple(
             item
             for item in self._report_comments_by_post.get(post_id, ())
-            if item.audit_status == "completed"
+            if (item.audit_status == "completed" or item.confirmed_findings)
             and item.risk_level in {"low", "medium", "high"}
         )
 
@@ -1723,8 +1726,14 @@ def _project_frozen_comments(
                 if compact_value and raw_value and compact_value != raw_value:
                     identity_consistent = False
                     break
+        from backend.domain.comment_audit import confirmed_comment_findings
+        media_comment = dict(compact or {})
+        media_comment.update(raw or {})
         output.append(
             FrozenReportComment(
+                confirmed_findings=tuple(confirmed_comment_findings(media_comment)),
+                coverage_summary=media_comment.get('coverage_summary'),
+                audit_scope=media_comment.get('audit_scope'),
                 id=comment_id,
                 parent_post_id=post_ref,
                 text=str(value("content") or ""),

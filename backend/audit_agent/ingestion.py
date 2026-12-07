@@ -574,6 +574,12 @@ class AuditResultStore:
 
     @staticmethod
     def _comment_risk_level(comment: dict) -> str:
+        if comment.get('media_contract_version'):
+            from backend.domain.comment_audit import confirmed_comment_findings
+            levels = [f['risk_level'] for f in confirmed_comment_findings(comment)]
+            return 'high' if 'high' in levels else 'medium' if 'medium' in levels else 'review' if levels else ''
+        if comment.get('audit_status') in {'failed', 'pending', 'queued'}:
+            return ''
         value = str(
             comment.get("risk_level")
             or comment.get("evidence_risk_level")
