@@ -37,3 +37,38 @@ def test_404_not_retried_and_deferred_no_download(tmp_path):
     result=prepare(tmp_path,dict(BINDING,content_key='other'),COMMENTS,CONFIG,owner_id='owner',download=download,fence=lambda:None,route_available=False)
     assert calls==[1]
     assert result['resources'][0]['status']=='budget_deferred'
+
+
+def test_unknown_attempt_conservatively_consumes_resource_budget(tmp_path):
+    import pytest
+    calls=[]
+    def crashed(*args,**kwargs):
+        calls.append(1)
+        raise InterruptedError('execution lost')
+    with pytest.raises(InterruptedError):
+        prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=crashed,fence=lambda:None,route_available=True)
+    result=prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=crashed,fence=lambda:None,route_available=True)
+    assert calls==[1]
+    assert result['resources'][0]['status']=='budget_deferred'
+    assert result['resources'][0]['error']=='attempt_result_unknown_budget_consumed'
+
+
+def test_task_resource_budget_shared_between_producers(tmp_path):
+    config=dict(CONFIG,task_max_resources=1)
+    def download(url,target,**kwargs):
+        target.write_bytes(b'local')
+        return DownloadResult(target)
+    first=prepare(tmp_path/'crawler',BINDING,COMMENTS,config,owner_id='owner',download=download,fence=lambda:None,route_available=True,task_root=tmp_path)
+    second=prepare(tmp_path/'crawler'/'geographic',dict(BINDING,content_key='other'),COMMENTS,config,owner_id='owner',download=download,fence=lambda:None,route_available=True,task_root=tmp_path)
+    assert first['resources'][0]['status']=='completed'
+    assert second['resources'][0]['status']=='budget_deferred'
+
+
+def test_permission_error_preserved(tmp_path):
+    import pytest
+    from backend.audit_agent.crawler_route import CollectionRouteError
+    def denied(*a,**k):
+        raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+    with pytest.raises(CollectionRouteError):
+        prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=denied,fence=lambda:None,route_available=True)
+    assert not list(tmp_path.rglob('manifest.json'))

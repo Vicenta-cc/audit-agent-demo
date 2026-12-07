@@ -51,8 +51,9 @@ def _reserve(root, config, size=0, resource=None):
         return state['bytes'] <= config['task_max_bytes']
 
 
-def prepare(root, binding, comments, config, *, owner_id, download, fence, route_available):
+def prepare(root, binding, comments, config, *, owner_id, download, fence, route_available, task_root=None, deferred_reason="resource_budget_or_route_unavailable"):
     root=Path(root).resolve()
+    budget_root=Path(task_root).resolve() if task_root is not None else root
     entries=resources(comments,binding['content_key'])
     identity=dict(binding=binding,owner_id=owner_id,comments_digest=digest(comments),config=config)
     folder=root/'comment_media'/digest(identity)
@@ -68,6 +69,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
         fence()
         row=dict(resource,status='budget_deferred',sha256=None,path=None,attempts=[])
         if index >= config['post_max_resources'] or not route_available:
+            row['error']=deferred_reason
             results.append(row)
             continue
         resource_folder=folder/resource['resource_id']
@@ -90,8 +92,9 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 continue
             if intent.exists():
                 row['attempts'].append(dict(status='result_unknown',attempt=attempt))
-                continue
-            if time.time() >= expires or not _reserve(root/'comment_media',config,resource=digest([binding,resource['resource_id']])):
+                row.update(status='budget_deferred',error='attempt_result_unknown_budget_consumed')
+                break
+            if time.time() >= expires or not _reserve(budget_root/'comment_media_budget',config,resource=digest([binding,resource['resource_id']])):
                 break
             _publish_record(root,intent,dict(identity=identity,resource=resource,attempt=attempt),fence)
             target=resource_folder/f'{attempt}.source'
@@ -99,7 +102,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
             def count(size):
                 nonlocal consumed
                 consumed+=size
-                if not _reserve(root/'comment_media',config,size):
+                if not _reserve(budget_root/'comment_media_budget',config,size):
                     from .asset_utils import _DownloadBudgetExceeded
                     raise _DownloadBudgetExceeded('task media byte budget exceeded')
             remaining=config['download_max_bytes']-sum(a.get('bytes',0) for a in row['attempts'])
@@ -123,9 +126,6 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 break
             if not saved['retryable']:
                 break
-        if row['attempts'] and row['status']=='budget_deferred' and all(a['status']=='result_unknown' for a in row['attempts']):
-            row['status']='failed'
-            row['error']='attempt_results_unknown'
         results.append(row)
     record=dict(version=1,identity=identity,resources=results)
     _publish_record(root,manifest,record,fence)
@@ -158,3 +158,9 @@ def load_binding(root,binding,*,fence):
     if identity['binding'] != binding:
         raise ValueError('comment media binding mismatch')
     return load(root,identity,fence=fence)
+
+
+def ordinary_binding(job_id,platform,item):
+    from .ingestion import content_identity
+    return dict(job_id=job_id,platform=platform,content_key=content_identity(item,platform),
+                content_digest=digest(item),kind='ordinary_comment_media')
