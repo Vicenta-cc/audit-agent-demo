@@ -668,6 +668,8 @@ class PassReportToolService(ReportTaskInvestigationToolService):
                 "account_ref": token,
                 "published_at": c.published_at,
                 "audit_status": c.audit_status,
+                "confirmed_findings": list(c.confirmed_findings),
+                "coverage_summary": c.coverage_summary,
                 "risk_level": c.risk_level,
                 "risk_type": c.risk_type,
             }

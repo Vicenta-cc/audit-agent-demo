@@ -1324,6 +1324,8 @@ class ReportTaskInvestigationToolService:
                 "full_original_text": comment.text,
                 "text_complete": True,
                 "audit_status": comment.audit_status,
+                "confirmed_findings": list(comment.confirmed_findings),
+                "coverage_summary": comment.coverage_summary,
                 "risk_level": comment.risk_level,
                 "risk_level_label": enum_label(
                     RISK_LEVEL_LABELS, comment.risk_level
@@ -1365,7 +1367,7 @@ class ReportTaskInvestigationToolService:
                 "directory_complete_for_post": next_cursor is None and offset == 0,
                 "ordering": "comment_time_asc_with_stable_identity_tie_break",
                 "risk_predicate": {
-                    "audit_status": "completed",
+                    "audit_status": "completed_or_confirmed_child_risk",
                     "own_risk_level": ["low", "medium", "high"],
                     "own_risk_level_labels": [
                         enum_label(RISK_LEVEL_LABELS, item)
