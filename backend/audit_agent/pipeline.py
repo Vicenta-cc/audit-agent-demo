@@ -3943,7 +3943,7 @@ class AuditPipeline:
             if stop_checker and stop_checker():
                 raise _TriagePreparationStopped("triage media preparation stopped")
 
-        def download(url, target):
+        def download(url, target, **budget):
             fence()
             job = job_store.get(self.job_id) or {}
             return download_url_with_error(url, target, platform=output.platform,
@@ -3951,11 +3951,16 @@ class AuditPipeline:
                 collection_route_provenance=item.get("collection_route_provenance"),
                 owner_id=str(job.get("owner_user_id") or "local-user"), execution_id=self.job_id,
                 route_context=route, required_route=True,
-                direct_egress_pin=getattr(self, "_direct_egress_pin", None))
+                direct_egress_pin=getattr(self, "_direct_egress_pin", None), **budget)
 
         ffmpeg = self.audio._resolve_ffmpeg() if policy["video_urls"] and collect_media and policy["analysis_scope"] != "image_text" else ""
         TriageMediaReadiness(root).prepare(binding, **policy, route=route,
             download=download, ffmpeg=ffmpeg, fence=fence)
+        config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
+        if collect_media and config:
+            from .comment_media_delivery import prepare
+            prepare(root, binding, output.comments, config, owner_id=str((job_store.get(self.job_id) or {}).get("owner_user_id") or "local-user"),
+                download=download, fence=fence, route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
         item["triage_media_binding"] = binding
         output.contents = [item]
         # The adapter already wrote a complete raw snapshot. Upgrade it only after
@@ -3990,6 +3995,8 @@ class AuditPipeline:
         policy = self._geographic_media_policy(item, platform, collect_media)
         root = Path(media_root) / "crawler"
         ready = TriageMediaReadiness(root).load(binding, **policy, fence=self._assert_geographic_lease)
+        from .comment_media_delivery import load_binding
+        ready["comment_media"] = load_binding(root, binding, fence=self._assert_geographic_lease)
         return ready, dict(root=str(root), binding=binding, policy=policy)
 
     def _geographic_media_policy(self, item, platform, collect_media):
@@ -4011,15 +4018,22 @@ class AuditPipeline:
         if getattr(self, '_geographic_recovery_enabled', False) and route is None:
             return GeographicMediaReadiness(root).load(binding, **policy, fence=check_ready_fence)
         job = job_store.get(self.job_id) or {}
-        def download(url, target):
+        def download(url, target, **budget):
             check_ready_fence()
             return download_url_with_error(url, target, platform=binding["platform"],
                 referer=self._content_url(item, binding["platform"]),
                 collection_route_provenance=item.get("collection_route_provenance"),
                 owner_id=str(job.get("owner_user_id") or "local-user"), execution_id=self.job_id,
-                route_context=route, required_route=True)
-        return GeographicMediaReadiness(root).prepare(binding, **policy, route=route,
+                route_context=route, required_route=True, **budget)
+        ready = GeographicMediaReadiness(root).prepare(binding, **policy, route=route,
             download=download, ffmpeg=self.audio._resolve_ffmpeg(), fence=check_ready_fence)
+        config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
+        if self._geographic_collect_media and config:
+            from .comment_media_delivery import prepare
+            ready["comment_media"] = prepare(root, binding, content["raw_source"].get("comments", []), config,
+                owner_id=str(job.get("owner_user_id") or "local-user"), download=download, fence=check_ready_fence,
+                route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
+        return ready
 
     def _geographic_ready_media(self, platform, note_id, media_root, collect_media):
         from .geographic_media import GeographicMediaNotReady, GeographicMediaReadiness
@@ -4028,9 +4042,12 @@ class AuditPipeline:
         ref = next((r for r in refs if r["platform"] == platform and r["content_key"] == note_id), None)
         if ref is None or not ref.get("geographic_binding"):
             raise GeographicMediaNotReady("approved geographic delivery is missing")
-        return GeographicMediaReadiness(media_root / "crawler" / "geographic").load(
+        ready = GeographicMediaReadiness(media_root / "crawler" / "geographic").load(
             ref["geographic_binding"], **self._geographic_media_policy(ref["item"], platform, collect_media),
             fence=self._assert_geographic_lease)
+        from .comment_media_delivery import load_binding
+        ready["comment_media"] = load_binding(media_root / "crawler" / "geographic", ref["geographic_binding"], fence=self._assert_geographic_lease)
+        return ready
 
     def _build_subjects(
         self,
@@ -4052,6 +4069,7 @@ class AuditPipeline:
         for item in contents:
             note_id = self._content_id(item, platform)
             media_readiness = None
+            ready = {}
             if getattr(self, "_triage_local_media", False) and "triage_media_binding" not in item:
                 from .geographic_media import GeographicMediaNotReady
                 raise GeographicMediaNotReady("selected triage content has no prepared media binding")
@@ -4110,6 +4128,7 @@ class AuditPipeline:
                     local_video_paths=local_video_paths,
                     collection_route_provenance=item.get("collection_route_provenance"),
                     media_readiness=media_readiness,
+                    comment_media_manifest=ready.get("comment_media"),
                 )
             )
         return subjects

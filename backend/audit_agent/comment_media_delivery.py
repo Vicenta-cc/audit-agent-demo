@@ -1,0 +1,149 @@
+"""Producer-only attachment preparation and immutable local consumer receipts."""
+from __future__ import annotations
+import fcntl
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from .geographic_media import _publish_record, _contained, _sha
+from .scoped_selection import digest
+
+
+def resources(comments, post_id):
+    result=[]
+    for index, comment in enumerate(comments):
+        cid=str(comment.get('comment_id') or f'{post_id}:comment:{index+1}')
+        pictures=comment.get('pictures') or []
+        if isinstance(pictures,str):
+            try:
+                pictures=json.loads(pictures)
+            except ValueError:
+                pictures=[p.strip() for p in pictures.split(',') if p.strip()]
+        if not isinstance(pictures,list):
+            pictures=[pictures]
+        for number,picture in enumerate(pictures):
+            url=picture if isinstance(picture,str) else (picture.get('url') or next(iter(picture.get('url_list') or []),'') if isinstance(picture,dict) else '')
+            result.append(dict(comment_id=cid,resource_id=digest([cid,number,picture]),url=url))
+    return result
+
+
+def _reserve(root, config, size=0, resource=None):
+    root.mkdir(parents=True,exist_ok=True)
+    with (root/'budget.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        path=root/'budget.json'
+        state=json.loads(path.read_text()) if path.exists() else dict(attempts=0,bytes=0,resources=[])
+        if resource and resource not in state['resources']:
+            if len(state['resources']) >= config['task_max_resources']:
+                return False
+            state['resources'].append(resource)
+        if not size and (state['attempts'] >= config['task_max_resources'] * config['download_attempts'] or state['bytes'] >= config['task_max_bytes']):
+            return False
+        state['attempts'] += int(not size)
+        state['bytes'] += size
+        temporary=path.with_suffix('.pending')
+        with temporary.open('w') as stream:
+            json.dump(state,stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary,path)
+        return state['bytes'] <= config['task_max_bytes']
+
+
+def prepare(root, binding, comments, config, *, owner_id, download, fence, route_available):
+    root=Path(root).resolve()
+    entries=resources(comments,binding['content_key'])
+    identity=dict(binding=binding,owner_id=owner_id,comments_digest=digest(comments),config=config)
+    folder=root/'comment_media'/digest(identity)
+    manifest=folder/'manifest.json'
+    if manifest.exists():
+        return load(root,identity,fence=fence)
+    results=[]
+    for index,resource in enumerate(entries):
+        fence()
+        row=dict(resource,status='budget_deferred',sha256=None,path=None,attempts=[])
+        if index >= config['post_max_resources'] or not route_available:
+            results.append(row)
+            continue
+        resource_folder=folder/resource['resource_id']
+        start_path=resource_folder/'started.json'
+        _publish_record(root,start_path,dict(started=time.time()),fence)
+        expires=json.loads(start_path.read_text())['started']+config['download_seconds']
+        for attempt in range(config['download_attempts']):
+            fence()
+            intent=resource_folder/f'{attempt}.intent.json'
+            receipt=resource_folder/f'{attempt}.receipt.json'
+            if receipt.exists():
+                saved=json.loads(receipt.read_text())
+                row['attempts'].append(saved)
+                if saved['status']=='completed':
+                    row.update(status='completed',path=saved['path'],sha256=saved['sha256'])
+                    break
+                if not saved.get('retryable'):
+                    row['status']='failed'
+                    break
+                continue
+            if intent.exists():
+                row['attempts'].append(dict(status='result_unknown',attempt=attempt))
+                continue
+            if time.time() >= expires or not _reserve(root/'comment_media',config,resource=digest([binding,resource['resource_id']])):
+                break
+            _publish_record(root,intent,dict(identity=identity,resource=resource,attempt=attempt),fence)
+            target=resource_folder/f'{attempt}.source'
+            consumed=0
+            def count(size):
+                nonlocal consumed
+                consumed+=size
+                if not _reserve(root/'comment_media',config,size):
+                    from .asset_utils import _DownloadBudgetExceeded
+                    raise _DownloadBudgetExceeded('task media byte budget exceeded')
+            response=download(resource['url'],target,max_bytes=config['download_max_bytes'],
+                              deadline=time.monotonic()+max(0,expires-time.time()),check_active=fence,on_bytes=count)
+            saved=dict(attempt=attempt,status='failed',error=response.error,bytes=consumed,
+                       retryable=response.status_code in {408,429,500,502,503,504} or response.error=='media request failed')
+            if response.path is not None:
+                chosen=_contained(root,Path(response.path))
+                if chosen != target:
+                    raise ValueError('comment download target mismatch')
+                saved.update(status='completed',path=str(chosen.relative_to(root)),sha256=_sha(chosen,fence),retryable=False)
+            _publish_record(root,receipt,saved,fence)
+            row['attempts'].append(saved)
+            row['status']=saved['status']
+            if saved['status']=='completed':
+                row.update(path=saved['path'],sha256=saved['sha256'])
+                break
+            if not saved['retryable']:
+                break
+        results.append(row)
+    record=dict(version=1,identity=identity,resources=results)
+    _publish_record(root,manifest,record,fence)
+    _publish_record(root,root/'comment_media'/(digest(binding)+'.reference.json'),identity,fence)
+    return load(root,identity,fence=fence)
+
+
+def load(root,identity,*,fence):
+    root=Path(root).resolve()
+    record=json.loads(_contained(root,root/'comment_media'/digest(identity)/'manifest.json').read_text())
+    if record['identity'] != identity:
+        raise ValueError('comment media identity mismatch')
+    for resource in record['resources']:
+        fence()
+        if resource['status']=='completed':
+            path=_contained(root,root/resource['path'])
+            if not path.is_file() or _sha(path,fence) != resource['sha256']:
+                resource.update(status='failed',error='local_resource_changed')
+            else:
+                resource['local_path']=str(path)
+    return record
+
+
+def load_binding(root,binding,*,fence):
+    root=Path(root).resolve()
+    path=root/'comment_media'/(digest(binding)+'.reference.json')
+    if not path.exists():
+        return None
+    identity=json.loads(_contained(root,path).read_text())
+    if identity['binding'] != binding:
+        raise ValueError('comment media binding mismatch')
+    return load(root,identity,fence=fence)

@@ -8,6 +8,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from urllib.parse import urlparse, urljoin
 from contextlib import nullcontext
+from time import monotonic
 
 import requests
 
@@ -36,6 +37,10 @@ def _trial_media_limits(snapshot):
         raise CollectionRouteError(code) from None
     except (ValueError, OSError, ImportError, AttributeError):
         raise CollectionRouteError("PROXY_CONFIG_INVALID") from None
+
+
+class _DownloadBudgetExceeded(ValueError):
+    pass
 
 
 @dataclass
@@ -95,9 +100,35 @@ def download_url_with_error(
     direct_egress_pin=None,
     verify: bool | str = True,
     required_route: bool = False,
+    max_bytes: int | None = None,
+    deadline: float | None = None,
+    check_active=None,
+    on_bytes=None,
 ) -> DownloadResult:
     from .config import settings
     from . import crawler_route
+    received = 0
+    control_failure = None
+
+    def check_budget(size=0):
+        nonlocal received, control_failure
+        if check_active is not None:
+            try:
+                check_active()
+            except Exception as exc:
+                control_failure = exc
+                raise
+        if deadline is not None and monotonic() >= deadline:
+            raise _DownloadBudgetExceeded("media deadline exceeded")
+        received += size
+        if on_bytes is not None and size:
+            on_bytes(size)
+        if max_bytes is not None and received > max_bytes:
+            raise _DownloadBudgetExceeded("media byte budget exceeded")
+
+    def bounded_timeout():
+        check_budget()
+        return min(timeout, max(0.001, deadline - monotonic())) if deadline is not None else timeout
     trial_id = str(getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID", "")).strip()
     strict = (bool(trial_id) or bool(getattr(settings, "crawler_proxy_enabled", False)) or required_route or
               getattr(route_context, "snapshot", None) is not None or collection_route_provenance is not None)
@@ -134,6 +165,7 @@ def download_url_with_error(
                                                  delete=False) as stream:
                     temporary_path = Path(stream.name)
                     def accept_chunk(chunk):
+                        check_budget(len(chunk))
                         if limits is not None:
                             limits.reserve_media_bytes(media_token, len(chunk))
                         stream.write(chunk)
@@ -142,7 +174,7 @@ def download_url_with_error(
                         parsed = urlparse(current_url)
                         if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
                             raise crawler_route.CollectionRouteError("PROXY_CONFIG_INVALID")
-                        hop_timeout = min(timeout, limits.media_timeout(media_token)) if limits is not None else timeout
+                        hop_timeout = min(bounded_timeout(), limits.media_timeout(media_token)) if limits is not None else bounded_timeout()
                         try:
                             status, response_headers = crawler_route.download_asset_hop(
                                 bundle, current_url, media_headers(platform, referer), hop_timeout, verify, accept_chunk,
@@ -166,6 +198,7 @@ def download_url_with_error(
                             limits.media_timeout(media_token)
                             limits.finish_media(media_token)
                             media_token = None
+                        check_budget()
                         stream.flush()
                         temporary_path.replace(output_path)
                         temporary_path = None
@@ -178,7 +211,7 @@ def download_url_with_error(
                     parsed = urlparse(current_url)
                     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
                         raise crawler_route.CollectionRouteError("PROXY_CONFIG_INVALID")
-                    response = session.get(current_url, timeout=timeout,
+                    response = session.get(current_url, timeout=bounded_timeout(),
                                            headers=media_headers(platform, referer),
                                            allow_redirects=False, verify=verify, stream=True)
                     try:
@@ -194,7 +227,9 @@ def download_url_with_error(
                                                          delete=False) as stream:
                             temporary_path = Path(stream.name)
                             for chunk in response.iter_content(chunk_size=65536):
+                                check_budget(len(chunk))
                                 stream.write(chunk)
+                        check_budget()
                         temporary_path.replace(output_path)
                         temporary_path = None
                         return DownloadResult(output_path, status_code=response.status_code)
@@ -202,6 +237,8 @@ def download_url_with_error(
                         response.close()
     except crawler_route.CollectionRouteError:
         raise
+    except _DownloadBudgetExceeded as exc:
+        return DownloadResult(None, str(exc))
     except RuntimeError as exc:
         if str(exc) == "PROBE_BUDGET_EXHAUSTED":
             raise crawler_route.CollectionRouteError("PROBE_BUDGET_EXHAUSTED") from None
@@ -212,6 +249,8 @@ def download_url_with_error(
     except requests.RequestException:
         return DownloadResult(path=None, error="media request failed")
     except OSError:
+        if control_failure is not None:
+            raise control_failure
         return DownloadResult(path=None, error="media file write failed")
     finally:
         try:
