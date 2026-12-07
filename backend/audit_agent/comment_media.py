@@ -32,8 +32,66 @@ class DecodeBudget:
     max_output_bytes: int
 
     def __post_init__(self):
-        if any(not math.isfinite(v) or v <= 0 for v in self.__dict__.values()):
+        integers = (self.max_bytes, self.max_pixels, self.max_total_pixels, self.max_frames, self.max_output_bytes)
+        if any(type(v) is not int or v <= 0 for v in integers):
+            raise ValueError("Byte, pixel and frame limits must be positive integers")
+        if type(self.max_seconds) not in (int, float) or not math.isfinite(self.max_seconds) or self.max_seconds <= 0:
             raise ValueError("Decode limits must be finite and positive")
+
+
+def _validate_animation_container(data: bytes, check: Callable[[], None]) -> None:
+    """Check framing which Pillow may tolerate as EOF; decoding remains Pillow's job."""
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        position = 0
+
+        def take(size):
+            nonlocal position
+            check()
+            if position + size > len(data):
+                raise ValueError("truncated_gif_container")
+            result = data[position:position + size]
+            position += size
+            return result
+
+        def blocks():
+            while True:
+                size = take(1)[0]
+                if not size:
+                    return
+                take(size)
+
+        header = take(13)
+        if header[10] & 128:
+            take(3 * (2 ** ((header[10] & 7) + 1)))
+        while True:
+            marker = take(1)[0]
+            if marker == 0x3B:
+                if position != len(data):
+                    raise ValueError("gif_trailing_data")
+                return
+            if marker == 0x21:
+                take(1)  # Extension label, followed by size-prefixed sub-blocks.
+                blocks()
+            elif marker == 0x2C:
+                descriptor = take(9)
+                if descriptor[8] & 128:
+                    take(3 * (2 ** ((descriptor[8] & 7) + 1)))
+                take(1)  # LZW minimum code size; decoder validates the data.
+                blocks()
+            else:
+                raise ValueError("invalid_gif_block")
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        if len(data) < 12 or int.from_bytes(data[4:8], "little") + 8 != len(data):
+            raise ValueError("truncated_webp_container")
+        position = 12
+        while position < len(data):
+            check()
+            if position + 8 > len(data):
+                raise ValueError("truncated_webp_chunk")
+            size = int.from_bytes(data[position + 4:position + 8], "little")
+            position += 8 + size + (size % 2)
+            if position > len(data):
+                raise ValueError("truncated_webp_chunk")
 
 
 def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudget,
@@ -59,6 +117,7 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
         data = stream.read(budget.max_bytes + 1)
     if len(data) > budget.max_bytes or sha256(data).hexdigest() != expected_hash:
         raise ValueError("source_hash_mismatch")
+    _validate_animation_container(data, check)
     # Decode the immutable verified bytes, avoiding a source change between passes.
     from io import BytesIO
 
