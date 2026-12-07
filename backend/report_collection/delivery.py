@@ -101,6 +101,11 @@ def render_delivery(service,args,session,turn,sources,*,pages=None):
                 '| --- | --- | --- | --- | --- | --- |']
             for i,row in enumerate(rows,start+1):
                 risk=RISK.get(row['risk_level'],'待确认') if row['audit_status']=='completed' else '未完成研判'
+                if row.get('confirmed_findings') and row['audit_status'] != 'completed':
+                    risk += '；已有确认风险：' + RISK.get(row['risk_level'], '待确认')
+                coverage = row.get('coverage_summary') or {}
+                if coverage.get('description'):
+                    risk += '；' + cell(coverage['description'])
                 source=' · '.join(filter(None,(cell(row['source']['label']),source_links(row))))
                 role='本人发帖' if row['kind']=='post_author' else '本人评论'
                 lines.append(f"| {i} | {role} | {cell(row['text'])} | {author(row)} | {risk} | {source} |")
@@ -113,6 +118,11 @@ def render_delivery(service,args,session,turn,sources,*,pages=None):
                 '| --- | --- | --- | --- | --- |']
             for i,row in enumerate(rows,start+1):
                 risk=RISK.get(row['risk_level'],'待确认') if row['audit_status']=='completed' else '未完成研判'
+                if row.get('confirmed_findings') and row['audit_status'] != 'completed':
+                    risk += '；已有确认风险：' + RISK.get(row['risk_level'], '待确认')
+                coverage = row.get('coverage_summary') or {}
+                if coverage.get('description'):
+                    risk += '；' + cell(coverage['description'])
                 source=' · '.join(filter(None,(cell(row['source']['label']),source_links(row))))
                 lines.append(f"| {i} | {cell(row['text'])} | {author(row)} | {risk} | {source} |")
         else:

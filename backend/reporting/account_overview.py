@@ -612,7 +612,8 @@ class ReportAccountOverviewProjector:
                         "build_report_account_overview",
                         ["a frozen Comment lacks required review fields"],
                     )
-                if str(comment["audit_status"] or "") != "completed":
+                from backend.domain.comment_audit import confirmed_comment_findings
+                if str(comment["audit_status"] or "") != "completed" and not confirmed_comment_findings(comment):
                     continue
                 if (
                     allow_unresolved_comment_accounts

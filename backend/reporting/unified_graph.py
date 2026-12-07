@@ -167,8 +167,9 @@ class UnifiedAuditReportGraph(PassReportGraph):
             ):
                 continue
             comments = post.payload.get("comments") or []
+            from backend.domain.comment_audit import confirmed_comment_findings
             if any(
-                comment.get("audit_status") == "completed"
+                (comment.get("audit_status") == "completed" or confirmed_comment_findings(comment))
                 and comment.get("risk_level") in {"low", "medium", "high"}
                 for comment in comments
             ):

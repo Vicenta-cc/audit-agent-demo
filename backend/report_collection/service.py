@@ -449,7 +449,7 @@ class ReportCollectionService:
             term=args['name_contains'].casefold()
             refs={r['account_ref'] for r in rows if term in r['account_name'].casefold() and r['account_ref']}
             rows=[r for r in rows if r['account_ref'] in refs]
-        if args.get('risk_level'): rows=[r for r in rows if r['audit_status']=='completed' and r['risk_level']==args['risk_level']]
+        if args.get('risk_level'): rows=[r for r in rows if (r['audit_status']=='completed' or r.get('confirmed_findings')) and r['risk_level']==args['risk_level']]
         if args.get('text_exact') is not None:
             if not (self.agent_driven and self.analysis_tools) or args['kind']!='comments':
                 raise ValueError('text_exact 仅用于评论查询。')

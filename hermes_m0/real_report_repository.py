@@ -851,7 +851,7 @@ def _load_report_graph(
         for comment in _project_frozen_comments(
             post_ref, payload, platform=str(payload.get("platform") or "")
         ):
-            if all_pass and comment.audit_status == "completed" and comment.risk_level in {"low", "medium", "high"}:
+            if all_pass and (comment.audit_status == "completed" or comment.confirmed_findings) and comment.risk_level in {"low", "medium", "high"}:
                 raise PublishedReportLoadError("all-pass snapshot contains risk comments")
             report_comments.append(comment)
         posts.append(

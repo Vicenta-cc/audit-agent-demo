@@ -24,3 +24,12 @@ def test_pure_image_is_not_local_empty_and_sampled_scope_survives():
 
 def test_legacy_failed_high_never_becomes_confirmed():
     assert confirmed_comment_findings({'comment_id':'c','audit_status':'failed','risk_level':'high'}) == []
+
+
+def test_ingestion_retains_partial_confirmed_risk():
+    from backend.audit_agent.ingestion import AuditResultStore
+    comment = merge_comment_media({'comment_id':'c', 'content':'risk'},
+        {'audit_status':'completed','risk_level':'high','rule_id':'r','risk_basis':'basis'},
+        [{'audit_status':'failed','resource_id':'m'}], rule_ids={'r'})
+    assert AuditResultStore._comment_risk_level(comment) == 'high'
+    assert AuditResultStore._comment_risk_level({'audit_status':'failed','risk_level':'high'}) == ''

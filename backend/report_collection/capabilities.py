@@ -24,7 +24,7 @@ def activity(service,args,session,turn,selected):
     if args.get('activity_kind')!='all':
         rows=[r for r in rows if r['kind']==args['activity_kind']]
     if args.get('risk_level'):
-        rows=[r for r in rows if r['audit_status']=='completed' and r['risk_level']==args['risk_level']]
+        rows=[r for r in rows if (r['audit_status']=='completed' or r.get('confirmed_findings')) and r['risk_level']==args['risk_level']]
     if args.get('target_account_ref'):
         target=args['target_account_ref']
         account_exists(service,target,session,service.sources(session,turn),service.observations(selected))
