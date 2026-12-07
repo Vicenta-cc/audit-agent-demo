@@ -107,6 +107,8 @@ def require_key(x_inference_key: str | None = Header(default=None)) -> None:
 def health():
     return {
         "ok": True,
+        "capabilities": ["comment_media_single_attempt_v1"],
+        "vision_provider_base_url": get_qwen_client().base_url,
         "asr_engine": settings.asr_engine,
         "asr_language": settings.asr_language,
         "asr_device": settings.asr_device,

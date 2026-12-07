@@ -497,6 +497,9 @@ def _comment_media_config(payload, rule_ids):
     if len(prompt) > 10000:
         raise RuleSetValidationError("comment media fixed prompt exceeds 10000 characters")
     return dict(revision="comment-media-v1", strategy="visual_only", model=settings.qwen_vl_model,
+                transport=dict(mode="remote" if settings.use_remote_vlm else "direct",
+                    base_url=settings.remote_inference_base_url if settings.use_remote_vlm else settings.dashscope_base_url,
+                    provider_base_url=settings.dashscope_base_url),
                 prompt=prompt, rule_ids=list(rule_ids), max_tokens=3000, max_prompt_chars=12000,
                 max_requests=2, max_seconds=90,
                 download_max_bytes=8388608, download_seconds=30, download_attempts=2,

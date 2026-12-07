@@ -18,6 +18,7 @@ def setup(tmp_path, monkeypatch):
     prepared = dict(path=str(path), input_hash=sha256(path.read_bytes()).hexdigest(), kind='static', frames=[], coverage='all_frames')
     config = dict(strategy='visual_only', model='frozen-model', prompt='frozen rules', rule_ids=['R'],
         max_requests=2, max_seconds=10, max_tokens=3000, max_prompt_chars=12000,
+        transport=dict(mode='direct',base_url=settings.dashscope_base_url,provider_base_url=settings.dashscope_base_url),
         decode_budget=dict(max_output_bytes=100000))
     client = QwenClient(); client.api_key='test'
     calls=[]
@@ -69,9 +70,11 @@ def test_no_mock_or_changed_file(setup):
 
 
 def test_remote_one_request_per_attempt_same_file(setup,monkeypatch):
-    run,client,calls,_,_=setup
+    run,client,calls,_,config=setup
     monkeypatch.setattr(settings,'use_remote_vlm',True)
+    config['transport'].update(mode='remote',base_url=settings.remote_inference_base_url)
     client.remote=Mock(enabled=True)
+    client.remote.supports_comment_media.return_value=True
     client.remote.analyze_image.side_effect=[requests.ReadTimeout(),dict(resource_id='r',judgeable=True,reason='ok',findings=[])]
     assert run()['audit_status']=='completed'
     assert calls==[1,2]
@@ -110,3 +113,40 @@ def test_remote_single_attempt_form_propagates_timeout_and_budget(monkeypatch):
     assert post.call_args.kwargs['data']['max_attempts']=='1'
     assert post.call_args.kwargs['data']['request_timeout']=='7'
     assert post.call_args.kwargs['timeout']==7
+
+
+def test_changed_gateway_is_gap_without_vlm_request(setup,monkeypatch):
+    run,client,calls,_,_=setup
+    client.analyze_image=Mock()
+    monkeypatch.setattr(settings,'dashscope_base_url','https://changed.invalid')
+    assert run()['reason']=='configuration_gap'
+    assert calls==[]
+    client.analyze_image.assert_not_called()
+
+
+def test_old_remote_server_is_gap_without_vlm_request(setup,monkeypatch):
+    run,client,calls,_,config=setup
+    monkeypatch.setattr(settings,'use_remote_vlm',True)
+    config['transport'].update(mode='remote',base_url=settings.remote_inference_base_url)
+    client.remote=Mock(enabled=True)
+    client.remote.supports_comment_media.return_value=False
+    assert run()['reason']=='configuration_gap'
+    assert calls==[]
+    client.remote.analyze_image.assert_not_called()
+
+
+@pytest.mark.parametrize('body,expected', [
+    ({'ok':True},False),
+    ({'capabilities':['comment_media_single_attempt_v1'],'vision_provider_base_url':'wrong'},False),
+    ({'capabilities':['comment_media_single_attempt_v1'],'vision_provider_base_url':'frozen'},True),
+])
+def test_remote_health_capability_and_provider_binding(monkeypatch,body,expected):
+    from backend.audit_agent.remote_inference import RemoteInferenceClient
+    client=RemoteInferenceClient()
+    response=Mock();response.json.return_value=body
+    get=Mock(return_value=response);post=Mock()
+    monkeypatch.setattr('backend.audit_agent.remote_inference.requests.get',get)
+    monkeypatch.setattr('backend.audit_agent.remote_inference.requests.post',post)
+    assert client.supports_comment_media(provider_base_url='frozen',timeout=3) is expected
+    assert get.call_count==1
+    post.assert_not_called()

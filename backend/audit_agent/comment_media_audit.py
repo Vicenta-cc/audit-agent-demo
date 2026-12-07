@@ -39,13 +39,29 @@ def audit_comment_media(prepared, *, comment_id, resource_id, context, frozen_co
         comment_context=str(context)[:1000]), ensure_ascii=False)
     if len(prompt) > config['max_prompt_chars']:
         return dict(resource_id=resource_id, audit_status='failed', reason='prompt_budget', attempts_used=attempts_used)
+    transport = config.get('transport') or {}
+    current_mode = 'remote' if settings.use_remote_vlm else 'direct'
+    current_url = settings.remote_inference_base_url if settings.use_remote_vlm else settings.dashscope_base_url
+    if transport.get('mode') != current_mode or transport.get('base_url') != current_url:
+        return dict(resource_id=resource_id, audit_status='failed', reason='configuration_gap', attempts_used=attempts_used)
+    deadline = monotonic() + config['max_seconds']
     client = client or QwenClient()
     if settings.use_remote_vlm:
         if not client.remote.enabled:
             raise RuntimeError('comment media remote provider unavailable')
     elif not client.enabled:
         raise RuntimeError('comment media requires an authoritative provider')
-    deadline = monotonic() + config['max_seconds']
+    if settings.use_remote_vlm:
+        check_active()
+        try:
+            supported = client.remote.supports_comment_media(
+                provider_base_url=transport['provider_base_url'],
+                timeout=min(10, config['max_seconds']))
+        except (requests.RequestException, ValueError):
+            supported = False
+        check_active()
+        if supported is not True:
+            return dict(resource_id=resource_id, audit_status='failed', reason='configuration_gap', attempts_used=attempts_used)
     reason = 'request_budget'
     while attempts_used < maximum:
         check_active()

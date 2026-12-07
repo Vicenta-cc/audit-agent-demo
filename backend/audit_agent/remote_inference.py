@@ -50,6 +50,17 @@ class RemoteInferenceClient:
     def ocr_enabled(self) -> bool:
         return bool(self.ocr_base_url)
 
+    def supports_comment_media(self, *, provider_base_url: str, timeout: float) -> bool:
+        """Read existing health endpoint; no model request or implicit upgrade."""
+        self._check_execution_health()
+        response = requests.get(f"{self.base_url}/api/inference/health",
+                                headers=self._headers(), timeout=timeout)
+        response.raise_for_status()
+        body = response.json()
+        return (isinstance(body, dict)
+                and "comment_media_single_attempt_v1" in body.get("capabilities", [])
+                and body.get("vision_provider_base_url") == provider_base_url)
+
     def transcribe(self, audio_path: Path) -> dict:
         return transcribe_in_chunks(
             audio_path,
