@@ -64,6 +64,22 @@ def test_cancel_propagates(tmp_path):
         prepare(source,tmp_path,check=cancel)
 
 
+@pytest.mark.parametrize('error', [SyntaxError('execution check'), InterruptedError('cancelled'), OSError(5, 'I/O failure')])
+def test_execution_check_errors_are_not_normalized(tmp_path, error):
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (10, 10)).save(source)
+    checks = 0
+    def check():
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            raise error
+    with pytest.raises(type(error)) as caught:
+        prepare(source, tmp_path, check=check)
+    assert caught.value is error
+    assert not list((tmp_path / 'out').glob('*.jpg'))
+
+
 def test_strict_sheet_rejects_missing_and_overflow(tmp_path):
     extractor=DemoFrameExtractor.__new__(DemoFrameExtractor)
     with pytest.raises(ValueError):

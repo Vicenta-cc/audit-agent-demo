@@ -212,6 +212,74 @@ def test_comment_only_rule_survives_fusion_normalization(pipeline):
     assert pipeline._infer_rule_matches_from_evidence_items([dict(normalized[0], evidence_id='post:unrelated', primary_modality='vision')]) == []
 
 
+def test_malformed_png_preserves_text_and_surrounding_media_findings(tmp_path, monkeypatch, pipeline):
+    import struct
+    import zlib
+    import backend.audit_agent.comment_media_execution as execution
+    import backend.audit_agent.pipeline as module
+
+    paths = [tmp_path / f'{name}.png' for name in ('before', 'broken', 'after')]
+    for path in paths:
+        Image.new('RGB', (10, 10), 'red').save(path)
+    data = paths[1].read_bytes()
+    position = data.index(b'IEND') - 4
+    kind, payload = b'zTXt', b'key\x00\x01bad'
+    chunk = struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
+    paths[1].write_bytes(data[:position] + chunk + data[position:])
+    # A real parser error during load, not a mocked decoder exception.
+    with Image.open(paths[1]) as image:
+        with pytest.raises(SyntaxError, match='Unknown compression method'):
+            image.load()
+
+    subject = AuditSubject('dy', 'post', '', 'title', 'desc', {}, [], [], [
+        dict(comment_id='c', content='body', pictures=[f'https://fixture.invalid/{p.name}' for p in paths]),
+        dict(comment_id='later', content='later comment'),
+    ])
+    subject.comment_media_manifest = dict(identity={'post': 'post'}, resources=[
+        dict(comment_id='c', source_text='body', resource_id=path.stem, status='completed',
+             local_path=str(path), sha256=sha256(path.read_bytes()).hexdigest()) for path in paths])
+    pipeline.rule_snapshot['stage_routes']['comment_audit'] = ['rule.a']
+    pipeline.prompt_profile_snapshot['comment_media_config'] = dict(
+        max_seconds=90, max_requests=2, rule_ids=['rule.a'], decode_budget=dict(
+            max_bytes=10000, max_pixels=10000, max_total_pixels=50000,
+            max_frames=100, max_seconds=5, max_output_bytes=10000))
+    pipeline.translator = SimpleNamespace(should_translate=lambda *_: False)
+    pipeline._assert_authoritative_provider_healthy = lambda: None
+    pipeline._begin_subject_audit = lambda: None
+    pipeline._pack_v2_comment_audit_batches = lambda subject, summary, comments, **kw: ([comments] if comments else [], {})
+    pipeline._audit_comment_batch_with_fallback = lambda subject, summary, comments, **kw: {
+        c['comment_id']: dict(audit_status='completed', risk_level='high', risk_score=90,
+            rule_id='rule.a', risk_basis='saved text') for c in comments}
+    reviewed = []
+    def audit(prepared, **kwargs):
+        resource_id = kwargs['resource_id']
+        reviewed.append(resource_id)
+        kwargs['before_request'](1)
+        result = validate_media_response(dict(resource_id=resource_id, judgeable=True, reason='clear', findings=[
+            dict(rule_id='rule.a', risk_level='high', reason=f'{resource_id} media risk',
+                 visual_quote='visual text', frame_ids=[], judgeable=True)]),
+            comment_id='c', resource_id=resource_id, frame_ids=[], rule_ids={'rule.a'})
+        return {**result, 'attempts_used': 1}
+    monkeypatch.setattr(execution, 'audit_comment_media', audit)
+    monkeypatch.setattr(module.job_store, 'log', lambda *a, **kw: None)
+    monkeypatch.setattr(settings, 'outputs_dir', tmp_path)
+
+    first = pipeline._audit_comments(subject, 'summary')
+    by_id = {c['comment_id']: c for c in first}
+    assert reviewed == ['before', 'after']
+    assert by_id['later']['audit_status'] == 'completed'
+    result = by_id['c']
+    assert result['audit_status'] == 'failed' and result['risk_level'] == 'high'
+    assert [r['audit_status'] for r in result['media_audits']] == ['completed', 'failed', 'completed']
+    assert result['media_audits'][1]['reason'] == 'decode_failed:invalid_image_data'
+    assert {f['reason'] for f in result['findings']} == {'saved text', 'before media risk', 'after media risk'}
+    assert len(pipeline._comment_evidence_items([result])) == 3
+    assert pipeline._comment_audit_stats(first)['failed'] == 1
+    second = pipeline._audit_comments(subject, 'summary')
+    assert first == second
+    assert reviewed == ['before', 'after']
+
+
 @pytest.mark.parametrize('text', ['', 'body'])
 @pytest.mark.parametrize('partial', [False, True])
 def test_missing_manifest_or_resource_is_gap_without_redownload(pipeline, tmp_path, monkeypatch, text, partial):

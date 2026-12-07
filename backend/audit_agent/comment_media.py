@@ -129,6 +129,10 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
             # own frame budget runs (including a malformed later GIF frame).
             # Keep this an attachment decode failure, not a task failure.
             raise ValueError("frame_pixel_budget") from exc
+        except SyntaxError as exc:
+            # Pillow also uses SyntaxError for malformed image chunks. Only
+            # normalize parser calls; execution checks remain outside this boundary.
+            raise ValueError("invalid_image_data") from exc
 
     def load_frame(image, index):
         nonlocal total_pixels
