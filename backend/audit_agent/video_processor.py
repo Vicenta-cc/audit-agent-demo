@@ -830,12 +830,15 @@ class DemoFrameExtractor:
         *,
         columns: int = 3,
         rows: int = 3,
+        strict: bool = False,
     ) -> Path:
         try:
             from PIL import Image, ImageDraw, ImageFont
         except Exception as exc:
             raise RuntimeError(f"Pillow unavailable for contact sheet: {exc}") from exc
 
+        if strict and (columns < 1 or rows < 1 or not frames or len(frames) > columns * rows):
+            raise ValueError("Invalid strict contact sheet capacity")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         cell_w, cell_h = 360, 260
         label_h = 34
@@ -850,7 +853,7 @@ class DemoFrameExtractor:
             y = row * (cell_h + label_h)
             draw.rectangle((x, y, x + cell_w - 1, y + cell_h + label_h - 1), outline=(203, 213, 225), width=1)
             if idx >= len(frames):
-                draw.text((x + 12, y + cell_h + 8), "empty", fill=(148, 163, 184), font=font)
+                draw.text((x + 12, y + cell_h + 8), ("not sampled" if strict else "empty"), fill=(148, 163, 184), font=font)
                 continue
             frame = frames[idx]
             try:
@@ -861,9 +864,12 @@ class DemoFrameExtractor:
                     oy = y + (cell_h - image.height) // 2
                     sheet.paste(image, (ox, oy))
             except Exception:
+                if strict:
+                    raise
                 draw.text((x + 12, y + 20), "image unavailable", fill=(239, 68, 68), font=font)
             frame_id = str(frame.get("frame_id") or f"f{idx + 1:04d}")
-            timestamp = self._format_seconds(float(frame.get("timestamp") or 0.0))
+            timestamp = (str(frame["time_label"]) if strict and "time_label" in frame
+                         else self._format_seconds(float(frame.get("timestamp") or 0.0)))
             draw.rectangle((x, y + cell_h, x + cell_w, y + cell_h + label_h), fill=(15, 23, 42))
             draw.text((x + 12, y + cell_h + 8), f"{frame_id}  {timestamp}", fill=(255, 255, 255), font=font)
 
