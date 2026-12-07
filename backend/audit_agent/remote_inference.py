@@ -145,11 +145,17 @@ class RemoteInferenceClient:
         max_tokens: int | None = None,
         model: str | None = None,
         enable_thinking: bool | None = None,
+        request_timeout: float | None = None,
+        max_attempts: int = 2,
     ) -> dict:
         data = {
             "prompt": prompt,
             "compress_image": "true" if compress_image else "false",
         }
+        if max_attempts == 1:
+            data["max_attempts"] = "1"
+        if request_timeout is not None:
+            data["request_timeout"] = str(request_timeout)
         if model:
             data["model"] = model
         if image_max_side is not None:
@@ -166,7 +172,7 @@ class RemoteInferenceClient:
             headers=self._headers(),
             data=data,
             files={"image": (filename, image_bytes, mime_type)},
-            timeout=self.timeout,
+            timeout=request_timeout or self.timeout,
         )
         return self._json_response(response, "remote VLM failed")
 

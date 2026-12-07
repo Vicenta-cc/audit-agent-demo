@@ -39,6 +39,7 @@ def apply_trial_profile(revision, compiled):
     for key in ("system_template_version", "compiler_version"):
         profile[key] = compiled.prompt_profile_snapshot[key]
     profile["inference_settings"] = deepcopy(manifest["inference_settings"])
+    profile["comment_media_config"] = deepcopy(compiled.prompt_profile_snapshot["comment_media_config"])
     profile["trial_profile"] = {
         "id": ruleset_id,
         "status": manifest["status"],
