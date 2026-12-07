@@ -13,7 +13,8 @@ from .scoped_selection import digest
 def resources(comments, post_id):
     result=[]
     for index, comment in enumerate(comments):
-        cid=str(comment.get('comment_id') or f'{post_id}:comment:{index+1}')
+        cid=str(comment.get('comment_id') or comment.get('id') or f'{post_id}:comment:{index+1}')
+        source_text=str(comment.get('content') or comment.get('text') or '').strip()
         pictures=comment.get('pictures') or []
         if isinstance(pictures,str):
             try:
@@ -24,11 +25,11 @@ def resources(comments, post_id):
             pictures=[pictures]
         for number,picture in enumerate(pictures):
             url=picture if isinstance(picture,str) else (picture.get('url') or next(iter(picture.get('url_list') or []),'') if isinstance(picture,dict) else '')
-            result.append(dict(comment_id=cid,resource_id=digest([cid,number,picture]),url=url))
+            result.append(dict(comment_id=cid,source_text=source_text,resource_id=digest([cid,number,picture]),url=url))
     return result
 
 
-def _reserve(root, config, size=0, resource=None):
+def _reserve(root, config, size=0, resource=None, health=None, fence=lambda:None):
     root.mkdir(parents=True,exist_ok=True)
     with (root/'budget.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
@@ -42,16 +43,25 @@ def _reserve(root, config, size=0, resource=None):
             return False
         state['attempts'] += int(not size)
         state['bytes'] += size
+        from backend.investigation_creation.execution_health import commit_guard
         temporary=path.with_suffix('.pending')
-        with temporary.open('w') as stream:
-            json.dump(state,stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary,path)
+        with commit_guard(health):
+            fence()
+            with temporary.open('w') as stream:
+                json.dump(state,stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary,path)
         return state['bytes'] <= config['task_max_bytes']
 
 
-def prepare(root, binding, comments, config, *, owner_id, download, fence, route_available, task_root=None, deferred_reason="resource_budget_or_route_unavailable"):
+def prepare(root, binding, comments, config, *, owner_id, download, fence, route_available, task_root=None, deferred_reason="resource_budget_or_route_unavailable", health=None):
+    from backend.investigation_creation.execution_health import current_health, commit_guard
+    health = health if health is not None else current_health()
+    def publish(root, path, record, fence):
+        with commit_guard(health):
+            fence()
+            return _publish_record(root, path, record, fence)
     root=Path(root).resolve()
     budget_root=Path(task_root).resolve() if task_root is not None else root
     entries=resources(comments,binding['content_key'])
@@ -62,7 +72,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
     if reference.exists() and json.loads(reference.read_text()) != identity:
         raise ValueError('comment source or frozen policy changed after delivery')
     if manifest.exists():
-        _publish_record(root,reference,identity,fence)
+        publish(root,reference,identity,fence)
         return load(root,identity,fence=fence)
     results=[]
     for index,resource in enumerate(entries):
@@ -74,7 +84,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
             continue
         resource_folder=folder/resource['resource_id']
         start_path=resource_folder/'started.json'
-        _publish_record(root,start_path,dict(started=time.time()),fence)
+        publish(root,start_path,dict(started=time.time()),fence)
         expires=json.loads(start_path.read_text())['started']+config['download_seconds']
         for attempt in range(config['download_attempts']):
             fence()
@@ -94,15 +104,15 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 row['attempts'].append(dict(status='result_unknown',attempt=attempt))
                 row.update(status='budget_deferred',error='attempt_result_unknown_budget_consumed')
                 break
-            if time.time() >= expires or not _reserve(budget_root/'comment_media_budget',config,resource=digest([binding,resource['resource_id']])):
+            if time.time() >= expires or not _reserve(budget_root/'comment_media_budget',config,resource=digest([binding,resource['resource_id']]),health=health,fence=fence):
                 break
-            _publish_record(root,intent,dict(identity=identity,resource=resource,attempt=attempt),fence)
+            publish(root,intent,dict(identity=identity,resource=resource,attempt=attempt),fence)
             target=resource_folder/f'{attempt}.source'
             consumed=0
             def count(size):
                 nonlocal consumed
                 consumed+=size
-                if not _reserve(budget_root/'comment_media_budget',config,size):
+                if not _reserve(budget_root/'comment_media_budget',config,size,health=health,fence=fence):
                     from .asset_utils import _DownloadBudgetExceeded
                     raise _DownloadBudgetExceeded('task media byte budget exceeded')
             remaining=config['download_max_bytes']-sum(a.get('bytes',0) for a in row['attempts'])
@@ -118,7 +128,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 if chosen != target:
                     raise ValueError('comment download target mismatch')
                 saved.update(status='completed',path=str(chosen.relative_to(root)),sha256=_sha(chosen,fence),retryable=False)
-            _publish_record(root,receipt,saved,fence)
+            publish(root,receipt,saved,fence)
             row['attempts'].append(saved)
             row['status']=saved['status']
             if saved['status']=='completed':
@@ -128,8 +138,8 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 break
         results.append(row)
     record=dict(version=1,identity=identity,resources=results)
-    _publish_record(root,manifest,record,fence)
-    _publish_record(root,root/'comment_media'/(digest(binding)+'.reference.json'),identity,fence)
+    publish(root,manifest,record,fence)
+    publish(root,root/'comment_media'/(digest(binding)+'.reference.json'),identity,fence)
     return load(root,identity,fence=fence)
 
 

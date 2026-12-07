@@ -72,3 +72,32 @@ def test_permission_error_preserved(tmp_path):
     with pytest.raises(CollectionRouteError):
         prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=denied,fence=lambda:None,route_available=True)
     assert not list(tmp_path.rglob('manifest.json'))
+
+
+def test_source_text_and_id_follow_audit_normalization():
+    from backend.audit_agent.comment_media_delivery import resources
+    rows=resources([dict(id='legacy-id',text='  source text  ',pictures=['url']),
+                    dict(content=' second ',pictures=['url'])],'post')
+    assert [(r['comment_id'],r['source_text']) for r in rows]==[
+        ('legacy-id','source text'),('post:comment:2','second')]
+
+
+def test_lost_health_prevents_late_receipt_publication(tmp_path,monkeypatch):
+    import pytest
+    from contextlib import contextmanager
+    from backend.investigation_creation import execution_health
+    active=[True]
+    @contextmanager
+    def guard(health=None):
+        if not active[0]:
+            raise InterruptedError('claim replaced')
+        yield
+    monkeypatch.setattr(execution_health,'commit_guard',guard)
+    def download(url,target,**kwargs):
+        target.write_bytes(b'local')
+        active[0]=False
+        return DownloadResult(target)
+    with pytest.raises(InterruptedError):
+        prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=download,fence=lambda:None,route_available=True)
+    assert not list(tmp_path.rglob('*.receipt.json'))
+    assert not list(tmp_path.rglob('manifest.json'))
