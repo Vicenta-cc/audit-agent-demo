@@ -1,0 +1,455 @@
+.......FFF.........FFFF...............................                   [100%]
+=================================== FAILURES ===================================
+_ test_page_counts_all_frozen_comments_independent_of_account_cards_and_evidence _
+
+    def test_page_counts_all_frozen_comments_independent_of_account_cards_and_evidence():
+        snapshot = SimpleNamespace(posts=[SimpleNamespace(payload={'comments': [comment('r1', risk='high'), comment('r2', risk='low'), comment('n')], 'platform': 'dy'})])
+        # Deliberately include a conflicting old aggregate: the frozen rows win.
+        document = {'posts': [], 'standalone_risk_posts': [], 'audit_findings': [], 'investigation_findings': [], 'ordered_sections': [], 'report_metadata': {}, 'statistics': {}, 'source_coverage': {'comments': {'completed': 999}},
+                    'evidence': [{'evidence_ref': 'e1', 'evidence_type': 'comment', 'support_type': 'direct'},
+                                 {'evidence_ref': 'e2', 'evidence_type': 'comment', 'support_type': 'counter_evidence'}]}
+>       view = build_presentation_projection(document, snapshot=snapshot, account_projection=None)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_report_comment_statistics.py:68: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/reporting/presentation_projection.py:98: in build_presentation_projection
+    uploaded = is_uploaded_snapshot(snapshot)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+snapshot = namespace(posts=[namespace(payload={'comments': [{'comment_id': 'r1', 'audit_status': 'completed', 'risk_level': 'high...d', 'risk_level': 'low'}, {'comment_id': 'n', 'audit_status': 'completed', 'risk_level': 'none'}], 'platform': 'dy'})])
+
+    def is_uploaded_snapshot(snapshot: ImmutableReportSnapshot) -> bool:
+        """Trust only frozen upload identities whose Posts match their manifest."""
+>       identity = snapshot.statistics.get("source_task_identity") or {}
+                   ^^^^^^^^^^^^^^^^^^^
+E       AttributeError: 'types.SimpleNamespace' object has no attribute 'statistics'
+
+backend/reporting/account_overview.py:49: AttributeError
+_ test_published_page_and_read_report_share_coverage_without_changing_frozen_content[none] _
+
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4891/test_published_page_and_read_r0')
+risk = 'none'
+
+    @pytest.mark.parametrize('risk', ['none', 'medium'])
+    def test_published_page_and_read_report_share_coverage_without_changing_frozen_content(tmp_path, risk):
+        rows = [comment('c1', risk=risk), comment('c2'), comment('c3', 'failed', 'unavailable')]
+        source, store = seed_audit(tmp_path, decision='pass' if risk == 'none' else 'review', risk=risk, comments=rows)
+        published = R31ReportRuntime(store).generate('new-search-task', source=source, checkpoint_path=tmp_path/'checkpoints.sqlite3')
+        version = store.get_version(published.report_version_id)
+        page = store.get_presentation_projection(published.report_version_id)
+        with store._connect() as conn:
+            frozen_hash = conn.execute('SELECT snapshot_hash FROM report_source_snapshots WHERE report_version_id=?', (published.report_version_id,)).fetchone()[0]
+        digest = sha256(store.db_path.read_bytes()).hexdigest()
+>       service = configure_real_report_runtime(store.db_path, report_version_id=published.report_version_id,
+            expected_database_sha256=digest, expected_content_hash=version['content_hash'], expected_snapshot_hash=frozen_hash,
+            ledger_path=tmp_path/'tools.sqlite3')
+
+tests/test_report_comment_statistics.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+hermes_m0/runtime.py:136: in configure_real_report_runtime
+    repository = PublishedReportRepository.load(
+hermes_m0/real_report_repository.py:334: in load
+    loaded = _load_report_graph(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+connection = <sqlite3.Connection object at 0x11ab7bf10>
+report_version_id = 'report-version:1f37da42e1324e77925df6aea04b1340'
+expected_content_hash = 'd231dfeb6b91b1d7ad3355ff5a607765642ccb0ccdc421b57f2bd9b925e592c1'
+expected_snapshot_hash = '7320e49b166bbd5459ca4fd7c38812cc19eeddafab763e3ffe051a64b4b8cf65'
+
+    def _load_report_graph(
+        connection: sqlite3.Connection,
+        *,
+        report_version_id: str,
+        expected_content_hash: str,
+        expected_snapshot_hash: str,
+    ) -> dict[str, Any]:
+        version = _one(
+            connection,
+            "SELECT * FROM report_versions WHERE id = ?",
+            (report_version_id,),
+            "ReportVersion",
+        )
+        if str(version["status"]) != "published":
+>           raise PublishedReportLoadError("ReportVersion is not published")
+E           hermes_m0.real_report_repository.PublishedReportLoadError: ReportVersion is not published
+
+hermes_m0/real_report_repository.py:579: PublishedReportLoadError
+_ test_published_page_and_read_report_share_coverage_without_changing_frozen_content[medium] _
+
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4891/test_published_page_and_read_r1')
+risk = 'medium'
+
+    @pytest.mark.parametrize('risk', ['none', 'medium'])
+    def test_published_page_and_read_report_share_coverage_without_changing_frozen_content(tmp_path, risk):
+        rows = [comment('c1', risk=risk), comment('c2'), comment('c3', 'failed', 'unavailable')]
+        source, store = seed_audit(tmp_path, decision='pass' if risk == 'none' else 'review', risk=risk, comments=rows)
+        published = R31ReportRuntime(store).generate('new-search-task', source=source, checkpoint_path=tmp_path/'checkpoints.sqlite3')
+        version = store.get_version(published.report_version_id)
+        page = store.get_presentation_projection(published.report_version_id)
+        with store._connect() as conn:
+            frozen_hash = conn.execute('SELECT snapshot_hash FROM report_source_snapshots WHERE report_version_id=?', (published.report_version_id,)).fetchone()[0]
+        digest = sha256(store.db_path.read_bytes()).hexdigest()
+>       service = configure_real_report_runtime(store.db_path, report_version_id=published.report_version_id,
+            expected_database_sha256=digest, expected_content_hash=version['content_hash'], expected_snapshot_hash=frozen_hash,
+            ledger_path=tmp_path/'tools.sqlite3')
+
+tests/test_report_comment_statistics.py:86: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+hermes_m0/runtime.py:136: in configure_real_report_runtime
+    repository = PublishedReportRepository.load(
+hermes_m0/real_report_repository.py:334: in load
+    loaded = _load_report_graph(
+hermes_m0/real_report_repository.py:572: in _load_report_graph
+    version = _one(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+connection = <sqlite3.Connection object at 0x11ab7ab60>
+query = 'SELECT * FROM report_versions WHERE id = ?'
+parameters = ('report-version:5eef6951304c4c41ab34b66ecf7150c1',)
+label = 'ReportVersion'
+
+    def _one(
+        connection: sqlite3.Connection,
+        query: str,
+        parameters: tuple[Any, ...],
+        label: str,
+    ) -> sqlite3.Row:
+        rows = list(connection.execute(query, parameters))
+        if len(rows) != 1:
+>           raise PublishedReportLoadError(f"expected exactly one {label}")
+E           hermes_m0.real_report_repository.PublishedReportLoadError: expected exactly one ReportVersion
+
+hermes_m0/real_report_repository.py:1793: PublishedReportLoadError
+________ test_partial_result_projection_does_not_promise_pending_report ________
+
+    def test_partial_result_projection_does_not_promise_pending_report():
+        from backend.investigation_creation.adapters import InvestigationRunProjector
+        from backend.investigation_creation.contracts import RunStatus
+        p = InvestigationRunProjector.__new__(InvestigationRunProjector)
+        p.job_store = SimpleNamespace(get=lambda _: {'status': 'completed', 'run_crawler': True})
+        p.ingestion_store = SimpleNamespace(stats_for_task=lambda _: {'failed_analysis_count': 1})
+        p.audit_result_store = SimpleNamespace(list_results=lambda **_: {'items': []})
+>       result = p.project(SimpleNamespace(job_id='job', status=RunStatus.AUDIT_COMPLETED, report_version_id=''))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_comment_alias_and_failure_isolation.py:175: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.investigation_creation.adapters.InvestigationRunProjector object at 0x11abe3e30>
+run = namespace(job_id='job', status=<RunStatus.AUDIT_COMPLETED: 'AUDIT_COMPLETED'>, report_version_id='')
+
+    def project(self, run: InvestigationRun) -> dict[str, Any]:
+        task_stats: dict[str, Any] = {}
+        audit_results: list[dict[str, Any]] = []
+        logs: list[dict[str, Any]] = []
+        actions: dict[str, bool] = {}
+        recovery_blocker = ""
+        crawl_status = "pending"
+        analysis_status = "pending"
+        no_suspicious_content = False
+        if run.job_id:
+            job = self.job_store.get(run.job_id)
+            if job is None:
+                crawl_status = "unknown"
+                analysis_status = "unknown"
+            else:
+                task_stats = self.ingestion_store.stats_for_task(run.job_id)
+                # Posts the task may send to 精审; the progress badge uses it
+                # as the denominator until collection finishes.
+                task_stats["planned_count"] = int(job.get("max_total_notes") or 0)
+                audit_results = _public_audit_results(
+                    self.audit_result_store, run.job_id
+                )
+                crawl_status, analysis_status = self._job_projection(job, task_stats)
+                logs = _public_job_logs(job.get("logs") or [])
+                no_suspicious_content = (job.get("control") or {}).get("no_suspicious_content") is True
+                actions = available_job_actions(
+                    {**job, "crawl_status": crawl_status, "analysis_status": analysis_status},
+                    task_stats,
+                )
+                from backend.audit_agent.geographic_status import geographic_resume_blocker
+                # Active runs may contain in-flight records. Published runs cannot
+                # resume collection; reading their report must not load the entire
+                # geographic recovery snapshot. Other recovery checks stay intact.
+                collection_locked = run.status in {RunStatus.RUNNING, RunStatus.PUBLISHED}
+                if not collection_locked and job.get("geographic_plan"):
+                    recovery_blocker = geographic_resume_blocker(job, self.job_store.db_path)
+                if recovery_blocker or collection_locked:
+                    actions["resume_crawl"] = False
+                # Whether collection itself can continue, independent of whether an
+                # account happens to be free right now (the progress badge uses it).
+                task_stats = {**task_stats, "collection_resumable": bool(actions.get("resume_crawl"))}
+                preferred_account_id = str(
+                    (((job.get("control") or {}).get("execution_account") or {}).get("id"))
+                    or job.get("crawler_account_id")
+                    or ""
+                ).strip()
+                from backend.task_admission.presentation import creator_delivery_resume
+                admission = (self.admission_store.for_task(run.id)
+>                   if self.admission_store is not None and self.admission_store.enabled else None)
+                       ^^^^^^^^^^^^^^^^^^^^
+E               AttributeError: 'InvestigationRunProjector' object has no attribute 'admission_store'. Did you mean: 'ingestion_store'?
+
+backend/investigation_creation/adapters.py:1121: AttributeError
+_ test_all_skipped_projection_says_no_content_instead_of_pending_report[True-AUDIT_COMPLETED-expected0] _
+
+flag = True, status = 'AUDIT_COMPLETED', expected = ('no_content', 'no_content')
+
+    @pytest.mark.parametrize('flag, status, expected', [
+        (True, 'AUDIT_COMPLETED', ('no_content', 'no_content')),
+        (False, 'AUDIT_COMPLETED', ('pending', 'idle')),
+        (True, 'RUNNING', ('pending', 'idle')),
+    ])
+    def test_all_skipped_projection_says_no_content_instead_of_pending_report(flag, status, expected):
+        from backend.investigation_creation.adapters import InvestigationRunProjector
+        from backend.investigation_creation.contracts import RunStatus
+        p = InvestigationRunProjector.__new__(InvestigationRunProjector)
+        p.job_store = SimpleNamespace(get=lambda _: {'status': 'completed', 'run_crawler': True,
+                                                     'crawl_status': 'completed', 'analysis_status': 'idle',
+                                                     'control': {'no_suspicious_content': flag}})
+        p.ingestion_store = SimpleNamespace(stats_for_task=lambda _: {'ingested_count': 0})
+        p.audit_result_store = SimpleNamespace(list_results=lambda **_: {'items': []})
+>       result = p.project(SimpleNamespace(job_id='job', status=RunStatus(status), report_version_id=''))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_comment_alias_and_failure_isolation.py:195: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.investigation_creation.adapters.InvestigationRunProjector object at 0x11abe0500>
+run = namespace(job_id='job', status=<RunStatus.AUDIT_COMPLETED: 'AUDIT_COMPLETED'>, report_version_id='')
+
+    def project(self, run: InvestigationRun) -> dict[str, Any]:
+        task_stats: dict[str, Any] = {}
+        audit_results: list[dict[str, Any]] = []
+        logs: list[dict[str, Any]] = []
+        actions: dict[str, bool] = {}
+        recovery_blocker = ""
+        crawl_status = "pending"
+        analysis_status = "pending"
+        no_suspicious_content = False
+        if run.job_id:
+            job = self.job_store.get(run.job_id)
+            if job is None:
+                crawl_status = "unknown"
+                analysis_status = "unknown"
+            else:
+                task_stats = self.ingestion_store.stats_for_task(run.job_id)
+                # Posts the task may send to 精审; the progress badge uses it
+                # as the denominator until collection finishes.
+                task_stats["planned_count"] = int(job.get("max_total_notes") or 0)
+                audit_results = _public_audit_results(
+                    self.audit_result_store, run.job_id
+                )
+                crawl_status, analysis_status = self._job_projection(job, task_stats)
+                logs = _public_job_logs(job.get("logs") or [])
+                no_suspicious_content = (job.get("control") or {}).get("no_suspicious_content") is True
+                actions = available_job_actions(
+                    {**job, "crawl_status": crawl_status, "analysis_status": analysis_status},
+                    task_stats,
+                )
+                from backend.audit_agent.geographic_status import geographic_resume_blocker
+                # Active runs may contain in-flight records. Published runs cannot
+                # resume collection; reading their report must not load the entire
+                # geographic recovery snapshot. Other recovery checks stay intact.
+                collection_locked = run.status in {RunStatus.RUNNING, RunStatus.PUBLISHED}
+                if not collection_locked and job.get("geographic_plan"):
+                    recovery_blocker = geographic_resume_blocker(job, self.job_store.db_path)
+                if recovery_blocker or collection_locked:
+                    actions["resume_crawl"] = False
+                # Whether collection itself can continue, independent of whether an
+                # account happens to be free right now (the progress badge uses it).
+                task_stats = {**task_stats, "collection_resumable": bool(actions.get("resume_crawl"))}
+                preferred_account_id = str(
+                    (((job.get("control") or {}).get("execution_account") or {}).get("id"))
+                    or job.get("crawler_account_id")
+                    or ""
+                ).strip()
+                from backend.task_admission.presentation import creator_delivery_resume
+                admission = (self.admission_store.for_task(run.id)
+>                   if self.admission_store is not None and self.admission_store.enabled else None)
+                       ^^^^^^^^^^^^^^^^^^^^
+E               AttributeError: 'InvestigationRunProjector' object has no attribute 'admission_store'. Did you mean: 'ingestion_store'?
+
+backend/investigation_creation/adapters.py:1121: AttributeError
+_ test_all_skipped_projection_says_no_content_instead_of_pending_report[False-AUDIT_COMPLETED-expected1] _
+
+flag = False, status = 'AUDIT_COMPLETED', expected = ('pending', 'idle')
+
+    @pytest.mark.parametrize('flag, status, expected', [
+        (True, 'AUDIT_COMPLETED', ('no_content', 'no_content')),
+        (False, 'AUDIT_COMPLETED', ('pending', 'idle')),
+        (True, 'RUNNING', ('pending', 'idle')),
+    ])
+    def test_all_skipped_projection_says_no_content_instead_of_pending_report(flag, status, expected):
+        from backend.investigation_creation.adapters import InvestigationRunProjector
+        from backend.investigation_creation.contracts import RunStatus
+        p = InvestigationRunProjector.__new__(InvestigationRunProjector)
+        p.job_store = SimpleNamespace(get=lambda _: {'status': 'completed', 'run_crawler': True,
+                                                     'crawl_status': 'completed', 'analysis_status': 'idle',
+                                                     'control': {'no_suspicious_content': flag}})
+        p.ingestion_store = SimpleNamespace(stats_for_task=lambda _: {'ingested_count': 0})
+        p.audit_result_store = SimpleNamespace(list_results=lambda **_: {'items': []})
+>       result = p.project(SimpleNamespace(job_id='job', status=RunStatus(status), report_version_id=''))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_comment_alias_and_failure_isolation.py:195: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.investigation_creation.adapters.InvestigationRunProjector object at 0x11abe1f40>
+run = namespace(job_id='job', status=<RunStatus.AUDIT_COMPLETED: 'AUDIT_COMPLETED'>, report_version_id='')
+
+    def project(self, run: InvestigationRun) -> dict[str, Any]:
+        task_stats: dict[str, Any] = {}
+        audit_results: list[dict[str, Any]] = []
+        logs: list[dict[str, Any]] = []
+        actions: dict[str, bool] = {}
+        recovery_blocker = ""
+        crawl_status = "pending"
+        analysis_status = "pending"
+        no_suspicious_content = False
+        if run.job_id:
+            job = self.job_store.get(run.job_id)
+            if job is None:
+                crawl_status = "unknown"
+                analysis_status = "unknown"
+            else:
+                task_stats = self.ingestion_store.stats_for_task(run.job_id)
+                # Posts the task may send to 精审; the progress badge uses it
+                # as the denominator until collection finishes.
+                task_stats["planned_count"] = int(job.get("max_total_notes") or 0)
+                audit_results = _public_audit_results(
+                    self.audit_result_store, run.job_id
+                )
+                crawl_status, analysis_status = self._job_projection(job, task_stats)
+                logs = _public_job_logs(job.get("logs") or [])
+                no_suspicious_content = (job.get("control") or {}).get("no_suspicious_content") is True
+                actions = available_job_actions(
+                    {**job, "crawl_status": crawl_status, "analysis_status": analysis_status},
+                    task_stats,
+                )
+                from backend.audit_agent.geographic_status import geographic_resume_blocker
+                # Active runs may contain in-flight records. Published runs cannot
+                # resume collection; reading their report must not load the entire
+                # geographic recovery snapshot. Other recovery checks stay intact.
+                collection_locked = run.status in {RunStatus.RUNNING, RunStatus.PUBLISHED}
+                if not collection_locked and job.get("geographic_plan"):
+                    recovery_blocker = geographic_resume_blocker(job, self.job_store.db_path)
+                if recovery_blocker or collection_locked:
+                    actions["resume_crawl"] = False
+                # Whether collection itself can continue, independent of whether an
+                # account happens to be free right now (the progress badge uses it).
+                task_stats = {**task_stats, "collection_resumable": bool(actions.get("resume_crawl"))}
+                preferred_account_id = str(
+                    (((job.get("control") or {}).get("execution_account") or {}).get("id"))
+                    or job.get("crawler_account_id")
+                    or ""
+                ).strip()
+                from backend.task_admission.presentation import creator_delivery_resume
+                admission = (self.admission_store.for_task(run.id)
+>                   if self.admission_store is not None and self.admission_store.enabled else None)
+                       ^^^^^^^^^^^^^^^^^^^^
+E               AttributeError: 'InvestigationRunProjector' object has no attribute 'admission_store'. Did you mean: 'ingestion_store'?
+
+backend/investigation_creation/adapters.py:1121: AttributeError
+_ test_all_skipped_projection_says_no_content_instead_of_pending_report[True-RUNNING-expected2] _
+
+flag = True, status = 'RUNNING', expected = ('pending', 'idle')
+
+    @pytest.mark.parametrize('flag, status, expected', [
+        (True, 'AUDIT_COMPLETED', ('no_content', 'no_content')),
+        (False, 'AUDIT_COMPLETED', ('pending', 'idle')),
+        (True, 'RUNNING', ('pending', 'idle')),
+    ])
+    def test_all_skipped_projection_says_no_content_instead_of_pending_report(flag, status, expected):
+        from backend.investigation_creation.adapters import InvestigationRunProjector
+        from backend.investigation_creation.contracts import RunStatus
+        p = InvestigationRunProjector.__new__(InvestigationRunProjector)
+        p.job_store = SimpleNamespace(get=lambda _: {'status': 'completed', 'run_crawler': True,
+                                                     'crawl_status': 'completed', 'analysis_status': 'idle',
+                                                     'control': {'no_suspicious_content': flag}})
+        p.ingestion_store = SimpleNamespace(stats_for_task=lambda _: {'ingested_count': 0})
+        p.audit_result_store = SimpleNamespace(list_results=lambda **_: {'items': []})
+>       result = p.project(SimpleNamespace(job_id='job', status=RunStatus(status), report_version_id=''))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_comment_alias_and_failure_isolation.py:195: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.investigation_creation.adapters.InvestigationRunProjector object at 0x11abeb5f0>
+run = namespace(job_id='job', status=<RunStatus.RUNNING: 'RUNNING'>, report_version_id='')
+
+    def project(self, run: InvestigationRun) -> dict[str, Any]:
+        task_stats: dict[str, Any] = {}
+        audit_results: list[dict[str, Any]] = []
+        logs: list[dict[str, Any]] = []
+        actions: dict[str, bool] = {}
+        recovery_blocker = ""
+        crawl_status = "pending"
+        analysis_status = "pending"
+        no_suspicious_content = False
+        if run.job_id:
+            job = self.job_store.get(run.job_id)
+            if job is None:
+                crawl_status = "unknown"
+                analysis_status = "unknown"
+            else:
+                task_stats = self.ingestion_store.stats_for_task(run.job_id)
+                # Posts the task may send to 精审; the progress badge uses it
+                # as the denominator until collection finishes.
+                task_stats["planned_count"] = int(job.get("max_total_notes") or 0)
+                audit_results = _public_audit_results(
+                    self.audit_result_store, run.job_id
+                )
+                crawl_status, analysis_status = self._job_projection(job, task_stats)
+                logs = _public_job_logs(job.get("logs") or [])
+                no_suspicious_content = (job.get("control") or {}).get("no_suspicious_content") is True
+                actions = available_job_actions(
+                    {**job, "crawl_status": crawl_status, "analysis_status": analysis_status},
+                    task_stats,
+                )
+                from backend.audit_agent.geographic_status import geographic_resume_blocker
+                # Active runs may contain in-flight records. Published runs cannot
+                # resume collection; reading their report must not load the entire
+                # geographic recovery snapshot. Other recovery checks stay intact.
+                collection_locked = run.status in {RunStatus.RUNNING, RunStatus.PUBLISHED}
+                if not collection_locked and job.get("geographic_plan"):
+                    recovery_blocker = geographic_resume_blocker(job, self.job_store.db_path)
+                if recovery_blocker or collection_locked:
+                    actions["resume_crawl"] = False
+                # Whether collection itself can continue, independent of whether an
+                # account happens to be free right now (the progress badge uses it).
+                task_stats = {**task_stats, "collection_resumable": bool(actions.get("resume_crawl"))}
+                preferred_account_id = str(
+                    (((job.get("control") or {}).get("execution_account") or {}).get("id"))
+                    or job.get("crawler_account_id")
+                    or ""
+                ).strip()
+                from backend.task_admission.presentation import creator_delivery_resume
+                admission = (self.admission_store.for_task(run.id)
+>                   if self.admission_store is not None and self.admission_store.enabled else None)
+                       ^^^^^^^^^^^^^^^^^^^^
+E               AttributeError: 'InvestigationRunProjector' object has no attribute 'admission_store'. Did you mean: 'ingestion_store'?
+
+backend/investigation_creation/adapters.py:1121: AttributeError
+=============================== warnings summary ===============================
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    [], typing.ContextManager[anyio.abc.BlockingPortal]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_report_comment_statistics.py::test_page_counts_all_frozen_comments_independent_of_account_cards_and_evidence
+FAILED tests/test_report_comment_statistics.py::test_published_page_and_read_report_share_coverage_without_changing_frozen_content[none]
+FAILED tests/test_report_comment_statistics.py::test_published_page_and_read_report_share_coverage_without_changing_frozen_content[medium]
+FAILED tests/test_comment_alias_and_failure_isolation.py::test_partial_result_projection_does_not_promise_pending_report
+FAILED tests/test_comment_alias_and_failure_isolation.py::test_all_skipped_projection_says_no_content_instead_of_pending_report[True-AUDIT_COMPLETED-expected0]
+FAILED tests/test_comment_alias_and_failure_isolation.py::test_all_skipped_projection_says_no_content_instead_of_pending_report[False-AUDIT_COMPLETED-expected1]
+FAILED tests/test_comment_alias_and_failure_isolation.py::test_all_skipped_projection_says_no_content_instead_of_pending_report[True-RUNNING-expected2]
+7 failed, 47 passed, 2 warnings in 1.55s

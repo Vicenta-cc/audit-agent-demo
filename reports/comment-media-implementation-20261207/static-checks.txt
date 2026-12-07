@@ -1,0 +1,8 @@
+PASS Python syntax: backend/audit_agent/comment_media.py
+PASS Python syntax: backend/audit_agent/video_processor.py
+PASS Python syntax: backend/domain/comment_audit.py
+PASS Python syntax: tests/test_comment_media_decode.py
+PASS Python syntax: tests/test_comment_media_contract.py
+PASS git diff --check
+PASS protected account/admission/route/worker/OCR paths unchanged
+NOT RUN: ruff/mypy/flake8 unavailable in existing runtime; no dependencies installed
