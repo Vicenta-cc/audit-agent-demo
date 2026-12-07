@@ -749,7 +749,7 @@ class AuditPipeline:
                                     route_context=live_route, required_route=True, **budget)
                             prepare(crawl_dir, media_binding, media_comments, config,
                                 owner_id=str((job_store.get(self.job_id) or {}).get("owner_user_id") or "local-user"),
-                                download=media_download, fence=media_fence, task_root=source_root,
+                                download=media_download, fence=media_fence, task_root=source_root, health=getattr(self, "_execution_health", None),
                                 route_available=required_ready and live_route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")),
                                 deferred_reason="post_required_not_ready" if not required_ready else "route_unavailable")
                     if dy_creator:
@@ -3988,7 +3988,7 @@ class AuditPipeline:
         if collect_media and config:
             from .comment_media_delivery import prepare
             prepare(root, binding, output.comments, config, owner_id=str((job_store.get(self.job_id) or {}).get("owner_user_id") or "local-user"),
-                download=download, fence=fence, task_root=root.parent, route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
+                download=download, fence=fence, task_root=root.parent, health=getattr(self, "_execution_health", None), route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
         item["triage_media_binding"] = binding
         output.contents = [item]
         # The adapter already wrote a complete raw snapshot. Upgrade it only after
@@ -4060,7 +4060,7 @@ class AuditPipeline:
         if self._geographic_collect_media and config:
             from .comment_media_delivery import prepare
             ready["comment_media"] = prepare(root, binding, content["raw_source"].get("comments", []), config,
-                owner_id=str(job.get("owner_user_id") or "local-user"), download=download, fence=check_ready_fence, task_root=Path(root).parent.parent,
+                owner_id=str(job.get("owner_user_id") or "local-user"), download=download, fence=check_ready_fence, task_root=Path(root).parent.parent, health=getattr(self, "_execution_health", None),
                 route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
         return ready
 
@@ -5184,6 +5184,7 @@ class AuditPipeline:
                 "risk_score": "risk_score",
                 "risk_level": "evidence_risk_level",
                 "risk_basis": "reason",
+                "exemption_basis": "exemption_basis",
             }
             mutated_fields = sorted(
                 key
@@ -5300,8 +5301,10 @@ class AuditPipeline:
         selected_ids = {item["evidence_id"] for item in legal_evidence}
         for evidence_id, original in comment_decisions.items():
             if evidence_id not in selected_ids:
-                if original["rule_id"] not in allowed_rule_ids:
-                    raise FusionAuditContractError("completed comment has no valid fusion rule")
+                comment_rules = (self._stage_rule_ids("comment_audit")
+                                 if "/finding:" in evidence_id else allowed_rule_ids)
+                if original["rule_id"] not in comment_rules:
+                    raise FusionAuditContractError("completed comment has no valid frozen rule")
                 legal_evidence.append({key: original.get(key, "") for key in (
                     "evidence_id", "rule_id", "evidence_risk_level", "reason",
                 )})
@@ -5404,7 +5407,7 @@ class AuditPipeline:
             if self._is_ruleset_v2():
                 rule_id = self._normalize_stage_rule_id(
                     enriched.get("rule_id"),
-                    "fusion_audit",
+                    "comment_audit" if "/finding:" in evidence_id else "fusion_audit",
                 )
                 if rule_id:
                     enriched["rule_id"] = rule_id
@@ -5427,7 +5430,7 @@ class AuditPipeline:
                 continue
             signature = (
                 primary_modality,
-                str(enriched.get("source") or ""),
+                evidence_id if "/finding:" in evidence_id else str(enriched.get("source") or ""),
                 self._compact_signature(enriched.get("text") or enriched.get("ocr_text") or enriched.get("visual_context") or ""),
             )
             if signature in seen:
@@ -5894,7 +5897,8 @@ class AuditPipeline:
                 item["comment_id"] = comment_id
             if comment:
                 item["nickname"] = str(comment.get("nickname") or item.get("nickname") or "")
-                item["text"] = str(comment.get("content") or item.get("text") or "")
+                if item.get("evidence_kind") != "media":
+                    item["text"] = str(comment.get("content") or item.get("text") or "")
             item.setdefault("source_label", "评论")
         elif source.startswith("image"):
             image = self._match_image_unit(evidence_index, source)
@@ -6697,6 +6701,9 @@ class AuditPipeline:
             if self._is_ruleset_v2():
                 unit["rule_id"] = comment.get("rule_id", "")
             comment_units.append(unit)
+            if comment.get("media_contract_version"):
+                evidence_catalog.extend(self._comment_evidence_items([comment]))
+                continue
             if unit["audit_status"] == "completed" and (
                 int(unit.get("risk_score") or 0) > 0
                 if self._is_ruleset_v2()
@@ -7307,15 +7314,28 @@ class AuditPipeline:
         # Do not clear an earlier media/provider failure when isolating comments.
         self._assert_authoritative_provider_healthy()
         audited_by_id: dict[str, dict] = {}
+        media_profile = getattr(self, "prompt_profile_snapshot", {}) or {}
+        media_manifest = getattr(subject, "comment_media_manifest", None)
+        media_enabled = bool(media_profile.get("comment_media_config") and media_manifest is not None)
+        media_comment_ids = {r.get("comment_id") for r in (media_manifest or {}).get("resources", [])}
+        text_paths = {}
         comments_for_model = []
         for comment in prepared:
             comment_id = str(comment.get("comment_id") or "")
+            if media_enabled and comment_id in media_comment_ids:
+                from .comment_media_execution import text_receipt_path, read_text_receipt
+                path = text_receipt_path(settings.outputs_dir / self.job_id, subject, comment, media_summary, media_profile, self._text_inference_options("comment_audit"))
+                text_paths[comment_id] = path
+                saved_text = read_text_receipt(path)
+                if saved_text:
+                    audited_by_id[comment_id] = saved_text
+                    continue
             if str(comment.get("source_text") or "").strip():
                 comments_for_model.append(comment)
                 continue
             audited_by_id[comment_id] = self._empty_comment_audit_result()
 
-        empty_count = len(prepared) - len(comments_for_model)
+        empty_count = sum(not str(c.get("source_text") or "").strip() for c in prepared)
         if empty_count:
             job_store.log(
                 self.job_id,
@@ -7377,7 +7397,17 @@ class AuditPipeline:
                 "audit_status": "failed",
                 "audit_error": "comment result missing after retries",
             }
-            merged = {**comment, **audit}
+            if media_enabled and comment_id in media_comment_ids:
+                from .comment_media_execution import save_text_receipt, execute_comment_media
+                if audit.get("audit_status") == "completed":
+                    save_text_receipt(text_paths[comment_id], audit, self._assert_geographic_lease,
+                                      getattr(self, "_execution_health", None))
+                merged = execute_comment_media(comment, audit, subject=subject,
+                    root=settings.outputs_dir / self.job_id, profile=media_profile,
+                    media_summary=media_summary, check_active=self._assert_geographic_lease,
+                    health=getattr(self, "_execution_health", None))
+            else:
+                merged = {**comment, **audit}
             merged.pop("translation_required", None)
             output.append(merged)
         output.sort(
@@ -7387,6 +7417,18 @@ class AuditPipeline:
             ),
             reverse=True,
         )
+        if media_enabled:
+            failures = {}
+            for comment in output:
+                for media in comment.get("media_audits", []):
+                    if media.get("audit_status") != "completed":
+                        reason = str(media.get("reason") or "media_incomplete").split(":", 1)[0][:60]
+                        failures[reason] = failures.get(reason, 0) + 1
+            if failures:
+                if not hasattr(self, "_audit_gaps"):
+                    self._audit_gaps = []
+                self._audit_gaps.append({"stage": "comment_media", "reason": "评论媒体未完整审核",
+                    "failed_resources": sum(failures.values()), "reason_counts": dict(sorted(failures.items())[:12])})
         stats = self._comment_audit_stats(output)
         job_store.log(
             self.job_id,
@@ -8168,7 +8210,21 @@ class AuditPipeline:
             rule_id = str(item.get("rule_id") or "")
             if int(item.get("risk_score") or 0) > 0 and rule_id:
                 rule_counts[rule_id] = rule_counts.get(rule_id, 0) + 1
+        from backend.domain.comment_audit import confirmed_comment_findings
+        media_comments = [c for c in comments if c.get("media_contract_version")]
+        media_stats = {}
+        if media_comments:
+            media_stats = {
+                "incomplete_with_confirmed_risk": sum(c.get("audit_status") != "completed" and bool(confirmed_comment_findings(c)) for c in media_comments),
+                "sampled_comments": sum(bool((c.get("coverage_summary") or {}).get("sampled_media")) for c in media_comments),
+                "coverage_description": "GIF按最多9帧抽样；仅代表审核范围内判断",
+            }
+            for c in media_comments:
+                if c.get("audit_status") == "completed":
+                    for rule in {f["rule_id"] for f in confirmed_comment_findings(c)} - {c.get("rule_id")}:
+                        rule_counts[rule] = rule_counts.get(rule, 0) + 1
         return {
+            **media_stats,
             "total": len(comments),
             "completed": len(completed),
             "failed": len(comments) - len(completed),
@@ -8213,6 +8269,19 @@ class AuditPipeline:
         review_threshold = int(self._active_thresholds().get("review", 40))
         out = []
         for comment in comments:
+            if comment.get("media_contract_version"):
+                from backend.domain.comment_audit import confirmed_comment_findings
+                for finding in confirmed_comment_findings(comment):
+                    if finding.get("rule_id") not in self._stage_rule_ids("comment_audit"):
+                        continue
+                    out.append({**finding, "id": finding["evidence_id"],
+                        "primary_modality": "comment", "modality": "comment",
+                        "source": f"comment:{comment['comment_id']}",
+                        "source_label": "评论图片" if finding.get("evidence_kind") == "media" else "评论",
+                        "nickname": comment.get("nickname", ""),
+                        "text": finding.get("visual_quote") or finding.get("text") or finding.get("reason", ""),
+                        "evidence_risk_level": finding["risk_level"]})
+                continue
             if comment.get("audit_status") != "completed":
                 continue
             score = int(comment.get("risk_score") or 0)
@@ -8784,6 +8853,9 @@ class AuditPipeline:
                     "risk_score",
                     "evidence_risk_level",
                     "comment_id",
+                    "resource_id",
+                    "frame_ids",
+                    "evidence_kind",
                     "text",
                     "ocr_text_zh",
                     "translation_zh",
@@ -8809,31 +8881,34 @@ class AuditPipeline:
         } for item in evidence_index.get("segment_reviews") or []
             if item.get("audit_status") != "unreviewed")
         catalog_ids = {entry.get("evidence_id") for entry in catalog}
-        completed_comments = [
-            item for item in comments if item.get("audit_status") == "completed"
-            and (
-                not self._is_ruleset_v2()
-                or (
-                    int(item.get("risk_score") or 0) > 0
-                    and f"comment:{item.get('comment_id')}" in catalog_ids
-                )
-            )
-        ]
-        top_comments = sorted(
-            completed_comments,
-            key=lambda item: int(item.get("risk_score") or 0),
-            reverse=True,
-        )[: max(0, settings.comment_fusion_top_k)]
+        completed_comments = []
+        for item in comments:
+            if item.get("media_contract_version"):
+                candidates = [entry for entry in catalog
+                              if entry.get("comment_id") == item.get("comment_id")
+                              and "/finding:" in str(entry.get("evidence_id", ""))]
+                if candidates:
+                    best = max(candidates, key=lambda entry: int(entry.get("risk_score") or 0))
+                    completed_comments.append({**item, "risk_score": best.get("risk_score", 0),
+                        "risk_level": best.get("evidence_risk_level"), "rule_id": best.get("rule_id"),
+                        "risk_basis": best.get("reason", ""),
+                        "_representative_evidence_id": best["evidence_id"]})
+            elif item.get("audit_status") == "completed" and (
+                not self._is_ruleset_v2() or (int(item.get("risk_score") or 0) > 0
+                    and f"comment:{item.get('comment_id')}" in catalog_ids)):
+                completed_comments.append(item)
+        top_comments = sorted(completed_comments, key=lambda item: int(item.get("risk_score") or 0),
+                              reverse=True)[:max(0, settings.comment_fusion_top_k)]
         if self._is_ruleset_v2():
             top_comments = self._representative_risk_comments(completed_comments, settings.comment_fusion_top_k)
-            representative_ids = {f"comment:{item.get('comment_id')}" for item in top_comments}
-            comment_catalog = {item["evidence_id"]: item for item in compact_catalog
-                               if item.get("evidence_id") in representative_ids}
-            # Only representative risk comments enter either copy of the prompt.
-            # The complete evidence index on disk is not shortened.
-            compact_catalog = [comment_catalog[f"comment:{item.get('comment_id')}"] for item in top_comments] + [
-                item for item in compact_catalog if not str(item.get("evidence_id", "")).startswith("comment:")
-            ]
+            selected_catalog = []
+            for comment in top_comments:
+                parent = str(comment.get("comment_id"))
+                selected_catalog.extend(entry for entry in compact_catalog
+                    if entry.get("evidence_id") == f"comment:{parent}"
+                    or (entry.get("comment_id") == parent and "/finding:" in str(entry.get("evidence_id", ""))))
+            compact_catalog = selected_catalog + [entry for entry in compact_catalog
+                if not str(entry.get("evidence_id", "")).startswith("comment:")]
         scoring_rules = [
             {
                 "rule_id": rule.get("id") or rule.get("rule_id"),
@@ -8856,7 +8931,7 @@ class AuditPipeline:
             "comment_stats": self._comment_audit_stats(comments),
             "top_comments": [
                 {
-                    "evidence_id": f"comment:{item.get('comment_id')}",
+                    "evidence_id": item.get("_representative_evidence_id") or f"comment:{item.get('comment_id')}",
                     "comment_id": item.get("comment_id"),
                     "score": item.get("risk_score"),
                     "risk_library_id": item.get("risk_library_id", ""),
