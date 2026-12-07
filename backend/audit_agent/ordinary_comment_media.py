@@ -11,8 +11,10 @@ from .geographic_media import MediaReadiness, _sha
 class OrdinaryMediaItem(dict):
     """Parent-only evidence; never included in content JSON or source digests."""
 
-    def __init__(self, item, evidence):
+    def __init__(self, item=(), evidence=None):
         super().__init__(item)
+        # dataclasses.asdict reconstructs dict subclasses from their entries.
+        # Such copies carry no parent-only readiness evidence.
         self.media_handoff = evidence
 
 

@@ -66,3 +66,13 @@
 新增真实损坏 PNG 用例先复现失败，再验证修复后保留文字风险、坏图之前与之后的正常图片风险，继续后续评论，保留证据与失败统计，且恢复不重复视觉请求。另外 3 个用例检查执行回调异常原样传播。修复后相关回归 **367 passed**，包含文字、媒体、普通交付、融合、视频和报告；3 个修改 Python 文件语法及差异检查通过。本轮没有重新执行完整 642 项集合，不将重叠测试数量相加。
 
 修复差异独立复审：code-reviewer **APPROVE**（独立 64 项通过），architect **CLEAR**（独立 95 项通过）；原 HIGH／BLOCK 已关闭，没有新增已确认问题。此前真实效果、容量和主机断电持久性边界不变。
+
+## 23339 实测发现：普通采集父结果序列化修复
+
+在复用 23339 本地环境、真实采集指定抖音单帖时，取得 300 条评论（37 条含图片，其中 5 条纯图），但 `dataclasses.asdict(output)` 重建 `OrdinaryMediaItem` 时缺少必填 evidence 参数，阻断了父结果交付及后续审核。这次采集未生成审核报告，不能计作端到端验收通过。
+
+仅修正该字典子类的构造参数，使普通序列化副本不带父进程就绪证据；原始对象仍将相同证据传入已有准备 hook。未修改账号、恢复对账、调度或原视频逻辑。新增实际 CollectionRecoveryRunner 回归先复现 TypeError，再验证 hook、JSON、结算与幂等重放。
+
+针对性及扩展回归：586 passed、1 failed。唯一失败是 `test_search_creator_match_original_41163e4_snapshots_execution_and_hash`：旧 golden 未包含既有 comment_media_config 与 v4 模板版本。独立复核恢复 52e3fde 原类后得到完全相同结果，effective_config 无差异；未通过修改快照掩盖该既存失败。两个修改 Python 文件 AST 与 git diff 检查通过；代码审阅 APPROVE、架构审阅 CLEAR，各自相关 109 项回归通过（有重叠）。
+
+失败实测任务已通过应用暂停并保留数据。原 attempt 缺少父 result.json，现有对账不接受仅凭爬虫 terminal.json 恢复；没有伪造交付结果或清除账号 pending。修复后的真实链路需通过新的正常任务另行验证。

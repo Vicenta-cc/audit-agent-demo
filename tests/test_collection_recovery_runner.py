@@ -83,6 +83,31 @@ def test_success_hook_failure_is_not_replayed(setup):
     assert list(s.recovery.snapshot()['attempts'].values())[0]['status']=='pending'
 
 
+def test_parent_media_evidence_survives_until_hook_but_is_not_serialized(setup):
+    from backend.audit_agent.ordinary_comment_media import OrdinaryMediaItem
+    s = setup
+    read = producer(s, [SUCCESS])
+    evidence = {'run_id': 'current-child', 'hashes': {'media': 'verified'}, 'final': True}
+    hooks = []
+    def wrapped_read(*args):
+        output = read(*args)
+        output.contents = [OrdinaryMediaItem(output.contents[0], evidence)]
+        return output
+    def prepare(output, route, directory):
+        assert output.contents[0].media_handoff is evidence
+        provisional = json.loads((directory / 'provisional.json').read_text())
+        assert provisional['output']['contents'] == [{'id': 'one'}]
+        assert 'media_handoff' not in json.dumps(provisional)
+        hooks.append(True)
+    result = s.runner.read('detail-media', 'detail', {'id': 'one'}, wrapped_read, prepare)
+    assert result.contents == [{'id': 'one'}]
+    assert hooks == [True] and len(s.calls) == 1
+    assert all(a['status'] == 'settled' for a in s.recovery.snapshot()['attempts'].values())
+    replay = s.runner.read('detail-media', 'detail', {'id': 'one'}, wrapped_read, prepare)
+    assert replay.contents == result.contents
+    assert hooks == [True] and len(s.calls) == 1
+
+
 def test_unknown_receipt_preserves_pending_and_never_replays(setup):
     s=setup
     def read(claimed,route,directory):
