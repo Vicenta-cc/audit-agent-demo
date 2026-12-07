@@ -33,3 +33,26 @@ def test_ingestion_retains_partial_confirmed_risk():
         [{'audit_status':'failed','resource_id':'m'}], rule_ids={'r'})
     assert AuditResultStore._comment_risk_level(comment) == 'high'
     assert AuditResultStore._comment_risk_level({'audit_status':'failed','risk_level':'high'}) == ''
+
+
+def test_partial_media_survives_normal_frozen_report_and_hermes(tmp_path):
+    from hashlib import sha256
+    from report_collection_fixtures import publish
+    from hermes_m0.real_report_repository import PublishedReportRepository
+    raw = {'comment_id':'c','content':'risk','sec_uid':'commenter','nickname':'sample','create_time':1788825600}
+    comment = merge_comment_media(raw, {'audit_status':'completed','risk_level':'high','rule_id':'r1','risk_basis':'confirmed text'},
+        [{'audit_status':'failed','resource_id':'m'}], rule_ids={'r1'})
+    published = publish(tmp_path/'report','media',[comment],[], '1', [])
+    assert published.store.get_version(published.version)['status'] == 'published'
+    from backend.hermes_runtime.report_snapshot import published_report_snapshot
+    path, digest = published_report_snapshot(published.db, ledger_path=tmp_path/'ledger.sqlite3', session_id='media',
+        identities=(published.version, published.content_hash, published.snapshot_hash))
+    repo = PublishedReportRepository.load(path, report_version_id=published.version,
+        expected_database_sha256=digest,
+        expected_content_hash=published.content_hash, expected_snapshot_hash=published.snapshot_hash)
+    post = repo.ordered_posts()[0]
+    findings = repo.risk_comments_for_post(post.id)
+    assert len(findings) == 1
+    assert findings[0].audit_status == 'failed'
+    assert findings[0].confirmed_findings[0]['rule_id'] == 'r1'
+    assert findings[0].coverage_summary['failed_media'] == 1

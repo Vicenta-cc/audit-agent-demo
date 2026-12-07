@@ -131,6 +131,7 @@ class SnapshotAccountData:
         findings = {f.post_ref: SimpleNamespace(**{
             key: f.payload[key] for key in ("decision", "risk_level")
         }) for f in snapshot.findings}
+        from backend.domain.comment_audit import confirmed_comment_findings
         comments = {}
         for post in snapshot.posts:
             comments[post.ref] = tuple(SimpleNamespace(
@@ -138,7 +139,8 @@ class SnapshotAccountData:
                 author_source_key=c["sec_uid"], author_display_name=c.get("nickname", ""),
                 identity_consistent=True, published_at=c["create_time"],
                 audit_status=c["audit_status"], risk_level=c["risk_level"],
-                risk_type=c["risk_type"],
+                risk_type=c["risk_type"], confirmed_findings=tuple(confirmed_comment_findings(c)),
+                coverage_summary=c.get("coverage_summary"),
             ) for c in post.payload["comments"])
         repo = SimpleNamespace(
             fixture=SimpleNamespace(provenance=SimpleNamespace(source_task_id=snapshot.task_id)),
@@ -258,7 +260,7 @@ class SnapshotAccountData:
                     finding.risk_level,
                 )
                 for c in repo._report_comments_by_post.get(post_id, ()):
-                    if completed_only and c.audit_status != "completed":
+                    if completed_only and c.audit_status != "completed" and not c.confirmed_findings:
                         continue
                     ident = (
                         identify(
@@ -703,7 +705,7 @@ class PassReportToolService(ReportTaskInvestigationToolService):
         completed = comment.audit_status == "completed"
         has_risk = comment.risk_level in {"low", "medium", "high"}
         if risk_filter == "risk":
-            return completed and has_risk
+            return (completed or bool(comment.confirmed_findings)) and has_risk
         if risk_filter == "no_risk":
             return completed and comment.risk_level == "none"
         return not completed
