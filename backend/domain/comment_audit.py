@@ -105,3 +105,59 @@ def confirmed_media_findings(comment, *, resources, rule_ids, rule_aliases=None)
             continue
         result.extend(validated["findings"])
     return list({f["evidence_id"]: f for f in result}.values())
+
+
+def confirmed_comment_findings(comment):
+    """Read program-validated frozen child judgments, never legacy failed/high."""
+    if comment.get('media_contract_version') != CONTRACT_VERSION:
+        return []
+    identifier = str(comment.get('comment_id') or '')
+    return [dict(f) for f in comment.get('findings', [])
+            if isinstance(f, Mapping) and f.get('audit_status') == 'completed'
+            and f.get('comment_id') == identifier and f.get('rule_id')
+            and str(f.get('evidence_id', '')).startswith(f'comment:{identifier}/finding:')
+            and f.get('risk_level') in {'low', 'medium', 'high'}]
+
+
+def merge_comment_media(comment, text_audit, media_audits, *, rule_ids):
+    """Combine validated receipts without changing text judgments or parent counts."""
+    if not media_audits:
+        return {**comment, **text_audit}
+    rules = set(rule_ids)
+    identifier = str(comment['comment_id'])
+    findings = []
+    text_required = bool(str(comment.get('source_text') or comment.get('content') or '').strip())
+    if text_required and text_audit.get('audit_status') == 'completed' and text_audit.get('rule_id') in rules and text_audit.get('risk_level') in {'low', 'medium', 'high'}:
+        identity = sha256(json.dumps([identifier, 'text', text_audit['rule_id']]).encode()).hexdigest()
+        findings.append({**text_audit, 'comment_id': identifier,
+                         'evidence_id': f'comment:{identifier}/finding:{identity}',
+                         'evidence_kind': 'text', 'reason': text_audit.get('risk_basis', ''),
+                         'text': comment.get('source_text') or comment.get('content', '')})
+    for media in media_audits:
+        if media.get('contract_version') != CONTRACT_VERSION:
+            continue
+        for finding in media.get('findings', []):
+            if (finding.get('audit_status') == 'completed' and finding.get('comment_id') == identifier
+                    and finding.get('resource_id') == media.get('resource_id')
+                    and finding.get('rule_id') in rules and finding.get('risk_level') in {'low','medium','high'}):
+                findings.append({**finding, 'evidence_kind': 'media'})
+    for finding in findings:
+        finding.setdefault('risk_score', {'low':30, 'medium':60, 'high':90}[finding['risk_level']])
+        finding.setdefault('exemption_basis', '')
+        finding.setdefault('resource_id', '')
+        finding.setdefault('frame_ids', [])
+        finding.setdefault('visual_quote', '')
+        finding.setdefault('text', finding.get('visual_quote') or finding.get('reason', ''))
+    complete = (not text_required or text_audit.get('audit_status') == 'completed') and all(m.get('audit_status') == 'completed' for m in media_audits)
+    rank = {'none': 0, 'low': 30, 'medium': 60, 'high': 90}
+    strongest = max(findings, key=lambda f: rank[f['risk_level']], default={})
+    level = strongest.get('risk_level', 'none' if complete else 'unavailable')
+    sampled = sum(m.get('coverage') == 'sampled' for m in media_audits)
+    return {**comment, **text_audit, 'media_contract_version': CONTRACT_VERSION,
+            'text_audit': dict(text_audit), 'media_audits': media_audits, 'findings': findings,
+            'audit_source': 'comment_media', 'audit_status': 'completed' if complete else 'failed',
+            'risk_level': level, 'risk_score': rank.get(level),
+            'coverage_summary': {'sampled_media': sampled,
+                'failed_media': sum(m.get('audit_status') != 'completed' for m in media_audits),
+                'description': 'GIF按最多9帧抽样；仅代表审核范围内判断' if sampled else '审核范围内判断'},
+            'incomplete_with_confirmed_risk': bool(findings) and not complete}

@@ -738,6 +738,7 @@ def _build_immutable_snapshot(
                 )
             comments.append(
                 {
+                    **({key: source_comment[key] for key in ('media_contract_version', 'findings', 'coverage_summary', 'incomplete_with_confirmed_risk', 'audit_scope') if key in source_comment} if source_comment.get('media_contract_version') else {}),
                     "comment_id": comment_id,
                     "sec_uid": normalize_source_id(source_comment.get("sec_uid")),
                     "nickname": normalize_source_id(source_comment.get("nickname")),

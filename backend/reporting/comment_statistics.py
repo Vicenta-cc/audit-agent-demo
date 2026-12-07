@@ -19,6 +19,7 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
     statuses: Counter[str] = Counter()
     risks: Counter[str] = Counter()
     missing_posts = 0
+    media_comments = incomplete_risk = sampled_comments = 0
     for payload in payloads:
         raw = payload.get('raw_content_payload') or {}
         # Older A/B archives retain comments only in raw_content_payload;
@@ -41,11 +42,19 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
                 # Raw non-empty status fields take precedence, as in the frozen
                 # comment detail projection. Identity is local to the parent post.
                 merged = comments.setdefault(identifier, {})
+                if comment.get('media_contract_version'):
+                    merged.update({k: comment[k] for k in ('comment_id', 'media_contract_version', 'findings', 'coverage_summary') if k in comment})
                 for field in ('audit_status', 'risk_level', 'audit_source'):
                     value = str(comment.get(field) or '').strip().lower()
                     if value:
                         merged[field] = value
         for comment in comments.values():
+            if comment.get('media_contract_version'):
+                from backend.domain.comment_audit import confirmed_comment_findings
+                media_comments += 1
+                incomplete_risk += int(comment.get('audit_status') != 'completed' and bool(confirmed_comment_findings(comment)))
+                sampled_comments += int(bool((comment.get('coverage_summary') or {}).get('sampled_media')))
+
             status = 'pending' if comment.get('audit_source') == 'local_empty' else comment.get('audit_status', '')
             status = 'pending' if status == 'queued' else status
             statuses[status if status in {'completed', 'failed', 'pending'} else 'unknown'] += 1
@@ -57,6 +66,8 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
         'scope': 'stored_snapshot_comments_not_platform_total',
         'missing_post_count': missing_posts,
     }
+    if media_comments:
+        result.update(incomplete_with_confirmed_risk=incomplete_risk, sampled_comments=sampled_comments, coverage_description='GIF按最多9帧抽样；仅代表审核范围内判断')
     if missing_posts:
         # Absence of a frozen comment list is not evidence of zero comments.
         return {**result, **dict.fromkeys(COUNT_FIELDS)}
