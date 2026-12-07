@@ -4024,8 +4024,8 @@ class AuditPipeline:
         root = Path(media_root) / "crawler"
         ready = TriageMediaReadiness(root).load(binding, **policy, fence=self._assert_geographic_lease)
         from .comment_media_delivery import load_binding
-        ready["comment_media"] = (load_binding(root, binding, fence=self._assert_geographic_lease)
-            if collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config") else None)
+        if collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
+            ready["comment_media"] = load_binding(root, binding, fence=self._assert_geographic_lease)
         return ready, dict(root=str(root), binding=binding, policy=policy)
 
     def _geographic_media_policy(self, item, platform, collect_media):
@@ -4075,8 +4075,8 @@ class AuditPipeline:
             ref["geographic_binding"], **self._geographic_media_policy(ref["item"], platform, collect_media),
             fence=self._assert_geographic_lease)
         from .comment_media_delivery import load_binding
-        ready["comment_media"] = (load_binding(media_root / "crawler" / "geographic", ref["geographic_binding"], fence=self._assert_geographic_lease)
-            if collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config") else None)
+        if collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
+            ready["comment_media"] = load_binding(media_root / "crawler" / "geographic", ref["geographic_binding"], fence=self._assert_geographic_lease)
         return ready
 
     def _build_subjects(

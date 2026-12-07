@@ -27,7 +27,7 @@ def media_case(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_module.settings, 'app_auth_mode', 'disabled')
     monkeypatch.setattr(pipeline_module.settings, 'analysis_media_scope', 'all')
     monkeypatch.setattr(pipeline_module.settings, 'max_images_per_note', 2)
-    monkeypatch.setattr(pipeline_module, 'job_store', SimpleNamespace(get=lambda _: {'owner_user_id': 'owner'}))
+    monkeypatch.setattr(pipeline_module, 'job_store', SimpleNamespace(get=lambda _: {'owner_user_id': 'owner'}, author_profile_url=lambda *args: ''))
     pipeline = pipeline_module.AuditPipeline.__new__(pipeline_module.AuditPipeline)
     pipeline.job_id = 'job-media'
     pipeline._triage_local_media = True
