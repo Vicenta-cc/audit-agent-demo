@@ -92,7 +92,11 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
             record(dict(resource_id=resource_id, audit_status='failed',
                                  reason=resource.get('reason') or resource.get('error') or resource.get('status') or 'download_failed'))
             continue
-        if config.get('decode_revision', REVISION) != REVISION:
+        revision = config.get('decode_revision', REVISION)
+        # The preceding policy uses the same receipt contract. Keep read-only
+        # reuse while tasks frozen under it remain resumable; do not run its
+        # unfinished resources through the newer decoder.
+        if revision not in {REVISION, 'comment-visual-time-nine-v1'}:
             record(dict(resource_id=resource_id, audit_status='failed', reason='decode_revision_mismatch'))
             continue
         binding = dict(manifest=manifest['identity'], resource=resource_id, source_hash=resource.get('sha256'),
@@ -119,6 +123,9 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
             continue
         if isinstance(saved.get('result'), dict):
             record(saved['result'])
+            continue
+        if revision != REVISION:
+            record(dict(resource_id=resource_id, audit_status='failed', reason='decode_revision_mismatch'))
             continue
         attempts = int(saved.get('attempts_used', 0))
         if attempts >= config['max_requests']:
