@@ -2420,9 +2420,19 @@ class AuditPipeline:
     def _record_audit_gap(self, exc: Exception, *, stage: str, label: str,
                           source: str = "", start=None, end=None,
                           note_id: str = "", **metadata) -> dict:
-        """Only an explicit provider refusal may become a partial result."""
-        if not is_content_blocked(exc):
+        """Persist only a provider refusal or a diagnosed fusion contract failure."""
+        contract_error = exc if isinstance(exc, FusionAuditContractError) else (
+            exc.__cause__ if isinstance(exc, AuditProviderCallError) else None
+        )
+        diagnostic_refs = getattr(contract_error, "diagnostic_refs", [])
+        contract_failed = (stage == "fusion_audit"
+                           and isinstance(contract_error, FusionAuditContractError)
+                           and bool(diagnostic_refs))
+        if not contract_failed and not is_content_blocked(exc):
             raise exc
+        error_code = "fusion_contract_invalid" if contract_failed else "audit_content_blocked"
+        reason = ("综合研判输出未通过证据或格式校验，有限重试已结束；保留已完成阶段结果，需人工复核"
+                  if contract_failed else "模型供应商内容安全检查拦截，需人工复核；不代表已判定违规")
         def seconds(value):
             if isinstance(value, bool) or value is None or value == "":
                 return None
@@ -2436,11 +2446,13 @@ class AuditPipeline:
             start, end = None, None
         gap = {
             "stage": stage, "label": label, "source": source,
-            "status": "unreviewed", "error_code": "audit_content_blocked",
-            "reason": "模型供应商内容安全检查拦截，需人工复核；不代表已判定违规",
+            "status": "unreviewed", "error_code": error_code,
+            "reason": reason,
             "manual_review_required": True, "start": start, "end": end,
             **metadata,
         }
+        if contract_failed:
+            gap["diagnostic_refs"] = diagnostic_refs
         # Initialized before any per-post worker threads start.
         if not hasattr(self, "_audit_gaps"):
             self._audit_gaps = []
@@ -2452,8 +2464,8 @@ class AuditPipeline:
             json.dumps({"note_id": note_id, "action": "skip_unit", **gap}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        job_store.log(self.job_id, f"笔记 {note_id}：{label}被供应商拦截，已记录待人工复核；继续其余部分",
-                      level="warning", error_code="audit_content_blocked", retryable=False, action="skip_unit")
+        job_store.log(self.job_id, f"笔记 {note_id}：{label}未完成，{reason}；继续其余部分",
+                      level="warning", error_code=error_code, retryable=False, action="skip_unit")
         return gap
 
     def _partial_fusion_result(self, subject: AuditSubject, evidence_index: dict) -> dict:
@@ -4630,7 +4642,7 @@ class AuditPipeline:
         comment_stats = self._comment_audit_stats(audited_comments)
         summary = audit.get("summary", "")
         if audit_gaps:
-            summary = (f"部分完成：{len(audit_gaps)} 个审核环节被供应商拦截、需人工复核；"
+            summary = (f"部分完成：{len(audit_gaps)} 个审核环节未完成、需人工复核；"
                        "结论仅覆盖已审核内容。" + summary)
         if comment_stats["failed"]:
             summary = (f"部分完成：评论 {comment_stats['completed']}/{comment_stats['total']} 条已审核，"
@@ -5567,6 +5579,7 @@ class AuditPipeline:
         retries = min(1, max(0, settings.fusion_timeout_retries))
         attempts = retries + 1
         request_prompt = prompt
+        diagnostic_refs = []
         inference_options = self._text_inference_options("fusion_audit")
         timeout = inference_options["request_timeout"]
         for attempt in range(1, attempts + 1):
@@ -5637,8 +5650,16 @@ class AuditPipeline:
                     "parsed_response": audit,
                 }
                 # Exclusive names retain earlier failures when a post is replayed.
-                with (diagnostic_dir / f"attempt-{attempt}-{time_ns()}.json").open("x", encoding="utf-8") as handle:
+                diagnostic_path = diagnostic_dir / f"attempt-{attempt}-{time_ns()}.json"
+                with diagnostic_path.open("x", encoding="utf-8") as handle:
+                    diagnostic_path.chmod(0o600)
                     json.dump(diagnostic, handle, ensure_ascii=False, indent=2)
+                diagnostic_refs.append({
+                    "note_id": note_id, "attempt": attempt, "error_code": "fusion_contract_invalid",
+                    "path": str(diagnostic_path.relative_to(settings.outputs_dir / self.job_id)),
+                    "sha256": hashlib.sha256(diagnostic_path.read_bytes()).hexdigest(),
+                })
+                exc.diagnostic_refs = list(diagnostic_refs)
                 job_store.log(
                     self.job_id,
                     f"笔记 {note_id}：融合模型调用 {attempt}/{attempts} contract-invalid，"
@@ -5671,6 +5692,9 @@ class AuditPipeline:
                             "image:/ocr:/asr: 等非评论证据必须保留 evidence_id、"
                             "evidence_risk_level（low/medium/high）和 reason，并在 rule_matches 中"
                             "使用允许的 rule_id 建立闭环；保留上次已经正确的非评论字段。"
+                            "标题和正文同样遵循此规则；无风险背景不得填入 evidence_items。"
+                            "审核缺口不是风险证据；没有已确认违规时两个证据数组留空，"
+                            "仅在 summary 说明缺口，程序会据实际记录标记部分完成和人工复核。"
                         ),
                         "previous_output": previous_output,
                     }, ensure_ascii=False)
@@ -7465,7 +7489,9 @@ class AuditPipeline:
                 if not hasattr(self, "_audit_gaps"):
                     self._audit_gaps = []
                 self._audit_gaps.append({"stage": "comment_media", "reason": "评论媒体未完整审核",
-                    "failed_resources": sum(failures.values()), "reason_counts": dict(sorted(failures.items())[:12])})
+                    "status": "unreviewed", "error_code": "comment_media_incomplete",
+                    "manual_review_required": True,
+                    "failed_resources": sum(failures.values()), "reason_counts": dict(sorted(failures.items()))})
         stats = self._comment_audit_stats(output)
         job_store.log(
             self.job_id,
@@ -8991,7 +9017,12 @@ class AuditPipeline:
         }
         if getattr(self, "_audit_gaps", []):
             payload["audit_gaps"] = self._audit_gaps
-            payload["coverage_instruction"] = "未审核部分不能视为无风险；只归纳已完成结果，不补造缺失阶段的判断。"
+            payload["coverage_instruction"] = (
+                "未审核部分不能视为无风险；只归纳已完成结果，不补造缺失阶段的判断。"
+                "audit_gaps 是审核覆盖缺口，不是违规证据，也不能据此提高风险等级。"
+                "没有已确认风险时 evidence_items 和 rule_matches 留空，不得把正常标题或正文填成风险证据；"
+                "对已完成部分给出判断，并在 summary 说明未审核范围。程序根据实际失败记录标记部分完成、待人工复核。"
+            )
         fusion_template = str(
             (getattr(self, "prompt_profile_snapshot", {}) or {}).get(
                 "fusion_prompt_template"

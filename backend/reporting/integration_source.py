@@ -829,8 +829,7 @@ def _build_immutable_snapshot(
             "raw_effective_result": result,
 
         }
-        if finding_payload["risk_level"] == "unknown" and finding_payload["decision"] == "review":
-            finding_payload.update(blocked_review_fields(result))
+        finding_payload.update(blocked_review_fields(result))
         if hasattr(source, "provenance_for_row"):
             finding_payload["source_provenance"] = source.provenance_for_row(row)
         findings.append(

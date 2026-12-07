@@ -1143,8 +1143,9 @@ def _public_post(
         "decision": str(audit.get("decision") or ""),
         "risk_level": str(audit.get("risk_level") or ""),
         "audit_summary": str(audit.get("summary") or ""),
-        **({"pending_manual_review": True, "audit_gap_stages": list(audit["audit_gap_stages"])}
-           if audit.get("pending_manual_review") else {}),
+        **{key: deepcopy(audit[key]) for key in (
+            "pending_manual_review", "audit_completion_status", "manual_review_required",
+            "audit_gap_stages", "audit_gap_details") if key in audit},
         "published_at": str(post.get("published_at") or ""),
         "source_url": str(post.get("source_url") or ""),
         "original_text": str(post.get("original_text") or ""),

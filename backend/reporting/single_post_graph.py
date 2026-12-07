@@ -2,7 +2,7 @@
 
 from backend.audit_agent.manual_review import is_pending_report_review
 from backend.reporting.errors import ReportValidationError
-from backend.reporting.pass_graph import PassReportGraph, SCOPE, partial_coverage_paragraphs
+from backend.reporting.pass_graph import PassReportGraph, SCOPE, partial_coverage_paragraphs, media_coverage_paragraphs
 
 SINGLE_POST_TEMPLATE_VERSION = "report-single-risk-post/v1"
 DECISIONS = {"pass": "通过", "review": "复审", "reject": "拒绝"}
@@ -47,7 +47,13 @@ class SinglePostReportGraph(PassReportGraph):
         if result.get("pending_manual_review"):
             collected = (snapshot.statistics.get("source_coverage") or {}).get("candidate_posts", 1)
             summary = (f"已采集 {collected} 条，已判定风险等级 0 条，风险未定、待人工复核 1 条。"
-                       f"供应商拦截环节：{'、'.join(result['audit_gap_stages'])}。")
+                       f"未完成环节：{'、'.join(result['audit_gap_stages'])}。")
+        elif result.get("audit_completion_status") == "partial":
+            summary = (f"本条帖子部分审核完成，已完成阶段保留{risk}证据，需人工复核。"
+                       f"未完成环节：{'、'.join(result['audit_gap_stages'])}。")
+        gap_notes = "；".join(dict.fromkeys(detail["reason"] for detail in result.get("audit_gap_details", [])))
+        if gap_notes:
+            summary += f"审核缺口：{gap_notes}。"
         coverage = (
             f"本次资料包含 {comments['total']} 条评论，完成独立审核 {comments['completed']} 条，"
             f"其中风险评论 {comments['risk']} 条；其余 {comments['unreviewed']} 条尚无完整审核结果。"
@@ -68,7 +74,7 @@ class SinglePostReportGraph(PassReportGraph):
 
         add("1", "overview", "调查概况", [summary])
         add("2", "data_overview", "数据概览", ["以下统计覆盖本次纳入报告的帖子。"])
-        add("2.1", "deterministic_statistics", "内容与评论规模", [coverage], "section-2")
+        add("2.1", "deterministic_statistics", "内容与评论规模", [coverage, *media_coverage_paragraphs(snapshot)], "section-2")
         add("2.2", "deterministic_statistics", "审核结果与风险等级", [f"审核决定：{verdict}；风险等级：{risk}。"], "section-2")
         add("2.3", "account_activity_overview", "账号活动概览", ["仅统计本次样本中的发布账号，不推断账号全部历史活动。"], "section-2")
         partial_paragraphs = partial_coverage_paragraphs(snapshot)

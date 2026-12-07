@@ -245,9 +245,16 @@ class UnifiedAuditReportGraph(PassReportGraph):
         )
         if finding.payload.get("pending_manual_review"):
             stages = "、".join(finding.payload["audit_gap_stages"])
-            verdict = f"风险未定，待人工复核。供应商拦截环节：{stages}"
+            verdict = f"风险未定，待人工复核。未完成环节：{stages}"
         else:
             verdict = f"{DECISION_LABELS[decision]}，{RISK_LABELS[risk]}"
+            if finding.payload.get("audit_completion_status") == "partial":
+                verdict += "，仅代表已完成阶段；未完成环节：" + "、".join(finding.payload["audit_gap_stages"])
+        gap_notes = "；".join(dict.fromkeys(
+            detail["reason"] for detail in finding.payload.get("audit_gap_details", [])
+        ))
+        if gap_notes:
+            summary += f"审核缺口：{gap_notes}。"
         text = (
             f"{post.payload.get('title') or '未命名帖子'}："
             f"{verdict}。{summary}{basis}"
@@ -375,7 +382,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
         if groups["pending"]:
             paragraphs = []
             if manual_count:
-                paragraphs.append(f"{manual_count} 条{subject}因供应商拦截而未能判定风险等级，需人工复核。")
+                paragraphs.append(f"{manual_count} 条{subject}因审核未完整完成而未能判定风险等级，需人工复核。")
             if pending_count > manual_count:
                 paragraphs.append(f"以下{subject}存在审核决定与风险等级不一致的情况，不能直接归为安全。")
             claims = []
@@ -412,7 +419,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
         if groups["review"]:
             recommendations.append(f"对建议复审的{subject}补充上下文后再作最终处置。")
         if manual_count:
-            recommendations.append("请人工复核供应商拦截的环节，补齐依据后再判定风险等级。")
+            recommendations.append("请人工复核未完成的审核环节，补齐依据后再判定风险等级。")
         if pending_count > manual_count:
             recommendations.append("先解决审核决定与风险等级不一致的问题。")
         if not recommendations:

@@ -138,6 +138,9 @@ export interface ReportPostPresentation {
   risk_level: string;
   pending_manual_review?: boolean;
   audit_gap_stages?: string[];
+  audit_completion_status?: "partial";
+  manual_review_required?: boolean;
+  audit_gap_details?: { stage: string; reason: string; comment_id?: string; resource_id?: string }[];
   audit_summary: string;
   published_at?: string;
   source_url?: string;

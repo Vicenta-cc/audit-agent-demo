@@ -141,9 +141,10 @@ class IntegrationReportGraph(ReportGenerationGraph):
         if "collection_recovery" in snapshot.statistics:
             statistic_inputs.append({"kind": "collection_recovery", "version": 1,
                                      "summaries": snapshot.statistics["collection_recovery"]})
-        pending_review_count = sum(bool(f.payload.get("pending_manual_review")) for f in snapshot.findings)
-        warnings = ([{"code": "audit_content_blocked", "count": pending_review_count}]
-                    if pending_review_count else [])
+        partial_count = sum(f.payload.get("audit_completion_status") == "partial"
+                            or bool(f.payload.get("pending_manual_review")) for f in snapshot.findings)
+        warnings = ([{"code": "audit_incomplete", "count": partial_count}]
+                    if partial_count else [])
         manifest = FrozenSourceSnapshot(
             snapshot_id=snapshot.snapshot_ref,
             report_version_id=state["report_version_id"],
