@@ -161,8 +161,8 @@ class QwenClient:
                     max_tokens=max_tokens,
                     model=model,
                     enable_thinking=enable_thinking,
-                    request_timeout=request_timeout,
-                    max_attempts=max_attempts,
+                    **({"request_timeout": request_timeout} if request_timeout is not None else {}),
+                    **({"max_attempts": max_attempts} if max_attempts != 2 else {}),
                 )
                 self._response_capture.value = result
                 return result
@@ -197,7 +197,12 @@ class QwenClient:
         }
         if enable_thinking is not None:
             payload["enable_thinking"] = enable_thinking
-        text = self._post_chat(payload, request_timeout=request_timeout, max_attempts=max_attempts)
+        request_options = {}
+        if request_timeout is not None:
+            request_options["request_timeout"] = request_timeout
+        if max_attempts != 2:
+            request_options["max_attempts"] = max_attempts
+        text = self._post_chat(payload, **request_options)
         return self._parse_chat_json(text)
 
     def audit_text(
