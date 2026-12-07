@@ -133,3 +133,22 @@ def test_consumer_cancellation_is_not_an_attachment_failure(tmp_path,monkeypatch
         execute_comment_media({'comment_id':'c'}, {},subject=subject,root=tmp_path,
             profile={'comment_media_config':config},media_summary='',check_active=lambda:None)
     assert not list((tmp_path/'comment_media_receipts').glob('*.json'))
+
+
+def test_xhs_keeps_text_scope_even_with_media_manifest(tmp_path,monkeypatch,pipeline):
+    import backend.audit_agent.comment_media_execution as execution
+    import backend.audit_agent.pipeline as module
+    subject=AuditSubject('xhs','post','','title','desc',{},[],[],[{'comment_id':'c','content':'','pictures':'https://example/image'}])
+    subject.comment_media_manifest={'identity':{},'resources':[{'comment_id':'c','resource_id':'r'}]}
+    pipeline.prompt_profile_snapshot['comment_media_config']={'platform':'dy'}
+    pipeline.translator=SimpleNamespace(should_translate=lambda *_:False)
+    pipeline._assert_authoritative_provider_healthy=lambda:None
+    pipeline._begin_subject_audit=lambda:None
+    pipeline._pack_v2_comment_audit_batches=lambda *a,**kw:([],{})
+    def forbidden(*args,**kwargs): raise AssertionError('XHS must not enter media execution')
+    monkeypatch.setattr(execution,'execute_comment_media',forbidden)
+    monkeypatch.setattr(module.job_store,'log',lambda *a,**kw:None)
+    monkeypatch.setattr(settings,'outputs_dir',tmp_path)
+    result=pipeline._audit_comments(subject,'summary')
+    assert result[0]['audit_source']=='local_empty'
+    assert 'media_contract_version' not in result[0]

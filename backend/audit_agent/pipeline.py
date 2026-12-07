@@ -725,7 +725,7 @@ class AuditPipeline:
                     contents: list[dict], comments: list[dict]
                 ) -> None:
                     config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
-                    if config and bool(getattr(request, "collect_media", True)) and bool(getattr(request, "collect_comments", True)) and not geographic and not ordinary_triage:
+                    if request.platform == "dy" and config and bool(getattr(request, "collect_media", True)) and bool(getattr(request, "collect_comments", True)) and not geographic and not ordinary_triage:
                         from .comment_media_delivery import prepare, ordinary_binding
                         from .geographic_media import MediaReadiness
                         for media_item in contents:
@@ -3985,7 +3985,7 @@ class AuditPipeline:
         TriageMediaReadiness(root).prepare(binding, **policy, route=route,
             download=download, ffmpeg=ffmpeg, fence=fence)
         config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
-        if collect_media and config:
+        if output.platform == "dy" and collect_media and config:
             from .comment_media_delivery import prepare
             prepare(root, binding, output.comments, config, owner_id=str((job_store.get(self.job_id) or {}).get("owner_user_id") or "local-user"),
                 download=download, fence=fence, task_root=root.parent, health=getattr(self, "_execution_health", None), route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
@@ -4024,7 +4024,7 @@ class AuditPipeline:
         root = Path(media_root) / "crawler"
         ready = TriageMediaReadiness(root).load(binding, **policy, fence=self._assert_geographic_lease)
         from .comment_media_delivery import load_binding
-        if collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
+        if platform == "dy" and collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
             ready["comment_media"] = load_binding(root, binding, fence=self._assert_geographic_lease)
         return ready, dict(root=str(root), binding=binding, policy=policy)
 
@@ -4057,7 +4057,7 @@ class AuditPipeline:
         ready = GeographicMediaReadiness(root).prepare(binding, **policy, route=route,
             download=download, ffmpeg=self.audio._resolve_ffmpeg(), fence=check_ready_fence)
         config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
-        if self._geographic_collect_media and config:
+        if binding["platform"] == "dy" and self._geographic_collect_media and config:
             from .comment_media_delivery import prepare
             ready["comment_media"] = prepare(root, binding, content["raw_source"].get("comments", []), config,
                 owner_id=str(job.get("owner_user_id") or "local-user"), download=download, fence=check_ready_fence, task_root=Path(root).parent.parent, health=getattr(self, "_execution_health", None),
@@ -4075,7 +4075,7 @@ class AuditPipeline:
             ref["geographic_binding"], **self._geographic_media_policy(ref["item"], platform, collect_media),
             fence=self._assert_geographic_lease)
         from .comment_media_delivery import load_binding
-        if collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
+        if platform == "dy" and collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
             ready["comment_media"] = load_binding(media_root / "crawler" / "geographic", ref["geographic_binding"], fence=self._assert_geographic_lease)
         return ready
 
@@ -4143,7 +4143,7 @@ class AuditPipeline:
                 local_image_paths = []
                 image_urls = []
                 video_urls = []
-            if (include_media and platform != "local" and not ready.get("comment_media")
+            if (include_media and platform == "dy" and not ready.get("comment_media")
                     and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
                     and "triage_media_binding" not in item and not getattr(self, "_geographic_entry", False)):
                 from .comment_media_delivery import load_binding, ordinary_binding
@@ -7316,7 +7316,7 @@ class AuditPipeline:
         audited_by_id: dict[str, dict] = {}
         media_profile = getattr(self, "prompt_profile_snapshot", {}) or {}
         media_manifest = getattr(subject, "comment_media_manifest", None)
-        media_enabled = bool(media_profile.get("comment_media_config") and media_manifest is not None)
+        media_enabled = bool(subject.platform == "dy" and media_profile.get("comment_media_config") and media_manifest is not None)
         media_comment_ids = {r.get("comment_id") for r in (media_manifest or {}).get("resources", [])}
         text_paths = {}
         comments_for_model = []

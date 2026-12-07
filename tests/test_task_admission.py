@@ -928,7 +928,7 @@ def test_end_api_waits_for_execution_and_disables_resume_before_delete(stack, tm
     monkeypatch.setattr(main, "investigation_creation_store", creation)
     monkeypatch.setattr(main, "auth_store", auth)
     monkeypatch.setattr(main, "auth_service", ApplicationAuthService(auth))
-    monkeypatch.setattr(main, "audit_result_store", SimpleNamespace(delete_for_job=lambda _: 0))
+    monkeypatch.setattr(main, "audit_result_store", SimpleNamespace(delete_for_job=lambda _: 0, risk_summaries_for_jobs=lambda ids: {key: {} for key in ids}))
     principal = Principal(a)
     assert main.enrich_job(jobs.get(row["job_id"]))["available_actions"]["end_task"]
     with pytest.raises(HTTPException):

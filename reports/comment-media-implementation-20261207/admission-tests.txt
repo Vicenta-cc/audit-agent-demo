@@ -1,0 +1,324 @@
+.....................................F.......FF.F..                      [100%]
+=================================== FAILURES ===================================
+______ test_end_api_waits_for_execution_and_disables_resume_before_delete ______
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x10baca870>, <backend.application_auth.store.AuthStore object at 0x10bacab10>, ['ee49e411-6adf-4d28-b409-2aa4038d3ff8', 'f5f80bb8-b6e0-49b0-98d2-63a4361ea76a'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4938/test_end_api_waits_for_executi0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10ba8fbf0>
+
+    def test_end_api_waits_for_execution_and_disables_resume_before_delete(stack, tmp_path, monkeypatch):
+        from backend.application_auth.service import ApplicationAuthService
+        from backend.audit_agent.job_store import JobStore
+        from backend.audit_agent.ingestion import IngestionStore
+        from backend.investigation_creation.principal import Principal
+        from backend.task_admission.recovery import reconcile
+        from fastapi import BackgroundTasks, HTTPException
+    
+        creation, auth, (a, _) = stack
+        jobs = JobStore(tmp_path / "jobs.sqlite3")
+        ingestion = IngestionStore(tmp_path / "jobs.sqlite3")
+        row = enqueue(creation.admission, a)
+        jobs.create(job_id=row["job_id"], owner_user_id=a, platform="dy", status="analysis_paused",
+                    crawl_status="completed", analysis_status="paused")
+        monkeypatch.setattr(main, "job_store", jobs)
+        monkeypatch.setattr(main, "ingestion_store", ingestion)
+        monkeypatch.setattr(main, "investigation_creation_store", creation)
+        monkeypatch.setattr(main, "auth_store", auth)
+        monkeypatch.setattr(main, "auth_service", ApplicationAuthService(auth))
+        monkeypatch.setattr(main, "audit_result_store", SimpleNamespace(delete_for_job=lambda _: 0))
+        principal = Principal(a)
+>       assert main.enrich_job(jobs.get(row["job_id"]))["available_actions"]["end_task"]
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_task_admission.py:933: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+job = {'id': 'job:one', 'owner_user_id': 'ee49e411-6adf-4d28-b409-2aa4038d3ff8', 'status': 'analysis_paused', 'crawl_status': 'completed', ...}
+risk_summary = None
+
+    def enrich_job(job: dict, *, risk_summary: dict | None = None) -> dict:
+        from .investigation_creation.adapters import _public_job_logs
+    
+        enriched = dict(job)
+        enriched["logs"] = _public_job_logs(enriched.get("logs") or [])
+        control = enriched.get("control") or {}
+        stats = ingestion_store.stats_for_task(enriched["id"])
+        status = str(enriched.get("status") or "")
+        enriched["display_name"] = JobStore.display_title(enriched)
+    
+        persisted_crawl_status = str(enriched.get("crawl_status") or "")
+        persisted_analysis_status = str(enriched.get("analysis_status") or "")
+        if not enriched.get("run_crawler"):
+            crawl_status = "skipped"
+        elif control.get("stop_all_requested"):
+            crawl_status = "stopping"
+        elif persisted_crawl_status and persisted_crawl_status != "pending":
+            crawl_status = persisted_crawl_status
+        elif status in {"crawl_paused", "stopped", "interrupted"} or control.get("crawl_stop_requested"):
+            crawl_status = "stopped"
+        elif status in {"completed", "analysis_paused", "analysis_stopped"}:
+            crawl_status = "completed"
+        elif status == "failed":
+            crawl_status = "failed"
+        elif status in {"running", "crawl_pausing", "queued", "analysis_stopping"}:
+            crawl_status = "running"
+        else:
+            crawl_status = "unknown"
+    
+        if control.get("stop_all_requested") or status == "stopped":
+            analysis_status = "stopping" if control.get("stop_all_requested") else "stopped"
+        elif persisted_analysis_status and persisted_analysis_status != "pending":
+            analysis_status = persisted_analysis_status
+        elif status == "interrupted":
+            analysis_status = "pending"
+        elif status == "analysis_stopped":
+            analysis_status = "stopped"
+        elif control.get("analysis_stop_requested") or status == "analysis_stopping":
+            analysis_status = "stopping"
+        elif control.get("analysis_paused") or status == "analysis_paused":
+            analysis_status = "paused"
+        elif status in {"running", "analysis_running", "crawl_pausing"}:
+            analysis_status = "running"
+        elif status == "completed" and stats.get("failed_analysis_count", 0) > 0:
+            analysis_status = "partial"
+        elif stats["pending_analysis_count"] > 0:
+            analysis_status = "pending"
+        elif stats["completed_analysis_count"] > 0 or status == "completed":
+            analysis_status = "completed"
+        else:
+            analysis_status = "idle"
+    
+        enriched["task_stats"] = stats
+        enriched["risk_summary"] = (
+            risk_summary if risk_summary is not None
+>           else audit_result_store.risk_summaries_for_jobs((enriched["id"],))[enriched["id"]]
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        )
+E       AttributeError: 'types.SimpleNamespace' object has no attribute 'risk_summaries_for_jobs'
+
+backend/main.py:1352: AttributeError
+_ test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[direct_degraded-public-True] _
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x10bac9820>, <backend.application_auth.store.AuthStore object at 0x10bac8d10>, ['8efbef17-0249-48ce-86ae-3b7e53308936', '6548071b-6d10-4b8b-80e3-6d5628836069'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4938/test_nonadmin_direct_scheduler0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10baca210>
+route_mode = 'direct_degraded', access_scope = 'public', expected = True
+
+    @pytest.mark.parametrize('route_mode,access_scope,expected',[
+        ('direct_degraded','public',True),
+        ('legacy_direct','public',True),
+        ('legacy_direct','private',False),
+    ])
+    def test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl(stack,tmp_path,monkeypatch,route_mode,access_scope,expected):
+        from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+        from backend.task_admission.scheduler import select_account
+        creation,auth,users=stack
+        for name,value in dict(crawler_safety_enabled=True,crawler_proxy_enabled=True,crawler_direct_degrade_enabled=True,
+            task_resource_lock_dir=tmp_path/'locks',request_scheduler_db=tmp_path/'gate.db').items():monkeypatch.setattr(settings,name,value)
+        accounts=CrawlerAccountStore(creation.db_path)
+        account=accounts.create(platform='dy',display_name='direct',access_scope=access_scope)
+        accounts.save_auth_state(account['id'],'fixture-ciphertext')
+        mark_camoufox_login_verified(accounts,account['id'])
+        accounts.observe_shared_exit('198.51.100.8',service_exit=True)
+        accounts.set_route_state(account['id'],state='active',route_mode=route_mode,shared_exit_key='198.51.100.8',generation=1)
+        if route_mode=='direct_degraded':
+            accounts.mark_direct_validated(account['id'],1)
+        assert account['id'] in {item['id'] for item in accounts.available_accounts('dy')}
+        assert not auth.principal_for_user(users[0]).is_admin
+        enqueue(creation.admission,users[0],key='direct',payload={'request':{'platform':'dy','run_crawler':True}})
+        row=creation.admission.for_task('task:direct')
+        worker=SimpleNamespace(store=creation,execution_adapter=SimpleNamespace(crawler_account_store=accounts))
+>       with select_account(worker,row) as selected:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_task_admission.py:1099: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/contextlib.py:137: in __enter__
+    return next(self.gen)
+           ^^^^^^^^^^^^^^
+backend/task_admission/scheduler.py:98: in select_account
+    snapshot = resolve_account_route(account["id"], account_store=account_store)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/audit_agent/crawler_route.py:435: in resolve_account_route
+    contract = route_contract()
+               ^^^^^^^^^^^^^^^^
+backend/audit_agent/crawler_route.py:51: in route_contract
+    return _load_contract(str(settings.media_crawler_dir.resolve() / 'tools' / 'collection_route.py'))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/audit_agent/crawler_route.py:39: in _load_contract
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:995: in exec_module
+    ???
+<frozen importlib._bootstrap_external>:1132: in get_code
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <_frozen_importlib_external.SourceFileLoader object at 0x10bac9730>
+path = '/Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/external/MediaCrawler/tools/collection_route.py'
+
+>   ???
+E   FileNotFoundError: [Errno 2] No such file or directory: '/Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/external/MediaCrawler/tools/collection_route.py'
+
+<frozen importlib._bootstrap_external>:1190: FileNotFoundError
+_ test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[legacy_direct-public-True] _
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x10ba8dd60>, <backend.application_auth.store.AuthStore object at 0x10ba8e930>, ['42a101ef-cf6b-4410-8e99-8571637f315b', '0bf87cf5-4d6d-4fe7-9431-7b446b3d5ff4'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4938/test_nonadmin_direct_scheduler1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10ba8e360>
+route_mode = 'legacy_direct', access_scope = 'public', expected = True
+
+    @pytest.mark.parametrize('route_mode,access_scope,expected',[
+        ('direct_degraded','public',True),
+        ('legacy_direct','public',True),
+        ('legacy_direct','private',False),
+    ])
+    def test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl(stack,tmp_path,monkeypatch,route_mode,access_scope,expected):
+        from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+        from backend.task_admission.scheduler import select_account
+        creation,auth,users=stack
+        for name,value in dict(crawler_safety_enabled=True,crawler_proxy_enabled=True,crawler_direct_degrade_enabled=True,
+            task_resource_lock_dir=tmp_path/'locks',request_scheduler_db=tmp_path/'gate.db').items():monkeypatch.setattr(settings,name,value)
+        accounts=CrawlerAccountStore(creation.db_path)
+        account=accounts.create(platform='dy',display_name='direct',access_scope=access_scope)
+        accounts.save_auth_state(account['id'],'fixture-ciphertext')
+        mark_camoufox_login_verified(accounts,account['id'])
+        accounts.observe_shared_exit('198.51.100.8',service_exit=True)
+        accounts.set_route_state(account['id'],state='active',route_mode=route_mode,shared_exit_key='198.51.100.8',generation=1)
+        if route_mode=='direct_degraded':
+            accounts.mark_direct_validated(account['id'],1)
+        assert account['id'] in {item['id'] for item in accounts.available_accounts('dy')}
+        assert not auth.principal_for_user(users[0]).is_admin
+        enqueue(creation.admission,users[0],key='direct',payload={'request':{'platform':'dy','run_crawler':True}})
+        row=creation.admission.for_task('task:direct')
+        worker=SimpleNamespace(store=creation,execution_adapter=SimpleNamespace(crawler_account_store=accounts))
+>       with select_account(worker,row) as selected:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_task_admission.py:1099: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/contextlib.py:137: in __enter__
+    return next(self.gen)
+           ^^^^^^^^^^^^^^
+backend/task_admission/scheduler.py:98: in select_account
+    snapshot = resolve_account_route(account["id"], account_store=account_store)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+account_id = 'c3f377a19883'
+account_store = <backend.audit_agent.crawler_account_store.CrawlerAccountStore object at 0x10ba8fcb0>
+expected_binding_revision = None, expected_config_revision = None
+allow_probe = False
+
+    def resolve_account_route(account_id, *, account_store=None, expected_binding_revision=None,
+                              expected_config_revision=None, allow_probe=False):
+        from .crawler_account_store import crawler_account_store
+        accounts = account_store or crawler_account_store
+        getter = getattr(accounts, 'get', None)
+        if not callable(getter):
+            if getattr(settings, 'crawler_proxy_enabled', False):
+                raise CollectionRouteError('PROXY_UNAVAILABLE')
+            accounts = crawler_account_store
+            getter = accounts.get
+        account = getter(account_id)
+        if account and account.get('platform') == 'dy' and not account.get('proxy_required') and not account.get('proxy_id') and account.get('route_mode') != 'direct_degraded':
+            if expected_binding_revision is not None and expected_binding_revision != account.get('binding_revision', 1):
+                raise CollectionRouteError('PROXY_REVISION_MISMATCH')
+            contract = route_contract()
+            direct = accounts.get_direct_route(account_id, allow_stale_recovery=allow_probe)
+            ip = direct['observed_exit_ip'] if direct else None
+            observed_at = direct['observed_exit_at'] if direct else None
+            scopes = (tuple(sorted(['dy', 'dy:account:' + account_id,
+                'dy:service_exit:' + ip, 'dy:exit:' + ip])) if ip else contract.derive_scope_ids('dy', account_id, 'service-direct'))
+>           return contract.BoundRoute('dy', account_id, contract.derive_profile_key(account_id),
+                   ^^^^^^^^^^^^^^^^^^^
+                'service-direct', account.get('binding_revision', 0), 1, 'direct.invalid', 1,
+                '', '', None, ip, observed_at,
+                str(settings.request_scheduler_db.resolve()), scopes, route_mode='legacy_direct',
+                exit_generation=direct['shared_exit_generation'] if direct else 0)
+E           AttributeError: module 'tools.collection_route' has no attribute 'BoundRoute'
+
+backend/audit_agent/crawler_route.py:420: AttributeError
+________ test_nonadmin_scheduler_still_requires_real_supplier_proxy_acl ________
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x10ba8f3b0>, <backend.application_auth.store.AuthStore object at 0x10ba8d7f0>, ['26da371b-21f7-4367-b990-69438f8919b9', '64d90ca8-cfa3-4dcb-98e0-964c8b4671a3'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4938/test_nonadmin_scheduler_still_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10ba8c500>
+
+    def test_nonadmin_scheduler_still_requires_real_supplier_proxy_acl(stack,tmp_path,monkeypatch):
+        import time
+        from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+        from backend.audit_agent.crawler_route import get_proxy_store
+        from backend.task_admission.scheduler import select_account
+        creation,auth,users=stack
+        for name,value in dict(crawler_safety_enabled=True,crawler_proxy_enabled=True,
+            task_resource_lock_dir=tmp_path/'locks',request_scheduler_db=tmp_path/'gate.db').items():
+            monkeypatch.setattr(settings,name,value)
+        accounts=CrawlerAccountStore(creation.db_path)
+        account=accounts.create(platform='dy',display_name='supplier-bound',access_scope='public')
+        accounts.save_auth_state(account['id'],'fixture-ciphertext')
+        mark_camoufox_login_verified(accounts,account['id'])
+        proxies=get_proxy_store(accounts)
+        proxy=proxies.create(display_name='supplier',endpoint={'scheme':'http','host':'proxy.invalid','port':8080},
+            expires_at=time.time()+3600)
+        proxies.bind(account['id'],proxy['id'],expected_binding_revision=0,route_mode='proxy_required')
+        proxies.observe_exit(proxy['id'],'198.51.100.19')
+        with accounts._connect() as db:
+            db.execute('UPDATE crawler_accounts SET validated_proxy_binding_revision=binding_revision,validated_proxy_config_revision=? WHERE id=?',
+                (proxy['config_revision'],account['id']))
+        assert [item['id'] for item in accounts.available_accounts('dy')]==[account['id']]
+        assert not auth.principal_for_user(users[0]).is_admin
+        enqueue(creation.admission,users[0],key='supplier',payload={'request':{'platform':'dy','run_crawler':True}})
+        row=creation.admission.for_task('task:supplier')
+        worker=SimpleNamespace(store=creation,execution_adapter=SimpleNamespace(crawler_account_store=accounts))
+        with select_account(worker,row) as selected:
+            assert selected is False
+        auth.grant_resource(user_id=users[0],resource_type='crawler-proxy',resource_id=proxy['id'],permission='use',actor_user_id='fixture-admin')
+        with select_account(worker,row) as selected:
+>           assert selected is True
+E           assert False is True
+
+tests/test_task_admission.py:1135: AssertionError
+=============================== warnings summary ===============================
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    [], typing.ContextManager[anyio.abc.BlockingPortal]
+
+backend/main.py:1505
+  /Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/backend/main.py:1505: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)
+
+backend/main.py:1529
+  /Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/backend/main.py:1529: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("shutdown")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_task_admission.py::test_end_api_waits_for_execution_and_disables_resume_before_delete
+FAILED tests/test_task_admission.py::test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[direct_degraded-public-True]
+FAILED tests/test_task_admission.py::test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[legacy_direct-public-True]
+FAILED tests/test_task_admission.py::test_nonadmin_scheduler_still_requires_real_supplier_proxy_acl
+4 failed, 47 passed, 6 warnings in 7.29s

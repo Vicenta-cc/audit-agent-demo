@@ -63,6 +63,8 @@ def save_text_receipt(path, result, check_active, health):
 
 def execute_comment_media(comment, text_audit, *, subject, root, profile,
                           media_summary, check_active, health=None):
+    if subject.platform != 'dy':
+        return {**comment, **text_audit}
     config = profile['comment_media_config']
     manifest = subject.comment_media_manifest
     resources = [r for r in manifest.get('resources', []) if r.get('comment_id') == comment['comment_id']]
@@ -139,7 +141,9 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
         _save(path, {'attempts_used': result['attempts_used'], 'started_at': started_at, 'result': result}, check_active, health)
         receipts.append(result)
     merged = merge_comment_media(comment, text_audit, receipts, rule_ids=config['rule_ids'])
-    merged['audit_scope'] = dict(strategy='visual_only', rules_revision=_digest(config['rule_ids']),
-        policy_revision=_digest(config), source_revision=_digest(manifest['identity']),
-        attachment_revision=_digest([(r['resource_id'], r.get('sha256')) for r in resources]))
+    merged['audit_scope'] = dict(strategy='visual_only', rules_revision=_digest([config['rule_ids'], config.get('prompt')]),
+        policy_revision=_digest(config), source_revision=_digest([subject.platform, subject.note_id, comment['comment_id'],
+            comment.get('source_text') or comment.get('content'), subject.title, subject.desc]),
+        attachment_revision=_digest([r.get('sha256') for r in resources]),
+        attachments_verified=all(bool(r.get('sha256')) for r in resources))
     return merged

@@ -148,7 +148,7 @@ def merge_comment_media(comment, text_audit, media_audits, *, rule_ids):
         finding.setdefault('frame_ids', [])
         finding.setdefault('visual_quote', '')
         finding.setdefault('text', finding.get('visual_quote') or finding.get('reason', ''))
-    complete = (not text_required or text_audit.get('audit_status') == 'completed') and all(m.get('audit_status') == 'completed' for m in media_audits)
+    complete = (not text_required or text_audit.get('audit_status') == 'completed') and all(m.get('contract_version') == CONTRACT_VERSION and m.get('audit_status') == 'completed' for m in media_audits)
     rank = {'none': 0, 'low': 30, 'medium': 60, 'high': 90}
     strongest = max(findings, key=lambda f: rank[f['risk_level']], default={})
     level = strongest.get('risk_level', 'none' if complete else 'unavailable')
@@ -157,7 +157,9 @@ def merge_comment_media(comment, text_audit, media_audits, *, rule_ids):
             'text_audit': dict(text_audit), 'media_audits': media_audits, 'findings': findings,
             'audit_source': 'comment_media', 'audit_status': 'completed' if complete else 'failed',
             'risk_level': level, 'risk_score': rank.get(level),
+            'rule_id': strongest.get('rule_id', ''), 'risk_basis': strongest.get('reason', ''),
+            'exemption_basis': strongest.get('exemption_basis', ''),
             'coverage_summary': {'sampled_media': sampled,
-                'failed_media': sum(m.get('audit_status') != 'completed' for m in media_audits),
+                'failed_media': sum(m.get('contract_version') != CONTRACT_VERSION or m.get('audit_status') != 'completed' for m in media_audits),
                 'description': 'GIF按最多9帧抽样；仅代表审核范围内判断' if sampled else '审核范围内判断'},
             'incomplete_with_confirmed_risk': bool(findings) and not complete}

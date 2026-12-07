@@ -26,6 +26,35 @@ def test_legacy_failed_high_never_becomes_confirmed():
     assert confirmed_comment_findings({'comment_id':'c','audit_status':'failed','risk_level':'high'}) == []
 
 
+def test_unversioned_media_receipt_cannot_claim_completed_coverage():
+    comment = merge_comment_media({'comment_id':'c','content':''}, {},
+        [{'resource_id':'m','audit_status':'completed','findings':[]}], rule_ids={'r'})
+    assert comment['audit_status'] == 'failed'
+    assert comment['coverage_summary']['failed_media'] == 1
+
+
+def test_comparison_requires_full_verified_scope_and_identifies_changes():
+    from backend.report_collection.analysis import compare_samples
+    sources = [{'report_ref':'a'}, {'report_ref':'b'}]
+    scope = dict(strategy='visual_only', rules_revision='r', policy_revision='p',
+                 attachment_revision='a', source_revision='s', attachments_verified=True)
+    def comparison(left, right):
+        rows = [dict(source=source, kind='comment_author', evidence_key='c', text='',
+                     audit_status='completed', risk_level='none', audit_scope=value)
+                for source, value in zip(sources, [left, right])]
+        return compare_samples(rows, sources)[0][0]['assessment_comparability']
+    assert comparison(scope, scope)['comparable'] is True
+    assert comparison({'strategy':'visual_only'}, {'strategy':'visual_only'})['reason'] == 'historical_metadata_missing'
+    assert comparison(scope, {**scope, 'attachment_revision':'changed'})['reason'] == 'attachments_changed'
+    unknown = {key:value for key,value in scope.items() if key != 'attachments_verified'}
+    assert comparison(unknown, unknown)['reason'] == 'attachment_source_unknown'
+    one_sided = [dict(source=sources[0], kind='comment_author', evidence_key='c', text='',
+                     audit_status='completed', risk_level='none', audit_scope=scope)]
+    result = compare_samples(one_sided, sources)[0][0]['assessment_comparability']
+    assert result['comparable'] is False
+    assert result['reason'] == 'observation_missing_in_one_report'
+
+
 def test_ingestion_retains_partial_confirmed_risk():
     from backend.audit_agent.ingestion import AuditResultStore
     comment = merge_comment_media({'comment_id':'c', 'content':'risk'},

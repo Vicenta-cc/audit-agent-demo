@@ -1,0 +1,4 @@
+Python AST validation passed for 37 changed Python files.
+Protected account/admission/route/worker/OCR/ASR paths unchanged.
+git diff --check passed.
+No ruff/mypy/flake8 installed; no new dependencies installed.

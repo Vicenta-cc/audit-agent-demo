@@ -496,7 +496,7 @@ def _comment_media_config(payload, rule_ids):
               "未命中时findings=[]；不输出OCR或完整转写。依据以下规则及豁免：\n" + canonical_json(payload))
     if len(prompt) > 10000:
         raise RuleSetValidationError("comment media fixed prompt exceeds 10000 characters")
-    return dict(revision="comment-media-v1", strategy="visual_only", model=settings.qwen_vl_model,
+    return dict(revision="comment-media-v1", platform="dy", strategy="visual_only", model=settings.qwen_vl_model,
                 transport=dict(mode="remote" if settings.use_remote_vlm else "direct",
                     base_url=settings.remote_inference_base_url if settings.use_remote_vlm else settings.dashscope_base_url,
                     provider_base_url=settings.dashscope_base_url),
