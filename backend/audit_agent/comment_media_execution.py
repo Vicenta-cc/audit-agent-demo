@@ -9,7 +9,7 @@ import errno
 
 from backend.domain.comment_audit import merge_comment_media
 from backend.investigation_creation.execution_health import commit_guard
-from .comment_media import DecodeBudget, prepare_comment_media
+from .comment_media import REVISION, DecodeBudget, prepare_comment_media
 from .comment_media_audit import audit_comment_media
 
 
@@ -81,6 +81,9 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
             receipts.append(dict(resource_id=resource_id, audit_status='failed',
                                  reason=resource.get('reason') or resource.get('error') or resource.get('status') or 'download_failed'))
             continue
+        if config.get('decode_revision', 'comment-visual-time-nine-v1') != REVISION:
+            receipts.append(dict(resource_id=resource_id, audit_status='failed', reason='decode_revision_mismatch'))
+            continue
         binding = dict(manifest=manifest['identity'], resource=resource_id, source_hash=resource.get('sha256'),
             comment=comment['comment_id'], text=comment.get('source_text'), translation=text_audit.get('translation_zh'),
             title=subject.title, desc=subject.desc, media_summary=media_summary, config=config)
@@ -137,6 +140,8 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
             context=context, frozen_config={**config, 'max_seconds': remaining}, attempts_used=attempts,
             before_request=before_request, check_active=check_active)
         result.update(kind=prepared['kind'], frames=prepared['frames'], coverage=prepared['coverage'],
+                      revision=prepared['revision'], source_frame_count=prepared['source_frame_count'],
+                      time_basis=prepared['time_basis'],
                       source_hash=resource['sha256'], asset_rel=str(Path(prepared['path']).relative_to(root)))
         _save(path, {'attempts_used': result['attempts_used'], 'started_at': started_at, 'result': result}, check_active, health)
         receipts.append(result)

@@ -6,6 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from .geographic_media import _publish_record, _contained, _sha
 from .scoped_selection import digest
 
@@ -79,7 +80,17 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
         fence()
         row=dict(resource,status='budget_deferred',sha256=None,path=None,attempts=[])
         if index >= config['post_max_resources'] or not route_available:
-            row['error']=deferred_reason
+            row['error']='post_media_budget' if index >= config['post_max_resources'] else deferred_reason
+            results.append(row)
+            continue
+        try:
+            url = urlsplit(resource['url'])
+            valid_url = url.scheme in {'http', 'https'} and bool(url.hostname) and not url.username and not url.password
+            _ = url.port
+        except (TypeError, ValueError):
+            valid_url = False
+        if not valid_url:
+            row.update(status='failed', error='invalid_attachment_url')
             results.append(row)
             continue
         resource_folder=folder/resource['resource_id']
@@ -99,6 +110,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
             if receipt.exists():
                 saved=json.loads(receipt.read_text())
                 row['attempts'].append(saved)
+                row['error']=saved.get('error', '')
                 if saved['status']=='completed':
                     row.update(status='completed',path=saved['path'],sha256=saved['sha256'])
                     break
@@ -110,7 +122,11 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 row['attempts'].append(dict(status='result_unknown',attempt=attempt))
                 row.update(status='budget_deferred',error='attempt_result_unknown_budget_consumed')
                 break
-            if time.time() >= expires or not _reserve(budget_root/'comment_media_budget',config,resource=digest([binding,resource['resource_id']]),health=health,fence=fence):
+            if time.time() >= expires:
+                row.update(status='budget_deferred', error='download_deadline')
+                break
+            if not _reserve(budget_root/'comment_media_budget',config,resource=digest([binding,resource['resource_id']]),health=health,fence=fence):
+                row.update(status='budget_deferred', error='task_media_budget')
                 break
             publish(root,intent,dict(identity=identity,resource=resource,attempt=attempt),fence)
             target=resource_folder/f'{attempt}.source'
@@ -123,7 +139,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                     raise _DownloadBudgetExceeded('task media byte budget exceeded')
             remaining=config['download_max_bytes']-sum(a.get('bytes',0) for a in row['attempts'])
             if remaining <= 0:
-                row['status']='budget_deferred'
+                row.update(status='budget_deferred', error='download_byte_budget')
                 break
             response=download(resource['url'],target,max_bytes=remaining,
                               deadline=time.monotonic()+max(0,expires-time.time()),check_active=fence,on_bytes=count)
@@ -140,6 +156,7 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
             publish(root,receipt,saved,fence)
             row['attempts'].append(saved)
             row['status']=saved['status']
+            row['error']=saved.get('error', '')
             if saved['status']=='completed':
                 row.update(path=saved['path'],sha256=saved['sha256'])
                 break
@@ -183,3 +200,19 @@ def ordinary_binding(job_id,platform,item):
     from .ingestion import content_identity
     return dict(job_id=job_id,platform=platform,content_key=content_identity(item,platform),
                 content_digest=digest(item),kind='ordinary_comment_media')
+
+
+def complete_manifest_scope(manifest, comments, post_id):
+    """Represent missing local receipts as gaps in an explicitly enabled scope.
+
+    This is a consumer projection, never a producer receipt or download request.
+    Frozen historical tasks without media enabled do not call this function.
+    """
+    expected = resources(comments, post_id)
+    if not expected:
+        return manifest
+    saved = {row['resource_id']: row for row in (manifest or {}).get('resources', [])}
+    return {**(manifest or {'identity': {'missing_manifest_for': post_id}}),
+            'resources': [saved.get(row['resource_id']) or {
+                **row, 'status': 'failed', 'error': 'attachment_receipt_missing' if manifest else 'comment_media_not_prepared'
+            } for row in expected]}

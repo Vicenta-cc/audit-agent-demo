@@ -18,7 +18,7 @@ from backend.reporting.account_overview import (
 from backend.reporting.comment_statistics import snapshot_comment_coverage
 from backend.reporting.contracts import ReportGraphState
 from backend.reporting.errors import ReportValidationError
-from backend.reporting.pass_graph import PassReportGraph, partial_coverage_paragraphs
+from backend.reporting.pass_graph import PassReportGraph, partial_coverage_paragraphs, media_coverage_paragraphs
 from backend.reporting.structured_contract import validate_structured_report_document
 
 
@@ -300,7 +300,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
             if count:
                 outcome_parts.append(f"{count} {label}")
 
-        coverage_note = []
+        coverage_note = media_coverage_paragraphs(snapshot)
         if comment_coverage.get("available"):
             missing = (comment_coverage.get("total") or 0) - (comment_coverage.get("completed") or 0)
             if missing:
@@ -447,6 +447,7 @@ class UnifiedAuditReportGraph(PassReportGraph):
             "每条结论都可以回到对应帖子和原审核记录核对。",
             comment_scope,
             *partial_coverage_paragraphs(snapshot),
+            *media_coverage_paragraphs(snapshot),
         ]
         if uploaded:
             methodology_paragraphs = [

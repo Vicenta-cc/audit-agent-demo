@@ -781,24 +781,29 @@ function CommentBody({ comment }: { comment: DetailComment }) {
       </div>
     )}
     {comment.raw.coverage_summary?.description && <p>{comment.raw.coverage_summary.description}</p>}
-    {comment.raw.findings?.map(finding => <p key={finding.evidence_id}>已确认风险 · {finding.rule_id} · {finding.reason} {finding.visual_quote} {finding.frame_ids?.join("、")}</p>)}
+    {confirmedFindings(comment.raw).map(finding => <p key={finding.evidence_id}>已确认风险 · {finding.rule_id} · {finding.reason} {finding.visual_quote} {finding.frame_ids?.join("、")}</p>)}
     {comment.raw.media_audits?.filter(media => media.audit_status !== "completed").map(media => <p key={media.resource_id}>附件未完成：{media.error || media.reason || "未取得有效审核结果"}</p>)}
     {comment.auditStatus === "failed" && <p className="detail-comment-audit-failed">本条未完成审核，不计为 0 分</p>}
   </>;
 }
 
-function CommentRiskBadge({ comment }: { comment: DetailComment }) {
+export function CommentRiskBadge({ comment }: { comment: DetailComment }) {
   const status = evidenceStatus(comment.riskLevel);
   let label = comment.auditStatus === "failed" ? "审核失败" : "未审核";
   if (comment.auditStatus === "image_unreviewed") label = "图片未审核";
-  if (comment.auditStatus === "completed" && comment.riskScore !== null) {
+  if (comment.riskScore !== null) {
     label = `${comment.riskScore}分 · ${status.label.replace("证据", "")}`;
   }
-  const tone = comment.auditStatus === "completed" && comment.riskScore !== null ? status.tone : "pending";
-  return <span className={`detail-comment-risk status-${tone}`}>{label}</span>;
+  const tone = comment.riskScore !== null ? status.tone : "pending";
+  return <><span className={`detail-comment-risk status-${tone}`}>{label}</span>{comment.auditStatus === "failed" && comment.riskScore !== null && <span className="detail-comment-risk status-pending">审核失败</span>}</>;
 }
 
 type CommentRiskFilter = "all" | "high" | "medium" | "review" | "safe" | "failed";
+
+export function matchesCommentRisk(comment: DetailComment, filter: CommentRiskFilter) {
+  const tone = comment.riskScore !== null ? evidenceStatus(comment.riskLevel).tone : "pending";
+  return filter === "all" || (filter === "failed" ? comment.auditStatus === "failed" : tone === filter);
+}
 
 function CommentReviewDrawer({
   comments,
@@ -817,10 +822,7 @@ function CommentReviewDrawer({
   const [riskFilter, setRiskFilter] = useState<CommentRiskFilter>("all");
   const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
   const filteredComments = useMemo(() => comments.filter((comment) => {
-    const tone = comment.auditStatus === "completed" ? evidenceStatus(comment.riskLevel).tone : "pending";
-    const matchesRisk = riskFilter === "all"
-      || (riskFilter === "failed" ? comment.auditStatus === "failed" : comment.auditStatus !== "failed" && tone === riskFilter);
-    if (!matchesRisk) return false;
+    if (!matchesCommentRisk(comment, riskFilter)) return false;
     if (!normalizedQuery) return true;
     return [comment.name, comment.content, comment.translation, comment.region]
       .some((value) => value.toLocaleLowerCase("zh-CN").includes(normalizedQuery));
@@ -1223,7 +1225,15 @@ function commentPictures(value: AuditComment["pictures"]): string[] {
   return [...urls];
 }
 
-function normalizeComments(comments: AuditComment[]): DetailComment[] {
+function confirmedFindings(comment: AuditComment) {
+  return comment.media_contract_version === "comment-media-v1"
+    ? (comment.findings || []).filter(f => f.audit_status === "completed"
+      && f.comment_id === comment.comment_id && f.rule_id
+      && f.evidence_id.startsWith(`comment:${comment.comment_id}/finding:`)
+      && ["low", "medium", "high"].includes(f.risk_level)) : [];
+}
+
+export function normalizeComments(comments: AuditComment[]): DetailComment[] {
   return comments
     .flatMap((comment, index) => {
       const content = firstText(comment.content, comment.text, comment.source_text);
@@ -1235,7 +1245,9 @@ function normalizeComments(comments: AuditComment[]): DetailComment[] {
         : firstText(comment.audit_status, "pending");
       const name = firstText(comment.nickname, comment.user_name, comment.user_unique_id, comment.short_user_id, comment.user_id, "评论用户");
       const rawIdentity = firstText(comment.sec_uid, comment.user_id, comment.user_unique_id, comment.short_user_id, name);
-      const riskScore = auditStatus === "completed" && comment.risk_score != null && Number.isFinite(Number(comment.risk_score))
+      const rank: Record<string, number> = { low: 30, medium: 60, high: 90 };
+      const child = confirmedFindings(comment).sort((a, b) => rank[b.risk_level] - rank[a.risk_level])[0];
+      const riskScore = child ? rank[child.risk_level] : auditStatus === "completed" && comment.risk_score != null && Number.isFinite(Number(comment.risk_score))
         ? Number(comment.risk_score)
         : null;
       return [{
@@ -1251,7 +1263,7 @@ function normalizeComments(comments: AuditComment[]): DetailComment[] {
         pictures,
         auditStatus,
         riskScore,
-        riskLevel: firstText(comment.risk_level, riskScore !== null ? "none" : "unknown"),
+        riskLevel: firstText(child?.risk_level, comment.risk_level, riskScore !== null ? "none" : "unknown"),
         raw: comment
       }];
     })

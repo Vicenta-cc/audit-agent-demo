@@ -721,20 +721,21 @@ class AuditPipeline:
                         for ref in refs:
                             put_stream_entry(ref)
 
-                def enqueue_stream_batch(
-                    contents: list[dict], comments: list[dict]
-                ) -> None:
+                def prepare_ordinary_comment_media(contents, comments):
                     config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
                     if request.platform == "dy" and config and bool(getattr(request, "collect_media", True)) and bool(getattr(request, "collect_comments", True)) and not geographic and not ordinary_triage:
-                        from .comment_media_delivery import prepare, ordinary_binding
-                        from .geographic_media import MediaReadiness
+                        from .comment_media_delivery import prepare, ordinary_binding, resources
+                        from .ordinary_comment_media import required_media_state
                         for media_item in contents:
-                            media_binding = ordinary_binding(self.job_id, request.platform, media_item)
                             media_comments = [c for c in comments if self._content_id(c, request.platform) == self._content_id(media_item, request.platform)]
+                            if not resources(media_comments, self._content_id(media_item, request.platform)):
+                                continue
                             policy = self._geographic_media_policy(media_item, request.platform, True)
-                            # This legacy producer has no immutable required-media receipt.
-                            # Do not move its original post downloads across the handoff.
-                            required_ready = not MediaReadiness.required(**policy)
+                            readiness = required_media_state(crawl_dir, media_item, policy)
+                            if readiness == "pending":
+                                return False
+                            media_binding = ordinary_binding(self.job_id, request.platform, media_item)
+                            required_ready = readiness == "ready"
                             live_route = getattr(self, "_collection_route_context", None)
                             def media_fence():
                                 self._assert_geographic_lease()
@@ -752,6 +753,11 @@ class AuditPipeline:
                                 download=media_download, fence=media_fence, task_root=source_root, health=getattr(self, "_execution_health", None),
                                 route_available=required_ready and live_route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")),
                                 deferred_reason="post_required_not_ready" if not required_ready else "route_unavailable")
+                    return True
+
+                def enqueue_stream_batch(
+                    contents: list[dict], comments: list[dict]
+                ) -> bool | None:
                     if dy_creator:
                         for item in contents:
                             if not crawl_epoch_is_current():
@@ -759,6 +765,8 @@ class AuditPipeline:
                             key = content_identity(item, "dy")
                             if not key or key in selected_identities or len(selected_identities) >= creator_target:
                                 continue
+                            if not prepare_ordinary_comment_media([item], comments):
+                                return False
                             for path in batch_writer.add([item], comments):
                                 ingest_completed_batch(path, creator_key=key)
                         return
@@ -775,6 +783,8 @@ class AuditPipeline:
                                     identity in selected_identities
                                     or len(selected_memberships) >= selection_limit))):
                                 continue
+                            if not prepare_ordinary_comment_media([content], comments):
+                                return False
                             batch_paths = batch_writer.add([content], comments)
                             if (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}) and request.crawl_mode == "search":
                                 batch_paths.extend(batch_writer.flush_due(force=True))
@@ -784,6 +794,8 @@ class AuditPipeline:
                         return
                     if not contents:
                         return
+                    if not prepare_ordinary_comment_media(contents, comments):
+                        return False
                     if use_batch_ingestion:
                         for batch_path in batch_writer.add(contents, comments):
                             ingest_completed_batch(batch_path)
@@ -1405,7 +1417,7 @@ class AuditPipeline:
                                 )
                             job_store.log(self.job_id, f"启动 MediaCrawler 关键词爬取 {request.platform}: {request.keyword}")
                             crawler_start_page, crawler_resume_keyword, crawler_resume_page = latest_resume_parameters()
-                            return self.crawler.run_search(
+                            search_output = self.crawler.run_search(
                                 platform=request.platform,
                                 keyword=request.keyword,
                                 start_page=crawler_start_page,
@@ -1434,6 +1446,11 @@ class AuditPipeline:
                                 resume_keyword=crawler_resume_keyword,
                                 resume_page=crawler_resume_page,
                             )
+                            if not stream_callback_enabled:
+                                # Preparation stays in the active route without
+                                # changing non-streaming ingestion or analysis.
+                                prepare_ordinary_comment_media(search_output.contents, search_output.comments)
+                            return search_output
 
                         output = None
                         risk_proxy_ids = set()
@@ -4149,6 +4166,11 @@ class AuditPipeline:
                 from .comment_media_delivery import load_binding, ordinary_binding
                 ready["comment_media"] = load_binding(Path(media_root) / "crawler",
                     ordinary_binding(self.job_id, platform, item), fence=self._assert_geographic_lease)
+            if (include_media and platform == "dy"
+                    and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")):
+                from .comment_media_delivery import complete_manifest_scope
+                ready["comment_media"] = complete_manifest_scope(
+                    ready.get("comment_media"), comments_by_note.get(note_id, []), note_id)
             subjects.append(
                 AuditSubject(
                     platform=platform,
@@ -5971,20 +5993,32 @@ class AuditPipeline:
         values = audit.get("rule_matches") if isinstance(audit.get("rule_matches"), list) else []
         out: list[dict] = []
         allowed_rule_ids = self._stage_rule_ids("fusion_audit")
+        comment_rules = self._stage_rule_ids("comment_audit")
+        comment_findings = {
+            str(item.get("evidence_id") or item.get("id") or ""): item.get("rule_id")
+            for item in audit.get("evidence_items", []) if isinstance(item, dict)
+            and str(item.get("evidence_id") or item.get("id") or "").startswith("comment:")
+            and "/finding:" in str(item.get("evidence_id") or item.get("id") or "")
+            and item.get("rule_id") in comment_rules
+        }
         for item in values:
             if not isinstance(item, dict):
                 continue
             rule_id = str(item.get("rule_id") or item.get("id") or "").strip()
             if not rule_id:
                 continue
+            evidence_ids = item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else []
             if self._is_ruleset_v2() and rule_id not in allowed_rule_ids:
-                continue
+                # Only program-restored comment findings may use comment-only
+                # rules; this does not widen the fusion model's rule allowlist.
+                evidence_ids = [value for value in evidence_ids if comment_findings.get(str(value)) == rule_id]
+                if not evidence_ids:
+                    continue
             if self._normalize_matched_exemption_ids(
                 rule_id,
                 item.get("matched_exemption_ids"),
             ):
                 continue
-            evidence_ids = item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else []
             out.append({
                 "rule_id": rule_id,
                 "rule_name": str(item.get("rule_name") or item.get("rule") or ""),
@@ -6004,7 +6038,10 @@ class AuditPipeline:
                     continue
                 rule_id = str(item.get("rule_id") or "").strip()
                 evidence_id = str(item.get("evidence_id") or item.get("id") or "").strip()
-                if rule_id not in allowed_rule_ids or not evidence_id:
+                comment_finding = (evidence_id.startswith("comment:") and "/finding:" in evidence_id
+                                   and (item.get("primary_modality") or item.get("modality")) == "comment")
+                rules = self._stage_rule_ids("comment_audit") if comment_finding else allowed_rule_ids
+                if rule_id not in rules or not evidence_id:
                     continue
                 matches.append({
                     "rule_id": rule_id,

@@ -86,11 +86,13 @@ def test_remote_one_request_per_attempt_same_file(setup,monkeypatch):
 def test_frozen_compilation_keeps_model_and_comment_rule_scope(monkeypatch):
     from backend.rulesets.compiler import _comment_media_config
     monkeypatch.setattr(settings,'qwen_vl_model','first-model')
-    config=_comment_media_config({'rules':[{'rule_id':'comment-rule'}]}, ['comment-rule'])
+    config=_comment_media_config({'ruleset': {'domain': 'test', 'audit_goal': 'test'},
+        'categories': [], 'rules':[{'rule_id':'comment-rule'}]}, ['comment-rule'])
     monkeypatch.setattr(settings,'qwen_vl_model','second-model')
     assert config['model']=='first-model'
     assert config['rule_ids']==['comment-rule']
     assert config['strategy']=='visual_only'
+    assert config['decode_revision']=='comment-visual-time-nine-v1'
     assert config['max_requests']==2
     assert config['decode_budget']['max_frames']>9
 
@@ -150,3 +152,28 @@ def test_remote_health_capability_and_provider_binding(monkeypatch,body,expected
     assert client.supports_comment_media(provider_base_url='frozen',timeout=3) is expected
     assert get.call_count==1
     post.assert_not_called()
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_remote_capability_auth_error_propagates_without_model_attempt(setup, monkeypatch, status):
+    run, client, calls, _, config = setup
+    monkeypatch.setattr(settings, 'use_remote_vlm', True)
+    config['transport'].update(mode='remote', base_url=settings.remote_inference_base_url)
+    client.remote = Mock(enabled=True)
+    error = requests.HTTPError('unauthorized', response=reply(status=status))
+    client.remote.supports_comment_media.side_effect = error
+    with pytest.raises(requests.HTTPError) as raised:
+        run()
+    assert raised.value is error
+    assert calls == []
+    client.remote.analyze_image.assert_not_called()
+
+
+def test_media_prompt_budget_preserves_original_task_and_sends_no_request(setup):
+    run, client, calls, _, config = setup
+    config['prompt'] = 'rules' * 3000
+    client.analyze_image = Mock()
+    result = run()
+    assert result['audit_status'] == 'failed' and result['reason'] == 'prompt_budget'
+    assert calls == []
+    client.analyze_image.assert_not_called()

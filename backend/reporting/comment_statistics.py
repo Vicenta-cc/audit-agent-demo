@@ -67,7 +67,7 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
         'missing_post_count': missing_posts,
     }
     if media_comments:
-        result.update(incomplete_with_confirmed_risk=incomplete_risk, sampled_comments=sampled_comments, coverage_description='GIF按最多9帧抽样；仅代表审核范围内判断')
+        result.update(incomplete_with_confirmed_risk=incomplete_risk, sampled_comments=sampled_comments, coverage_description=('GIF按最多9帧抽样（3×3）；仅代表已审核抽样帧，未覆盖帧不能视为无风险。' if sampled_comments else '评论媒体结论仅覆盖实际完成审核的图片或动画帧。') + '无法读取、缺失或未完成审核的附件不能视为无风险。')
     if missing_posts:
         # Absence of a frozen comment list is not evidence of zero comments.
         return {**result, **dict.fromkeys(COUNT_FIELDS)}

@@ -82,11 +82,19 @@ def test_local_consumer_resume_and_changed_hash(tmp_path,monkeypatch):
     comment=dict(comment_id='c',content='')
     result=execute_comment_media(comment,dict(audit_status='completed',audit_source='local_empty'),**kwargs)
     assert result['audit_status']=='completed' and result['audit_source']!='local_empty'
+    receipt = result['media_audits'][0]
+    assert receipt['revision'] == 'comment-visual-time-nine-v1'
+    assert receipt['source_frame_count'] == 1
+    assert receipt['time_basis'] == 'frame_index'
     execute_comment_media(comment,dict(audit_status='completed'),**kwargs)
     assert len(calls)==1
     source.write_bytes(b'changed')
     failed=execute_comment_media(comment,dict(audit_status='completed'),**kwargs)
     assert failed['audit_status']=='failed' and len(calls)==1
+    config['decode_revision'] = 'unsupported-future-revision'
+    incompatible=execute_comment_media(comment,dict(audit_status='completed'),**kwargs)
+    assert incompatible['media_audits'][0]['reason']=='decode_revision_mismatch'
+    assert len(calls)==1
 
 
 def test_comment_entry_preserves_text_and_successful_media_on_resume(tmp_path,monkeypatch,pipeline):
@@ -152,3 +160,114 @@ def test_xhs_keeps_text_scope_even_with_media_manifest(tmp_path,monkeypatch,pipe
     result=pipeline._audit_comments(subject,'summary')
     assert result[0]['audit_source']=='local_empty'
     assert 'media_contract_version' not in result[0]
+
+
+def test_oversized_image_keeps_text_risk_and_other_attachment(tmp_path, monkeypatch):
+    import struct
+    import zlib
+    import backend.audit_agent.comment_media_execution as execution
+    source = tmp_path / 'oversized.png'
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    source.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 30000, 30000, 8, 2, 0, 0, 0)) + chunk(b'IDAT', b'') + chunk(b'IEND', b''))
+    good = tmp_path / 'good.png'
+    Image.new('RGB', (10, 10), 'red').save(good)
+    subject = AuditSubject('dy', 'post', '', 'title', 'desc', {}, [], [], [])
+    subject.comment_media_manifest = dict(identity={'post': 'post'}, resources=[
+        dict(comment_id='c', source_text='body', resource_id=path.stem, status='completed',
+             local_path=str(path), sha256=sha256(path.read_bytes()).hexdigest()) for path in (source, good)])
+    config = dict(max_seconds=90, max_requests=2, rule_ids=['rule.a'], decode_budget=dict(
+        max_bytes=10000, max_pixels=10000, max_total_pixels=50000, max_frames=100, max_seconds=5, max_output_bytes=10000))
+    reviewed = []
+    def audit(prepared, **kwargs):
+        reviewed.append(kwargs['resource_id'])
+        kwargs['before_request'](1)
+        return dict(resource_id=kwargs['resource_id'], audit_status='completed', attempts_used=1,
+                    contract_version='comment-media-v1', findings=[])
+    monkeypatch.setattr(execution, 'audit_comment_media', audit)
+    result = execute_comment_media(dict(comment_id='c', content='body'), dict(audit_status='completed',
+        risk_level='high', risk_score=90, rule_id='rule.a', risk_basis='saved text'), subject=subject,
+        root=tmp_path, profile={'comment_media_config': config}, media_summary='', check_active=lambda: None)
+    assert reviewed == ['good']
+    assert result['audit_status'] == 'failed'
+    assert result['risk_level'] == 'high'
+    assert result['media_audits'][0]['reason'] == 'decode_failed:frame_pixel_budget'
+    assert result['media_audits'][1]['audit_status'] == 'completed'
+    assert result['findings'][0]['reason'] == 'saved text'
+
+
+def test_comment_only_rule_survives_fusion_normalization(pipeline):
+    pipeline.rule_snapshot['stage_routes'] = {'comment_audit': ['rule.a'], 'fusion_audit': ['rule.c']}
+    c = media_comment('c')
+    idx = evidence(pipeline, [c])
+    subject = AuditSubject('dy', 'post', '', 'title', 'desc', {}, [], [], [])
+    clean = pipeline._validate_v2_fusion_contract(response(level='high'), idx, visible_evidence_ids=set())
+    normalized = pipeline._normalize_evidence_items(clean, subject, idx, comments=[c])
+    for matches in (pipeline._normalize_rule_matches(clean), pipeline._infer_rule_matches_from_evidence_items(normalized)):
+        assert len(matches) == 1
+        assert matches[0]['rule_id'] == 'rule.a'
+        assert matches[0]['evidence_ids'] == [normalized[0]['evidence_id']]
+    forged = dict(clean, rule_matches=[{'rule_id': 'rule.a', 'evidence_ids': ['post:unrelated']}])
+    assert pipeline._normalize_rule_matches(forged) == []
+    assert pipeline._infer_rule_matches_from_evidence_items([dict(normalized[0], evidence_id='post:unrelated', primary_modality='vision')]) == []
+
+
+@pytest.mark.parametrize('text', ['', 'body'])
+@pytest.mark.parametrize('partial', [False, True])
+def test_missing_manifest_or_resource_is_gap_without_redownload(pipeline, tmp_path, monkeypatch, text, partial):
+    import backend.audit_agent.pipeline as module
+    from backend.audit_agent.comment_media_delivery import prepare, ordinary_binding
+    monkeypatch.setattr(settings, 'outputs_dir', tmp_path)
+    monkeypatch.setattr(module.job_store, 'log', lambda *a, **kw: None)
+    monkeypatch.setattr(module, 'download_url_with_error', lambda *a, **kw: pytest.fail('consumer downloaded'))
+    pipeline.prompt_profile_snapshot['comment_media_config'] = {'rule_ids': ['rule.a']}
+    pipeline.translator = SimpleNamespace(should_translate=lambda *_: False)
+    pipeline._assert_authoritative_provider_healthy = lambda: None
+    pipeline._pack_v2_comment_audit_batches = lambda subject, summary, comments, **kw: ([comments] if comments else [], {})
+    pipeline._audit_comment_batch_with_fallback = lambda subject, summary, comments, **kw: {
+        'c': dict(audit_status='completed', risk_level='high', risk_score=80, rule_id='rule.a', risk_basis='saved text')}
+    item = {'aweme_id': 'post', 'desc': 'post'}
+    comments = [dict(aweme_id='post', comment_id='c', content=text, pictures=['https://fixture.invalid/comment.gif'])]
+    root = tmp_path / pipeline.job_id
+    if partial:
+        prepare(root / 'crawler', ordinary_binding(pipeline.job_id, 'dy', item), [], {}, owner_id='owner',
+                download=lambda *a, **kw: pytest.fail('unexpected download'), fence=lambda: None, route_available=False)
+    subject = pipeline._build_subjects('dy', [item], comments, root, include_media=True)[0]
+    result = pipeline._audit_comments(subject, '')[0]
+    assert result['audit_status'] == 'failed' and result['audit_source'] != 'local_empty'
+    assert result['media_audits'][0]['reason'] == ('attachment_receipt_missing' if partial else 'comment_media_not_prepared')
+    assert result['risk_level'] == ('high' if text else 'unavailable')
+    assert pipeline._comment_audit_stats([result])['failed'] == 1
+    assert pipeline._audit_gaps[-1]['failed_resources'] == 1
+
+
+@pytest.mark.parametrize('platform,include_media,configured', [('dy', False, True), ('dy', True, False), ('xhs', True, True)])
+def test_missing_manifest_does_not_expand_disabled_or_historical_scope(pipeline, tmp_path, platform, include_media, configured):
+    if configured:
+        pipeline.prompt_profile_snapshot['comment_media_config'] = {'rule_ids': ['rule.a']}
+    item = {'aweme_id': 'post', 'note_id': 'post'}
+    comments = [{**item, 'comment_id': 'c', 'content': '', 'pictures': ['https://fixture.invalid/image']}]
+    subject = pipeline._build_subjects(platform, [item], comments, tmp_path, include_media=include_media)[0]
+    assert subject.comment_media_manifest is None
+
+
+def test_many_media_findings_fit_fusion_budget_without_losing_saved_risks(pipeline, monkeypatch):
+    import backend.audit_agent.pipeline as module
+    pipeline.rule_snapshot['stage_routes']['comment_audit'] = ['rule.a', 'rule.b']
+    pipeline.prompt_profile_snapshot['fusion_prompt_template'] = '固定审核规则。' * 800
+    comments = [media_comment(str(i), 10) for i in range(30)]
+    for comment in comments:
+        for finding in comment['findings']:
+            finding['reason'] = '已保存风险依据' * 60
+    idx = evidence(pipeline, comments)
+    subject = AuditSubject('dy', 'post', '', 'title', 'desc', {}, [], [], [])
+    monkeypatch.setattr(settings, 'fusion_prompt_max_chars', 24000)
+    monkeypatch.setattr(module.job_store, 'log', lambda *a, **kw: None)
+    prompt = pipeline._render_compact_fusion_prompt(subject, idx, comments)
+    assert len(prompt) <= 24000
+    payload = json.loads(prompt.split('\n输入 JSON：\n')[1])
+    assert len({c['comment_id'] for c in payload['top_comments']}) <= 20
+    assert 'media_audits' not in prompt and 'input_hash' not in prompt
+    clean = pipeline._validate_v2_fusion_contract(response(level='high'), idx,
+        visible_evidence_ids=pipeline._fusion_visible_ids(prompt))
+    assert len(clean['evidence_items']) == len(idx['evidence_catalog']) == 330

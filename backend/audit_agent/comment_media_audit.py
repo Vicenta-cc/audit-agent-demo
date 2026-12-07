@@ -57,6 +57,10 @@ def audit_comment_media(prepared, *, comment_id, resource_id, context, frozen_co
             supported = client.remote.supports_comment_media(
                 provider_base_url=transport['provider_base_url'],
                 timeout=min(10, config['max_seconds']))
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (401, 403):
+                raise
+            supported = False
         except (requests.RequestException, ValueError):
             supported = False
         check_active()

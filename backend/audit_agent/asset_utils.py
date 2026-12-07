@@ -125,6 +125,7 @@ def download_url_with_error(
     from . import crawler_route
     received = 0
     control_failure = None
+    callback_failure = None
 
     def check_budget(size=0):
         nonlocal received, control_failure
@@ -181,7 +182,15 @@ def download_url_with_error(
                                                  delete=False) as stream:
                     temporary_path = Path(stream.name)
                     def accept_chunk(chunk):
-                        check_budget(len(chunk))
+                        nonlocal callback_failure
+                        try:
+                            check_budget(len(chunk))
+                        except Exception as exc:
+                            # The route transport sanitizes unknown callback errors.
+                            # Retain our own budget/control exception without
+                            # reclassifying an actual route authorization failure.
+                            callback_failure = exc
+                            raise
                         if limits is not None:
                             limits.reserve_media_bytes(media_token, len(chunk))
                         stream.write(chunk)
@@ -195,12 +204,20 @@ def download_url_with_error(
                             status, response_headers = crawler_route.download_asset_hop(
                                 bundle, current_url, media_headers(platform, referer), hop_timeout, verify, accept_chunk,
                                 media_limits=limits, media_token=media_token)
-                        except crawler_route.CollectionRouteError:
+                        except crawler_route.CollectionRouteError as exc:
+                            if callback_failure is not None:
+                                raise callback_failure
                             if limits is not None:
                                 try:
                                     limits.media_timeout(media_token)
                                 except RuntimeError:
                                     raise crawler_route.CollectionRouteError("PROBE_BUDGET_EXHAUSTED") from None
+                            if (deadline is not None and monotonic() >= deadline
+                                    and exc.code == "PROXY_UNAVAILABLE"):
+                                # The route's HTTP timeout also enforces this
+                                # attachment deadline. Recheck cancellation before
+                                # recording the local budget failure.
+                                check_budget()
                             raise
                         if status in {301, 302, 303, 307, 308}:
                             location = response_headers.get("location")

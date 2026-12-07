@@ -34,6 +34,8 @@ def test_404_not_retried_and_deferred_no_download(tmp_path):
     result=prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=download,fence=lambda:None,route_available=True)
     assert calls==[1]
     assert result['resources'][0]['status']=='failed'
+    assert result['resources'][0]['error']=='HTTP 404'
+    assert load_binding(tmp_path,BINDING,fence=lambda:None)['resources'][0]['error']=='HTTP 404'
     result=prepare(tmp_path,dict(BINDING,content_key='other'),COMMENTS,CONFIG,owner_id='owner',download=download,fence=lambda:None,route_available=False)
     assert calls==[1]
     assert result['resources'][0]['status']=='budget_deferred'
@@ -132,3 +134,13 @@ def test_cancel_during_retry_after_never_sends_second_request(tmp_path,monkeypat
     with pytest.raises(InterruptedError):
         prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=download,fence=fence,route_available=True)
     assert calls==[1]
+
+
+def test_invalid_attachment_url_does_not_become_route_configuration_error(tmp_path):
+    import pytest
+    comments = [dict(comment_id='c', content='', pictures=['', 'file:///tmp/source', 'https://host:bad/x', {'url_list': []}])]
+    result = prepare(tmp_path, BINDING, comments, CONFIG, owner_id='owner',
+        download=lambda *a, **kw: pytest.fail('invalid attachment requested a route'), fence=lambda: None, route_available=True)
+    assert len(result['resources']) == 4
+    assert all(r['status'] == 'failed' and r['error'] == 'invalid_attachment_url' for r in result['resources'])
+    assert not list(tmp_path.rglob('*.intent.json'))

@@ -133,3 +133,18 @@ def test_transparent_disposal_animation(tmp_path, disposal):
     with Image.open(result['path']) as image:
         assert image.getpixel((540,130))[2]>200
         assert all(abs(a-b)<5 for a,b in zip(image.getpixel((180,130)),(248,250,252)))
+
+
+def test_later_gif_frame_dimensions_are_attachment_failure(tmp_path):
+    source = tmp_path / 'later-frame.gif'
+    a, b = [Image.new('RGB', (10, 10), color) for color in ('red', 'blue')]
+    a.save(source, save_all=True, append_images=[b], duration=100, optimize=False)
+    data = bytearray(source.read_bytes())
+    descriptor = b'\x2c\x00\x00\x00\x00\x0a\x00\x0a\x00'
+    first = data.index(descriptor)
+    second = data.index(descriptor, first + len(descriptor))
+    data[second+5:second+9] = (30000).to_bytes(2, 'little') * 2
+    source.write_bytes(data)
+    with pytest.raises(ValueError, match='frame_pixel_budget'):
+        prepare(source, tmp_path)
+    assert not list((tmp_path/'out').glob('*.jpg'))

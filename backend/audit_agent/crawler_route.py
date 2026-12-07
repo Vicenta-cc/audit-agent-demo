@@ -2550,7 +2550,7 @@ def download_asset_hop(bundle, url, headers, timeout, verify, on_chunk, *, media
                         if response.status_code == 407:
                             raise CollectionRouteError('PROXY_AUTH_FAILED')
                         public_headers = {key: value for key, value in response.headers.items()
-                            if key.lower() in {'location', 'content-length', 'content-type'}}
+                            if key.lower() in {'location', 'content-length', 'content-type', 'retry-after'}}
                         if 200 <= response.status_code < 300:
                             async for chunk in response.aiter_bytes():
                                 _check_bundle_execution(bundle)

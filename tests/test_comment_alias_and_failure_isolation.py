@@ -169,6 +169,7 @@ def test_partial_result_projection_does_not_promise_pending_report():
     from backend.investigation_creation.adapters import InvestigationRunProjector
     from backend.investigation_creation.contracts import RunStatus
     p = InvestigationRunProjector.__new__(InvestigationRunProjector)
+    p.admission_store = None
     p.job_store = SimpleNamespace(get=lambda _: {'status': 'completed', 'run_crawler': True})
     p.ingestion_store = SimpleNamespace(stats_for_task=lambda _: {'failed_analysis_count': 1})
     p.audit_result_store = SimpleNamespace(list_results=lambda **_: {'items': []})
@@ -187,6 +188,7 @@ def test_all_skipped_projection_says_no_content_instead_of_pending_report(flag, 
     from backend.investigation_creation.adapters import InvestigationRunProjector
     from backend.investigation_creation.contracts import RunStatus
     p = InvestigationRunProjector.__new__(InvestigationRunProjector)
+    p.admission_store = None
     p.job_store = SimpleNamespace(get=lambda _: {'status': 'completed', 'run_crawler': True,
                                                  'crawl_status': 'completed', 'analysis_status': 'idle',
                                                  'control': {'no_suspicious_content': flag}})

@@ -98,7 +98,7 @@ class CrawlOutput:
 
 
 ProgressCallback = Callable[[int, int], None]
-ContentCallback = Callable[[list[dict], list[dict]], None]
+ContentCallback = Callable[[list[dict], list[dict]], bool | None]
 StopChecker = Callable[[], bool]
 StartedCallback = Callable[[], None]
 CheckpointCallback = Callable[[str, int], None]
@@ -227,6 +227,7 @@ class MediaCrawlerAdapter:
             if (identity := self._content_identity(item, platform))
         }
         streamed_ids = set(known_ids)
+        completed_media_items: dict[str, dict] = {}
         collected_by_term: dict[str, int] = {}
         for item in existing.contents:
             identity = self._content_identity(item, platform)
@@ -325,7 +326,7 @@ class MediaCrawlerAdapter:
                     ["--resume_keyword", resume_keyword, "--resume_page", str(resume_page)]
                 )
 
-            def relay_content(contents: list[dict], comments: list[dict]) -> None:
+            def relay_content(contents: list[dict], comments: list[dict]) -> bool | None:
                 if content_callback is None:
                     return
                 new_contents = []
@@ -333,10 +334,12 @@ class MediaCrawlerAdapter:
                     identity = self._content_identity(item, platform)
                     if not identity or identity in streamed_ids:
                         continue
-                    streamed_ids.add(identity)
                     new_contents.append(item)
                 if new_contents:
-                    content_callback(new_contents, comments)
+                    accepted = content_callback(new_contents, comments)
+                    if accepted is not False:
+                        streamed_ids.update(self._content_identity(item, platform) for item in new_contents)
+                    return accepted
 
             def relay_progress(_current: int, _target: int) -> None:
                 if progress_callback is None:
@@ -361,7 +364,14 @@ class MediaCrawlerAdapter:
             )
             crawler_started = True
             last_command = command
+            completed_media_items.update({self._content_identity(item, platform): item
+                for item in output.contents if hasattr(item, "media_handoff")})
             output = self._load_platform_output(save_root, platform)
+            # Reloading accumulated search rows must not discard the current
+            # command's parent-held readiness evidence for final delivery.
+            output.contents = [completed_media_items[self._content_identity(item, platform)]
+                if completed_media_items.get(self._content_identity(item, platform)) == item else item
+                for item in output.contents]
             known_ids = {
                 identity
                 for item in output.contents
@@ -472,9 +482,11 @@ class MediaCrawlerAdapter:
                                 "--dy_creator_resume_cursor", resume_cursor])
                 receipts = CreatorPageReceipts(save_root, resume_cursor, committed_ids, commit_page)
 
-                def deliver(contents: list[dict], comments: list[dict]) -> None:
-                    content_callback(contents, comments)
-                    receipts.advance()
+                def deliver(contents: list[dict], comments: list[dict]) -> bool | None:
+                    accepted = content_callback(contents, comments)
+                    if accepted is not False:
+                        receipts.advance()
+                    return accepted
 
             output = self._run_command(
                 command=command,
@@ -589,6 +601,9 @@ class MediaCrawlerAdapter:
                 if self._content_identity(item, platform) == content_id:
                     tagged = dict(item)
                     tagged["source_keyword"] = source_keyword
+                    if hasattr(item, "media_handoff"):
+                        from .ordinary_comment_media import OrdinaryMediaItem
+                        tagged = OrdinaryMediaItem(tagged, item.media_handoff)
                     selected.append(tagged)
             return selected
 
@@ -680,6 +695,16 @@ class MediaCrawlerAdapter:
             source = attempt_root / PLATFORM_DATA_DIRS[platform] / kind / content_id
             if source.is_dir():
                 shutil.copytree(source, save_root / PLATFORM_DATA_DIRS[platform] / kind / content_id, dirs_exist_ok=True)
+        evidence = getattr(output.contents[0], "media_handoff", None)
+        if evidence is not None:
+            # Keep the current-run receipt beside the already copied original
+            # media; the consumer checks both against the parent-held hashes.
+            source_receipt = attempt_root / evidence["receipt"]
+            if source_receipt.is_file():
+                target_receipt = save_root / evidence["receipt"]
+                target_receipt.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source_receipt, target_receipt)
+            output.contents[0].media_handoff = {**evidence, "root": str(save_root.resolve())}
         completed_dir = save_root / PLATFORM_DATA_DIRS[platform] / "detail_completed"
         completed_dir.mkdir(parents=True, exist_ok=True)
         receipt = completed_dir / (hashlib.sha256(content_id.encode()).hexdigest() + ".json")
@@ -1159,6 +1184,7 @@ class MediaCrawlerAdapter:
                                 seen_content_ids,
                                 content_callback,
                                 creator_run,
+                                media_spool=spool,
                             )
                         if checkpoint_callback and stderr_path.exists():
                             try:
@@ -1191,6 +1217,7 @@ class MediaCrawlerAdapter:
                             seen_content_ids,
                             content_callback,
                             creator_run,
+                            media_spool=spool, final=True,
                         )
 
                     if read_operation:
@@ -1212,6 +1239,7 @@ class MediaCrawlerAdapter:
                             raise CrawlerReadError(read_operation)
                         output = (self._load_platform_output(save_root, platform, creator_run)
                                   if creator_run else self.load_latest_output(save_root, platform))
+                        self._attach_current_media_evidence(output, spool)
                         output.command = command
                         return output
 
@@ -1233,6 +1261,7 @@ class MediaCrawlerAdapter:
 
                     output = (self._load_platform_output(save_root, platform, creator_run)
                               if creator_run else self.load_latest_output(save_root, platform))
+                    self._attach_current_media_evidence(output, spool)
                     output.command = command
                     return output
                 except BaseException as exc:
@@ -1436,6 +1465,17 @@ class MediaCrawlerAdapter:
             return 0
         return len(self._read_jsonl(content_files[0]))
 
+    def _attach_current_media_evidence(self, output, spool):
+        if spool is None:
+            return
+        from .ordinary_comment_media import OrdinaryMediaItem, handoff_evidence
+        current = self._load_platform_output(output.output_dir, output.platform, spool.run_id)
+        current_items = {self._content_identity(item, output.platform): item for item in current.contents}
+        output.contents = [OrdinaryMediaItem(item, handoff_evidence(spool,
+            self._content_identity(item, output.platform), final=True))
+            if current_items.get(self._content_identity(item, output.platform)) == item else item
+            for item in output.contents]
+
     def _emit_new_content(
         self,
         save_root: Path,
@@ -1443,20 +1483,30 @@ class MediaCrawlerAdapter:
         seen_content_ids: set[str],
         callback: ContentCallback,
         creator_run: str = "",
+        *, media_spool=None, final=False,
     ) -> None:
         output = (self._load_platform_output(save_root, platform, creator_run)
                   if creator_run else self._load_platform_output(save_root, platform))
-        new_contents = []
+        current_items = ({self._content_identity(row, platform): row
+                          for row in self._load_platform_output(save_root, platform, media_spool.run_id).contents}
+                         if media_spool is not None else {})
+        delivered = False
         for item in output.contents:
             content_id = self._content_identity(item, platform)
             if not content_id or content_id in seen_content_ids:
                 continue
+            if media_spool is not None and current_items.get(content_id) == item:
+                from .ordinary_comment_media import OrdinaryMediaItem, handoff_evidence
+                item = OrdinaryMediaItem(item, handoff_evidence(
+                    media_spool, content_id, final=final))
+            # A pending current-run media transfer must remain eligible on the
+            # next spool poll. Other callbacks retain their existing None contract.
+            if callback([item], output.comments) is False:
+                # Preserve selection order while the first post finishes transfer.
+                return
             seen_content_ids.add(content_id)
-            new_contents.append(item)
-        if new_contents:
-            for item in new_contents:
-                callback([item], output.comments)
-        else:
+            delivered = True
+        if not delivered:
             callback([], output.comments)
 
     def _load_platform_output(self, save_root: Path, platform: str, creator_run: str = "") -> CrawlOutput:

@@ -85,3 +85,23 @@ def test_partial_media_survives_normal_frozen_report_and_hermes(tmp_path):
     assert findings[0].audit_status == 'failed'
     assert findings[0].confirmed_findings[0]['rule_id'] == 'r1'
     assert findings[0].coverage_summary['failed_media'] == 1
+
+
+def test_media_scope_in_published_normal_and_pass_reports(tmp_path):
+    import json
+    from test_pass_report import seed_audit, legacy_pass_runtime
+    from backend.reporting.runtime import R31ReportRuntime
+    for template in ('normal', 'pass'):
+        for coverage in ('sampled', 'all_frames'):
+            path = tmp_path / template / coverage
+            path.mkdir(parents=True)
+            comment = merge_comment_media({'comment_id': 'c', 'content': ''}, {},
+                [{'contract_version': CONTRACT_VERSION, 'resource_id': 'm',
+                  'audit_status': 'completed', 'coverage': coverage, 'findings': []}], rule_ids={'r'})
+            source, store = seed_audit(path, comments=[comment])
+            runtime = legacy_pass_runtime(store) if template == 'pass' else R31ReportRuntime(store)
+            result = runtime.generate('new-search-task', source=source, checkpoint_path=path/'checkpoints.sqlite3')
+            document = store.get_frontend_report(result.report_version_id)
+            text = json.dumps(document['ordered_sections'], ensure_ascii=False)
+            assert '无法读取、缺失或未完成审核的附件不能视为无风险' in text
+            assert ('最多9帧抽样（3×3）' in text) == (coverage == 'sampled')

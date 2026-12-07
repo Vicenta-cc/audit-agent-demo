@@ -121,6 +121,15 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
     # Decode the immutable verified bytes, avoiding a source change between passes.
     from io import BytesIO
 
+    def decode(operation, *args):
+        try:
+            return operation(*args)
+        except Image.DecompressionBombError as exc:
+            # Pillow may reject dimensions on open, seek, or load before our
+            # own frame budget runs (including a malformed later GIF frame).
+            # Keep this an attachment decode failure, not a task failure.
+            raise ValueError("frame_pixel_budget") from exc
+
     def load_frame(image, index):
         nonlocal total_pixels
         check()
@@ -132,17 +141,17 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
         total_pixels += pixels
         if total_pixels > budget.max_total_pixels:
             raise ValueError("decoded_pixel_budget")
-        image.load()
+        decode(image.load)
         check()
 
     durations = []
-    with Image.open(BytesIO(data)) as image:
+    with decode(Image.open, BytesIO(data)) as image:
         if image.format not in {"PNG", "JPEG", "GIF", "WEBP"}:
             raise ValueError("unsupported_comment_media")
         index = 0
         while True:
             try:
-                image.seek(index)
+                decode(image.seek, index)
             except EOFError:
                 break
             load_frame(image, index)
@@ -166,9 +175,9 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
     with TemporaryDirectory(prefix=".comment-media-", dir=output_dir) as temp:
         temp = Path(temp)
         frames = []
-        with Image.open(BytesIO(data)) as image:
+        with decode(Image.open, BytesIO(data)) as image:
             for index in range(count):
-                image.seek(index)
+                decode(image.seek, index)
                 load_frame(image, index)
                 if index not in selected:
                     continue

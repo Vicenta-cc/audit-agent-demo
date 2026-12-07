@@ -1,0 +1,69 @@
+........................................................................ [ 10%]
+........................................................................ [ 21%]
+........................................................................ [ 32%]
+........................................................................ [ 43%]
+........................................................................ [ 54%]
+...............................................................s.s...... [ 65%]
+........................................................................ [ 76%]
+.....................................sssssssssssss...................... [ 87%]
+........................................................................ [ 98%]
+.......                                                                  [100%]
+=============================== warnings summary ===============================
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    [], typing.ContextManager[anyio.abc.BlockingPortal]
+
+backend/main.py:1505
+  /Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/backend/main.py:1505: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("startup")
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    return self.router.on_event(event_type)
+
+backend/main.py:1529
+  /Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/backend/main.py:1529: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("shutdown")
+
+tests/test_crawler_proxy_assets.py: 18 warnings
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/httpx/_config.py:51: DeprecationWarning: `verify=<str>` is deprecated. Use `verify=ssl.create_default_context(cafile=...)` or `verify=ssl.create_default_context(capath=...)` instead.
+    warnings.warn(message, DeprecationWarning)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_geographic_two_video_handoff.py:67: local ffmpeg required for playable-video handoff verification
+SKIPPED [1] tests/test_geographic_two_video_handoff.py:325: local ffmpeg required for playable-video handoff verification
+SKIPPED [1] tests/test_r31_presentation_projection.py:226: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:529: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:700: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:264: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:430: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:308: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:375: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:167: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:732: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:105: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:662: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:451: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+SKIPPED [1] tests/test_r31_presentation_projection.py:509: real published R3.1 integration requires R31_REAL_REPORT_A_DB and R31_REAL_REPORT_B_DB
+640 passed, 15 skipped, 24 warnings in 89.48s (0:01:29)

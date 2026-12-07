@@ -50,6 +50,16 @@ def test_t2_5_golden_and_content_semantics(factory):
     for key in ("content_compile_result", "formal_compile_result"):
         profile = actual[key]["prompt_profile_snapshot"]
         old_profile = historical[key]["prompt_profile_snapshot"]
+        # The new frozen media contract is additive; preserve the historical
+        # oracle for every existing prompt and rule field.
+        media_config = profile.pop("comment_media_config")
+        assert media_config["platform"] == "dy"
+        assert media_config["strategy"] == "visual_only"
+        assert media_config["rule_ids"] == profile["stage_rule_ids"]["comment_audit"]
+        assert profile["compiler_version"] == compiler.COMPILER_VERSION
+        assert profile["system_template_version"] == compiler.SYSTEM_TEMPLATE_VERSION
+        for field in ("compiler_version", "system_template_version"):
+            old_profile[field] = profile[field]
         before, addition = profile["comment_prompt_template"].split("\n\n输出字段身份对应：", 1)
         _, after = addition.split("\n\n只依据当前评论", 1)
         assert before + "\n\n只依据当前评论" + after == old_profile["comment_prompt_template"]
