@@ -119,3 +119,13 @@ def test_comment_control_error_propagates(legacy, monkeypatch, tmp_path):
         raise CollectionRouteError('SUPPLEMENT_DEFERRED')
     with pytest.raises(CollectionRouteError):
         asset_utils.download_url_with_error('https://fixture.invalid/media',tmp_path/'media',check_active=fence)
+
+
+def test_retry_after_numeric_date_and_cap(monkeypatch):
+    from email.utils import formatdate
+    monkeypatch.setattr(asset_utils,'time',lambda:1000)
+    assert asset_utils._retry_after('20')==2
+    assert asset_utils._retry_after('0.5')==0.5
+    assert asset_utils._retry_after(formatdate(1001,usegmt=True))==1
+    assert asset_utils._retry_after('nan') is None
+    assert asset_utils._retry_after('invalid') is None

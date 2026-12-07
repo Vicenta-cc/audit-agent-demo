@@ -8,7 +8,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from urllib.parse import urlparse, urljoin
 from contextlib import nullcontext
-from time import monotonic
+from time import monotonic, time
+from email.utils import parsedate_to_datetime
 
 import requests
 
@@ -48,6 +49,21 @@ class DownloadResult:
     path: Path | None
     error: str = ""
     status_code: int | None = None
+    retry_after_seconds: float | None = None
+
+
+def _retry_after(value):
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            seconds = parsedate_to_datetime(str(value)).timestamp() - time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    import math
+    return min(2.0, max(0.0, seconds)) if math.isfinite(seconds) else None
 
 
 def split_csv_urls(value: str | None) -> list[str]:
@@ -193,7 +209,7 @@ def download_url_with_error(
                             current_url = urljoin(current_url, location)
                             continue
                         if status >= 400:
-                            return DownloadResult(None, f"HTTP {status}", status)
+                            return DownloadResult(None, f"HTTP {status}", status, _retry_after(response_headers.get("retry-after") or response_headers.get("Retry-After")))
                         if limits is not None:
                             limits.media_timeout(media_token)
                             limits.finish_media(media_token)
@@ -245,7 +261,8 @@ def download_url_with_error(
         raise
     except requests.HTTPError as exc:
         status_code = exc.response.status_code if exc.response is not None else None
-        return DownloadResult(path=None, error=f"HTTP {status_code}", status_code=status_code)
+        return DownloadResult(path=None, error=f"HTTP {status_code}", status_code=status_code,
+                              retry_after_seconds=_retry_after(exc.response.headers.get("Retry-After")) if exc.response is not None else None)
     except requests.RequestException:
         return DownloadResult(path=None, error="media request failed")
     except OSError:

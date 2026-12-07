@@ -101,3 +101,34 @@ def test_lost_health_prevents_late_receipt_publication(tmp_path,monkeypatch):
         prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=download,fence=lambda:None,route_available=True)
     assert not list(tmp_path.rglob('*.receipt.json'))
     assert not list(tmp_path.rglob('manifest.json'))
+
+
+def test_retry_after_wait_is_persisted_and_deadline_bounded(tmp_path,monkeypatch):
+    from backend.audit_agent import comment_media_delivery as delivery
+    clock=[100.0]; sleeps=[]; calls=[]
+    monkeypatch.setattr(delivery.time,'time',lambda:clock[0])
+    def sleep(seconds):
+        sleeps.append(seconds);clock[0]+=seconds
+    monkeypatch.setattr(delivery.time,'sleep',sleep)
+    def download(url,target,**kwargs):
+        calls.append(clock[0])
+        if len(calls)==1:return DownloadResult(None,'HTTP 429',429,0.2)
+        target.write_bytes(b'ok');return DownloadResult(target)
+    result=prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=download,fence=lambda:None,route_available=True)
+    assert calls[1]-calls[0] >= 0.2-1e-8
+    assert max(sleeps)<=0.05
+    assert result['resources'][0]['attempts'][0]['retry_at']==100.2
+
+
+def test_cancel_during_retry_after_never_sends_second_request(tmp_path,monkeypatch):
+    import pytest
+    from backend.audit_agent import comment_media_delivery as delivery
+    stopped=[False];calls=[]
+    monkeypatch.setattr(delivery.time,'sleep',lambda seconds:stopped.__setitem__(0,True))
+    def fence():
+        if stopped[0]:raise InterruptedError('cancelled')
+    def download(*args,**kwargs):
+        calls.append(1);return DownloadResult(None,'HTTP 429',429,2)
+    with pytest.raises(InterruptedError):
+        prepare(tmp_path,BINDING,COMMENTS,CONFIG,owner_id='owner',download=download,fence=fence,route_available=True)
+    assert calls==[1]

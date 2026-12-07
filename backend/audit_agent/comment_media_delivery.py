@@ -88,6 +88,12 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
         expires=json.loads(start_path.read_text())['started']+config['download_seconds']
         for attempt in range(config['download_attempts']):
             fence()
+            if row['attempts']:
+                retry_at=row['attempts'][-1].get('retry_at', 0)
+                while time.time() < min(retry_at, expires):
+                    fence()
+                    time.sleep(min(0.05, max(0, min(retry_at, expires)-time.time())))
+                fence()
             intent=resource_folder/f'{attempt}.intent.json'
             receipt=resource_folder/f'{attempt}.receipt.json'
             if receipt.exists():
@@ -123,6 +129,9 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                               deadline=time.monotonic()+max(0,expires-time.time()),check_active=fence,on_bytes=count)
             saved=dict(attempt=attempt,status='failed',error=response.error,bytes=consumed,
                        retryable=response.status_code in {408,429,500,502,503,504} or response.error=='media request failed')
+            if saved['retryable']:
+                delay=getattr(response, 'retry_after_seconds', None)
+                saved['retry_at']=time.time()+min(2.0, max(0.0, delay if delay is not None else 0.1))
             if response.path is not None:
                 chosen=_contained(root,Path(response.path))
                 if chosen != target:
