@@ -45,9 +45,13 @@ def validate_media_response(response, *, comment_id, resource_id, frame_ids,
     findings, seen = [], set()
     for item in items:
         if not isinstance(item, Mapping) or set(item) != {
-            "rule_id", "risk_level", "reason", "visual_quote", "frame_ids"
+            "rule_id", "risk_level", "reason", "visual_quote", "frame_ids", "judgeable"
         }:
             raise ValueError("Invalid finding fields")
+        # A finding is a confirmed judgment, even if another required part of
+        # the resource is unreadable. Uncertain guesses cannot become findings.
+        if item["judgeable"] is not True:
+            raise ValueError("Finding must be independently judgeable")
         rule = _text(item["rule_id"], "rule_id", 256)
         rule = aliases.get(rule, rule)
         if rule not in rules or item["risk_level"] not in ("low", "medium", "high"):
@@ -68,6 +72,7 @@ def validate_media_response(response, *, comment_id, resource_id, frame_ids,
         seen.add(digest)
         findings.append(dict(evidence_id=f"comment:{comment_id}/finding:{digest}",
                              comment_id=comment_id, resource_id=resource_id,
+                             audit_status="completed",
                              rule_id=rule, frame_ids=sorted(refs), risk_level=item["risk_level"],
                              reason=basis, visual_quote=quote))
     return dict(contract_version=CONTRACT_VERSION, resource_id=resource_id,
@@ -76,15 +81,17 @@ def validate_media_response(response, *, comment_id, resource_id, frame_ids,
 
 
 def confirmed_media_findings(comment, *, resources, rule_ids, rule_aliases=None):
-    """Revalidate saved successful media responses, independent of parent status.
+    """Read confirmed subfindings, independent of parent/resource completion.
 
     resources maps server-owned resource IDs to allowed frame IDs. Receipts must
     retain the original response; a legacy failed/high scalar never qualifies.
+    Only use this at the initial validation boundary: persisted immutable
+    findings must not be replaced by revalidating a mutable provider response.
     This is not a receipt authentication or execution-token validation function.
     """
     result = []
     for receipt in comment.get("media_audits", []):
-        if not isinstance(receipt, Mapping) or receipt.get("audit_status") != "completed":
+        if not isinstance(receipt, Mapping) or receipt.get("audit_status") not in {"completed", "failed"}:
             continue
         resource = receipt.get("resource_id")
         if not isinstance(resource, str) or resource not in resources:
@@ -96,6 +103,5 @@ def confirmed_media_findings(comment, *, resources, rule_ids, rule_aliases=None)
                 rule_ids=rule_ids, rule_aliases=rule_aliases)
         except (ValueError, KeyError):
             continue
-        if validated["audit_status"] == "completed":
-            result.extend(validated["findings"])
+        result.extend(validated["findings"])
     return list({f["evidence_id"]: f for f in result}.values())

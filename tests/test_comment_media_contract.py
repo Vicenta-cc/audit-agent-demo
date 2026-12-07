@@ -5,7 +5,7 @@ from backend.domain.comment_audit import validate_media_response, confirmed_medi
 
 def response():
     return dict(resource_id='image1', judgeable=True, reason='readable', findings=[
-        dict(rule_id='R1', risk_level='high', reason='visible risk', visual_quote='picture text', frame_ids=['f1'])])
+        dict(judgeable=True, rule_id='R1', risk_level='high', reason='visible risk', visual_quote='picture text', frame_ids=['f1'])])
 
 
 def validate(value, **kw):
@@ -55,3 +55,18 @@ def test_successful_child_survives_failed_parent_but_legacy_scalar_does_not():
         rule_ids={'formal-rule'}, rule_aliases={'R1':'formal-rule'})) == 1
     del comment['media_audits']
     assert confirmed_media_findings(comment, resources={}, rule_ids={'formal-rule'}) == []
+
+
+def test_confirmed_finding_survives_unreadable_resource_without_accepting_guesses():
+    raw = response(); raw['judgeable'] = False
+    comment = dict(comment_id='c1', audit_status='failed', media_audits=[
+        dict(resource_id='image1', audit_status='failed', response=raw)])
+    findings = confirmed_media_findings(comment, resources={'image1':['f1']},
+        rule_ids={'formal-rule'}, rule_aliases={'R1':'formal-rule'})
+    assert len(findings) == 1
+    assert findings[0]['audit_status'] == 'completed'
+    assert validate(raw)['audit_status'] == 'failed'
+    raw['findings'][0]['judgeable'] = False
+    with pytest.raises(ValueError): validate(raw)
+    assert confirmed_media_findings(comment, resources={'image1':['f1']},
+        rule_ids={'formal-rule'}, rule_aliases={'R1':'formal-rule'}) == []
