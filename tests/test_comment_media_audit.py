@@ -92,7 +92,8 @@ def test_frozen_compilation_keeps_model_and_comment_rule_scope(monkeypatch):
     assert config['model']=='first-model'
     assert config['rule_ids']==['comment-rule']
     assert config['strategy']=='visual_only'
-    assert config['decode_revision']=='comment-visual-time-nine-v1'
+    from backend.audit_agent.comment_media import REVISION
+    assert config['decode_revision']==REVISION
     assert config['max_requests']==2
     assert config['decode_budget']['max_frames']>9
 

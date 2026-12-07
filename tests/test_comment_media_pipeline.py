@@ -66,9 +66,15 @@ def test_top_k_counts_parents_not_findings(pipeline):
     assert len(cleaned['evidence_items'])==len(idx['evidence_catalog'])
 
 
-def test_local_consumer_resume_and_changed_hash(tmp_path,monkeypatch):
+@pytest.mark.parametrize('image_format', ['PNG', 'HEIC'])
+def test_local_consumer_resume_and_changed_hash(tmp_path,monkeypatch,image_format):
     import backend.audit_agent.comment_media_execution as execution
-    source=tmp_path/'source.png';Image.new('RGB',(20,20),'red').save(source)
+    source=tmp_path/'source.png'
+    if image_format == 'HEIC':
+        from test_comment_media_heic import write_heic
+        write_heic(source, primary=1)
+    else:
+        Image.new('RGB',(20,20),'red').save(source)
     resource=dict(comment_id='c',source_text='',resource_id='r',status='completed',local_path=str(source),sha256=sha256(source.read_bytes()).hexdigest())
     subject=AuditSubject('dy','post','','title','desc',{},[],[],[])
     subject.comment_media_manifest=dict(identity={'post':'post'},resources=[resource])
@@ -83,9 +89,12 @@ def test_local_consumer_resume_and_changed_hash(tmp_path,monkeypatch):
     result=execute_comment_media(comment,dict(audit_status='completed',audit_source='local_empty'),**kwargs)
     assert result['audit_status']=='completed' and result['audit_source']!='local_empty'
     receipt = result['media_audits'][0]
-    assert receipt['revision'] == 'comment-visual-time-nine-v1'
-    assert receipt['source_frame_count'] == 1
-    assert receipt['time_basis'] == 'frame_index'
+    assert receipt['revision'] == execution.REVISION
+    assert receipt['source_frame_count'] == (None if image_format == 'HEIC' else 1)
+    assert receipt['time_basis'] == ('primary_image' if image_format == 'HEIC' else 'frame_index')
+    if image_format == 'HEIC':
+        assert receipt['source_format'] == 'HEIC' and receipt['primary_image_index'] == 1
+        assert result['coverage_summary']['heic_primary_images'] == 1
     execute_comment_media(comment,dict(audit_status='completed'),**kwargs)
     assert len(calls)==1
     source.write_bytes(b'changed')
@@ -261,7 +270,8 @@ def test_malformed_png_preserves_text_and_surrounding_media_findings(tmp_path, m
             comment_id='c', resource_id=resource_id, frame_ids=[], rule_ids={'rule.a'})
         return {**result, 'attempts_used': 1}
     monkeypatch.setattr(execution, 'audit_comment_media', audit)
-    monkeypatch.setattr(module.job_store, 'log', lambda *a, **kw: None)
+    logs = []
+    monkeypatch.setattr(module.job_store, 'log', lambda *a, **kw: logs.append(str(a) + str(kw)))
     monkeypatch.setattr(settings, 'outputs_dir', tmp_path)
 
     first = pipeline._audit_comments(subject, 'summary')
@@ -275,6 +285,10 @@ def test_malformed_png_preserves_text_and_surrounding_media_findings(tmp_path, m
     assert {f['reason'] for f in result['findings']} == {'saved text', 'before media risk', 'after media risk'}
     assert len(pipeline._comment_evidence_items([result])) == 3
     assert pipeline._comment_audit_stats(first)['failed'] == 1
+    assert any('3/3' in line for line in logs)
+    assert any('解码失败' in line for line in logs)
+    assert any('耗时=' in line for line in logs)
+    assert not any(str(tmp_path) in line or 'fixture.invalid' in line for line in logs)
     second = pipeline._audit_comments(subject, 'summary')
     assert first == second
     assert reviewed == ['before', 'after']

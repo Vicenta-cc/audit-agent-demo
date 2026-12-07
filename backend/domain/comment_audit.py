@@ -153,6 +153,14 @@ def merge_comment_media(comment, text_audit, media_audits, *, rule_ids):
     strongest = max(findings, key=lambda f: rank[f['risk_level']], default={})
     level = strongest.get('risk_level', 'none' if complete else 'unavailable')
     sampled = sum(m.get('coverage') == 'sampled' for m in media_audits)
+    primary_images = sum(m.get('coverage') == 'primary_image' and m.get('source_format') == 'HEIC'
+                         for m in media_audits)
+    coverage_notes = []
+    if sampled:
+        coverage_notes.append('GIF按最多9帧抽样')
+    if primary_images:
+        coverage_notes.append('HEIC仅审核静态主图，不覆盖其他画面')
+    coverage_notes.append('仅代表审核范围内判断')
     return {**comment, **text_audit, 'media_contract_version': CONTRACT_VERSION,
             'text_audit': dict(text_audit), 'media_audits': media_audits, 'findings': findings,
             'audit_source': 'comment_media', 'audit_status': 'completed' if complete else 'failed',
@@ -160,6 +168,7 @@ def merge_comment_media(comment, text_audit, media_audits, *, rule_ids):
             'rule_id': strongest.get('rule_id', ''), 'risk_basis': strongest.get('reason', ''),
             'exemption_basis': strongest.get('exemption_basis', ''),
             'coverage_summary': {'sampled_media': sampled,
+                'heic_primary_images': primary_images,
                 'failed_media': sum(m.get('contract_version') != CONTRACT_VERSION or m.get('audit_status') != 'completed' for m in media_audits),
-                'description': 'GIF按最多9帧抽样；仅代表审核范围内判断' if sampled else '审核范围内判断'},
+                'description': '；'.join(coverage_notes)},
             'incomplete_with_confirmed_risk': bool(findings) and not complete}

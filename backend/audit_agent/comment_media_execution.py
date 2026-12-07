@@ -62,7 +62,7 @@ def save_text_receipt(path, result, check_active, health):
 
 
 def execute_comment_media(comment, text_audit, *, subject, root, profile,
-                          media_summary, check_active, health=None):
+                          media_summary, check_active, health=None, on_progress=None):
     if subject.platform != 'dy':
         return {**comment, **text_audit}
     config = profile['comment_media_config']
@@ -71,18 +71,29 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
     if not resources:
         return {**comment, **text_audit}
     receipts = []
+    def progress(event, resource, **details):
+        if on_progress is not None:
+            check_active()
+            on_progress(event, resource, details)
+
+    def record(result):
+        receipts.append(result)
+        progress("finished", resource, result=result, elapsed=time.monotonic() - started)
+
     for resource in resources:
         check_active()
         resource_id = resource['resource_id']
+        started = time.monotonic()
+        progress("started", resource)
         if resource.get('source_text') != str(comment.get('source_text') or comment.get('content') or '').strip():
-            receipts.append(dict(resource_id=resource_id, audit_status='failed', reason='comment_source_changed'))
+            record(dict(resource_id=resource_id, audit_status='failed', reason='comment_source_changed'))
             continue
         if resource.get('status') != 'completed':
-            receipts.append(dict(resource_id=resource_id, audit_status='failed',
+            record(dict(resource_id=resource_id, audit_status='failed',
                                  reason=resource.get('reason') or resource.get('error') or resource.get('status') or 'download_failed'))
             continue
-        if config.get('decode_revision', 'comment-visual-time-nine-v1') != REVISION:
-            receipts.append(dict(resource_id=resource_id, audit_status='failed', reason='decode_revision_mismatch'))
+        if config.get('decode_revision', REVISION) != REVISION:
+            record(dict(resource_id=resource_id, audit_status='failed', reason='decode_revision_mismatch'))
             continue
         binding = dict(manifest=manifest['identity'], resource=resource_id, source_hash=resource.get('sha256'),
             comment=comment['comment_id'], text=comment.get('source_text'), translation=text_audit.get('translation_zh'),
@@ -93,7 +104,7 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
             try:
                 saved = json.loads(path.read_text())
             except (ValueError, OSError):
-                receipts.append(dict(resource_id=resource_id, audit_status='failed', reason='untrusted_receipt'))
+                record(dict(resource_id=resource_id, audit_status='failed', reason='untrusted_receipt'))
                 continue
         # Recheck local source before trusting any saved success.
         source = Path(resource['local_path'])
@@ -104,14 +115,14 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
             if len(data) > maximum or sha256(data).hexdigest() != resource['sha256']:
                 raise ValueError('source_hash_mismatch')
         except (OSError, ValueError) as exc:
-            receipts.append(dict(resource_id=resource_id, audit_status='failed', reason=str(exc)[:180]))
+            record(dict(resource_id=resource_id, audit_status='failed', reason=str(exc)[:180]))
             continue
         if isinstance(saved.get('result'), dict):
-            receipts.append(saved['result'])
+            record(saved['result'])
             continue
         attempts = int(saved.get('attempts_used', 0))
         if attempts >= config['max_requests']:
-            receipts.append(saved.get('result') or dict(resource_id=resource_id, audit_status='failed', reason='request_budget'))
+            record(saved.get('result') or dict(resource_id=resource_id, audit_status='failed', reason='request_budget'))
             continue
         try:
             prepared = prepare_comment_media(source, Path(root) / 'comment_media_prepared' / _digest(binding),
@@ -124,16 +135,17 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
                 raise
             result = dict(resource_id=resource_id, audit_status='failed', reason='decode_failed:' + str(exc)[:160])
             _save(path, {'attempts_used': attempts, 'result': result}, check_active, health)
-            receipts.append(result)
+            record(result)
             continue
         started_at = saved.get('started_at', time.time())
         remaining = config['max_seconds'] - max(0, time.time() - started_at)
         if remaining <= 0:
-            receipts.append(dict(resource_id=resource_id, audit_status='failed', reason='deadline'))
+            record(dict(resource_id=resource_id, audit_status='failed', reason='deadline'))
             continue
         def before_request(number):
             _save(path, {'attempts_used': number, 'started_at': started_at,
                          'binding_hash': _digest(binding)}, check_active, health)
+            progress("request", resource, attempt=number, maximum=config['max_requests'])
         context = json.dumps(dict(text=comment.get('source_text', ''), translation=text_audit.get('translation_zh', ''),
             title=subject.title, desc=subject.desc, media_summary=media_summary), ensure_ascii=False)
         result = audit_comment_media(prepared, comment_id=comment['comment_id'], resource_id=resource_id,
@@ -143,8 +155,11 @@ def execute_comment_media(comment, text_audit, *, subject, root, profile,
                       revision=prepared['revision'], source_frame_count=prepared['source_frame_count'],
                       time_basis=prepared['time_basis'],
                       source_hash=resource['sha256'], asset_rel=str(Path(prepared['path']).relative_to(root)))
+        for field in ('input_hash', 'source_format', 'source_image_count', 'primary_image_index'):
+            if field in prepared:
+                result[field] = prepared[field]
         _save(path, {'attempts_used': result['attempts_used'], 'started_at': started_at, 'result': result}, check_active, health)
-        receipts.append(result)
+        record(result)
     merged = merge_comment_media(comment, text_audit, receipts, rule_ids=config['rule_ids'])
     merged['audit_scope'] = dict(strategy='visual_only', rules_revision=_digest([config['rule_ids'], config.get('prompt')]),
         policy_revision=_digest(config), source_revision=_digest([subject.platform, subject.note_id, comment['comment_id'],

@@ -7400,7 +7400,7 @@ class AuditPipeline:
         if empty_count:
             job_store.log(
                 self.job_id,
-                f"笔记 {subject.note_id}：{empty_count} 条空评论已本地完成审核，不调用模型",
+                f"笔记 {subject.note_id}：{empty_count} 条无正文评论已完成文字部分处理，不调用文字模型；含附件的继续媒体审核",
             )
 
         batch_size = max(1, settings.comment_audit_batch_size)
@@ -7451,6 +7451,37 @@ class AuditPipeline:
         # boundary; authentication/configuration errors still propagate.
         self._begin_subject_audit()
 
+        prepared_ids = {str(c.get("comment_id") or "") for c in prepared}
+        media_total = sum(1 for resource in (media_manifest or {}).get("resources", [])
+                          if resource.get("comment_id") in prepared_ids) if media_enabled else 0
+        media_progress = {"started": 0, "completed": 0, "failed": 0}
+        def report_media_progress(event, resource, details):
+            identity = f"评论 {resource['comment_id']}，附件 {resource['resource_id'][:12]}"
+            if event == "started":
+                media_progress["started"] += 1
+                message = f"开始审核评论附件 {media_progress['started']}/{media_total}（{identity}）"
+                level = "info"
+            elif event == "request":
+                message = (f"评论附件 {media_progress['started']}/{media_total}（{identity}）："
+                           f"视觉模型调用 {details['attempt']}/{details['maximum']}")
+                level = "info"
+            else:
+                result = details["result"]
+                completed = result.get("audit_status") == "completed"
+                media_progress["completed" if completed else "failed"] += 1
+                reason = str(result.get("reason") or "media_incomplete").split(":", 1)[0]
+                labels = {"decode_failed": "图片解码失败", "invalid_response": "模型输出校验失败",
+                          "deadline": "审核时间预算用尽", "retry_exhausted": "临时请求失败且重试用尽",
+                          "content_blocked": "供应商内容检查拦截", "configuration_gap": "审核配置不匹配"}
+                outcome = "完成" if completed else f"未完成（{labels.get(reason, '附件未能完成审核')}）"
+                message = (f"评论附件 {media_progress['started']}/{media_total}（{identity}）{outcome}，"
+                           f"耗时={details['elapsed']:.1f}s；成功={media_progress['completed']}，"
+                           f"失败={media_progress['failed']}")
+                level = "info" if completed else "warning"
+            job_store.log(self.job_id, f"笔记 {subject.note_id}：{message}", stage="media", level=level)
+        if media_total:
+            job_store.log(self.job_id, f"笔记 {subject.note_id}：文字批审结束，开始评论附件审核，共 {media_total} 个；附件完成后进入综合研判",
+                          stage="media", level="info")
         output = []
         for comment in prepared:
             comment_id = str(comment.get("comment_id") or "")
@@ -7466,7 +7497,7 @@ class AuditPipeline:
                 merged = execute_comment_media(comment, audit, subject=subject,
                     root=settings.outputs_dir / self.job_id, profile=media_profile,
                     media_summary=media_summary, check_active=self._assert_geographic_lease,
-                    health=getattr(self, "_execution_health", None))
+                    health=getattr(self, "_execution_health", None), on_progress=report_media_progress)
             else:
                 merged = {**comment, **audit}
             merged.pop("translation_required", None)

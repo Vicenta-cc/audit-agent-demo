@@ -91,17 +91,22 @@ def test_media_scope_in_published_normal_and_pass_reports(tmp_path):
     import json
     from test_pass_report import seed_audit, legacy_pass_runtime
     from backend.reporting.runtime import R31ReportRuntime
-    for template in ('normal', 'pass'):
-        for coverage in ('sampled', 'all_frames'):
+    from backend.reporting.single_post_graph import SinglePostReportGraph
+    for template in ('normal', 'pass', 'single'):
+        for coverage in ('sampled', 'all_frames', 'primary_image'):
             path = tmp_path / template / coverage
             path.mkdir(parents=True)
             comment = merge_comment_media({'comment_id': 'c', 'content': ''}, {},
                 [{'contract_version': CONTRACT_VERSION, 'resource_id': 'm',
-                  'audit_status': 'completed', 'coverage': coverage, 'findings': []}], rule_ids={'r'})
-            source, store = seed_audit(path, comments=[comment])
-            runtime = legacy_pass_runtime(store) if template == 'pass' else R31ReportRuntime(store)
+                  'audit_status': 'completed', 'coverage': coverage,
+                  'source_format': 'HEIC' if coverage == 'primary_image' else 'GIF', 'findings': []}], rule_ids={'r'})
+            source, store = seed_audit(path, comments=[comment],
+                                       verdicts=[('review', 'high')] if template == 'single' else None)
+            runtime = (legacy_pass_runtime(store) if template == 'pass' else
+                       R31ReportRuntime(store, graph_factory=SinglePostReportGraph) if template == 'single' else R31ReportRuntime(store))
             result = runtime.generate('new-search-task', source=source, checkpoint_path=path/'checkpoints.sqlite3')
             document = store.get_frontend_report(result.report_version_id)
             text = json.dumps(document['ordered_sections'], ensure_ascii=False)
             assert '无法读取、缺失或未完成审核的附件不能视为无风险' in text
             assert ('最多9帧抽样（3×3）' in text) == (coverage == 'sampled')
+            assert ('HEIC仅审核静态主图' in text) == (coverage == 'primary_image')

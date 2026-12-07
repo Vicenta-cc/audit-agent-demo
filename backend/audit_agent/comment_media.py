@@ -18,7 +18,7 @@ from PIL import Image
 
 from .video_processor import DemoFrameExtractor
 
-REVISION = "comment-visual-time-nine-v1"
+REVISION = "comment-visual-heic-primary-v2"
 BACKGROUND = (248, 250, 252)
 
 
@@ -94,6 +94,65 @@ def _validate_animation_container(data: bytes, check: Callable[[], None]) -> Non
                 raise ValueError("truncated_webp_chunk")
 
 
+def _publish_visual(target, output_dir, budget, check):
+    check()
+    if target.stat().st_size > budget.max_output_bytes:
+        raise ValueError("output_byte_budget")
+    output_hash = sha256(target.read_bytes()).hexdigest()
+    destination = output_dir / f"{output_hash}.jpg"
+    os.replace(target, destination)
+    return destination, output_hash
+
+
+def _prepare_heic_primary(data, output_dir, budget, check, expected_hash):
+    import pillow_heif
+
+    # open_heif reads container metadata lazily; read_heif would decode all images.
+    # Neither call registers a Pillow plugin or changes other media consumers.
+    check()
+    try:
+        container = pillow_heif.open_heif(data, convert_hdr_to_8bit=True)
+        primary_index = container.primary_index
+        primary = container[primary_index]
+    except (EOFError, SyntaxError, RuntimeError, IndexError) as exc:
+        raise ValueError("invalid_heic_primary") from exc
+    check()
+
+    def check_size(size):
+        pixels = size[0] * size[1]
+        if min(size) <= 0 or pixels > budget.max_pixels:
+            raise ValueError("frame_pixel_budget")
+        if pixels > budget.max_total_pixels:
+            raise ValueError("decoded_pixel_budget")
+
+    # Check advertised dimensions before allocating decoded pixels, and check the
+    # actual result again. The clock checks are cooperative, not a native timeout.
+    check_size(primary.size)
+    try:
+        image = primary.to_pillow()
+    except (EOFError, SyntaxError, RuntimeError, IndexError) as exc:
+        raise ValueError("invalid_heic_primary") from exc
+    with image:
+        check()
+        check_size(image.size)
+        # libheif applies the container's orientation; to_pillow resets its EXIF
+        # orientation. Do not rotate a second time or decode auxiliary images.
+        rgba = image.convert("RGBA")
+        rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, BACKGROUND + (255,)), rgba).convert("RGB")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".comment-media-", dir=output_dir) as temp:
+            target = Path(temp) / "visual.jpg"
+            rgb.save(target, format="JPEG", quality=88)
+            destination, output_hash = _publish_visual(target, output_dir, budget, check)
+    return dict(path=str(destination), source_hash=expected_hash, input_hash=output_hash,
+                revision=REVISION, kind="static", coverage="primary_image",
+                source_format="HEIC", primary_image_index=primary_index,
+                source_image_count=len(container), source_frame_count=None,
+                time_basis="primary_image",
+                frames=[dict(frame_id="primary", source_index=primary_index,
+                             timestamp=None, time_label="HEIC 静态主图")])
+
+
 def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudget,
                           check_active: Callable[[], None], expected_hash: str) -> dict:
     """Prepare one validated local resource; callback exceptions propagate unchanged.
@@ -117,6 +176,10 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
         data = stream.read(budget.max_bytes + 1)
     if len(data) > budget.max_bytes or sha256(data).hexdigest() != expected_hash:
         raise ValueError("source_hash_mismatch")
+    if data[4:8] == b"ftyp":
+        import pillow_heif
+        if pillow_heif.get_file_mimetype(data) in {"image/heic", "image/heic-sequence", "image/heif", "image/heif-sequence"}:
+            return _prepare_heic_primary(data, output_dir, budget, check, expected_hash)
     _validate_animation_container(data, check)
     # Decode the immutable verified bytes, avoiding a source change between passes.
     from io import BytesIO
@@ -198,12 +261,7 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
                 image.save(target, format="JPEG", quality=88)
         else:
             DemoFrameExtractor.create_contact_sheet(DemoFrameExtractor.__new__(DemoFrameExtractor), frames, target, columns=3, rows=3, strict=True)
-        check()
-        if target.stat().st_size > budget.max_output_bytes:
-            raise ValueError("output_byte_budget")
-        output_hash = sha256(target.read_bytes()).hexdigest()
-        destination = output_dir / f"{output_hash}.jpg"
-        os.replace(target, destination)
+        destination, output_hash = _publish_visual(target, output_dir, budget, check)
     return dict(path=str(destination), source_hash=expected_hash, input_hash=output_hash,
                 revision=REVISION, source_frame_count=count,
                 frames=[{k: v for k, v in frame.items() if k != "path"} for frame in frames],

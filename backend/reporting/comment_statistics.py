@@ -19,7 +19,7 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
     statuses: Counter[str] = Counter()
     risks: Counter[str] = Counter()
     missing_posts = 0
-    media_comments = incomplete_risk = sampled_comments = 0
+    media_comments = incomplete_risk = sampled_comments = primary_image_comments = 0
     for payload in payloads:
         raw = payload.get('raw_content_payload') or {}
         # Older A/B archives retain comments only in raw_content_payload;
@@ -54,6 +54,7 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
                 media_comments += 1
                 incomplete_risk += int(comment.get('audit_status') != 'completed' and bool(confirmed_comment_findings(comment)))
                 sampled_comments += int(bool((comment.get('coverage_summary') or {}).get('sampled_media')))
+                primary_image_comments += int(bool((comment.get('coverage_summary') or {}).get('heic_primary_images')))
 
             status = 'pending' if comment.get('audit_source') == 'local_empty' else comment.get('audit_status', '')
             status = 'pending' if status == 'queued' else status
@@ -68,6 +69,9 @@ def snapshot_comment_coverage(payloads: Iterable[Mapping[str, Any]], *, applicab
     }
     if media_comments:
         result.update(incomplete_with_confirmed_risk=incomplete_risk, sampled_comments=sampled_comments, coverage_description=('GIF按最多9帧抽样（3×3）；仅代表已审核抽样帧，未覆盖帧不能视为无风险。' if sampled_comments else '评论媒体结论仅覆盖实际完成审核的图片或动画帧。') + '无法读取、缺失或未完成审核的附件不能视为无风险。')
+        if primary_image_comments:
+            result['heic_primary_comments'] = primary_image_comments
+            result['coverage_description'] += 'HEIC仅审核静态主图，不覆盖文件中的其他画面。'
     if missing_posts:
         # Absence of a frozen comment list is not evidence of zero comments.
         return {**result, **dict.fromkeys(COUNT_FIELDS)}
