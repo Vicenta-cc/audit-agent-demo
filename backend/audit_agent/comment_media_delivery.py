@@ -57,7 +57,11 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
     identity=dict(binding=binding,owner_id=owner_id,comments_digest=digest(comments),config=config)
     folder=root/'comment_media'/digest(identity)
     manifest=folder/'manifest.json'
+    reference=root/'comment_media'/(digest(binding)+'.reference.json')
+    if reference.exists() and json.loads(reference.read_text()) != identity:
+        raise ValueError('comment source or frozen policy changed after delivery')
     if manifest.exists():
+        _publish_record(root,reference,identity,fence)
         return load(root,identity,fence=fence)
     results=[]
     for index,resource in enumerate(entries):
@@ -98,7 +102,11 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 if not _reserve(root/'comment_media',config,size):
                     from .asset_utils import _DownloadBudgetExceeded
                     raise _DownloadBudgetExceeded('task media byte budget exceeded')
-            response=download(resource['url'],target,max_bytes=config['download_max_bytes'],
+            remaining=config['download_max_bytes']-sum(a.get('bytes',0) for a in row['attempts'])
+            if remaining <= 0:
+                row['status']='budget_deferred'
+                break
+            response=download(resource['url'],target,max_bytes=remaining,
                               deadline=time.monotonic()+max(0,expires-time.time()),check_active=fence,on_bytes=count)
             saved=dict(attempt=attempt,status='failed',error=response.error,bytes=consumed,
                        retryable=response.status_code in {408,429,500,502,503,504} or response.error=='media request failed')
@@ -115,6 +123,9 @@ def prepare(root, binding, comments, config, *, owner_id, download, fence, route
                 break
             if not saved['retryable']:
                 break
+        if row['attempts'] and row['status']=='budget_deferred' and all(a['status']=='result_unknown' for a in row['attempts']):
+            row['status']='failed'
+            row['error']='attempt_results_unknown'
         results.append(row)
     record=dict(version=1,identity=identity,resources=results)
     _publish_record(root,manifest,record,fence)
