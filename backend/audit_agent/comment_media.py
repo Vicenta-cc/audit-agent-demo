@@ -65,7 +65,8 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
     def load_frame(image, index):
         nonlocal total_pixels
         check()
-        image.seek(index)
+        if index >= budget.max_frames:
+            raise ValueError("source_frame_budget")
         pixels = image.width * image.height
         if pixels > budget.max_pixels:
             raise ValueError("frame_pixel_budget")
@@ -82,11 +83,10 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
         index = 0
         while True:
             try:
-                load_frame(image, index)
+                image.seek(index)
             except EOFError:
                 break
-            if index >= budget.max_frames:
-                raise ValueError("source_frame_budget")
+            load_frame(image, index)
             duration = image.info.get("duration")
             durations.append(float(duration) if isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0 else None)
             index += 1
@@ -109,6 +109,7 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
         frames = []
         with Image.open(BytesIO(data)) as image:
             for index in range(count):
+                image.seek(index)
                 load_frame(image, index)
                 if index not in selected:
                     continue
