@@ -1,0 +1,39 @@
+{
+  "checked_date": "2026-12-07",
+  "manifest": "/Users/ext.wanghongtao6/Documents/Codex/runtime/continuity-safety-acceptance-20261124/runtime.json",
+  "outputs_directory": "/Users/ext.wanghongtao6/Documents/Codex/runtime/continuity-safety-acceptance-20261124/data/outputs",
+  "provider_preflight": {
+    "configuration_source": "manifest settings plus manifest secrets_file, no workspace .env",
+    "credential_present": true,
+    "provider_host": "api.qhose.net",
+    "vision_model": "qwen3.8-flash",
+    "contact_sheet_model": "qwen3.8-flash",
+    "remote_vlm": false
+  },
+  "local_inventory": {
+    "comment_jsonl_files_douyin": 179,
+    "comment_jsonl_rows_douyin_including_repeated_collections": 78088,
+    "rows_with_nonempty_pictures_including_repeated_collections": 2284,
+    "comment_jsonl_files_xhs": 0,
+    "image_or_partial_files_header_checked": 8819,
+    "gif_headers_found": 0,
+    "webp_headers_found": 0,
+    "json_files_scanned_for_comment_local_references": 3022,
+    "verified_local_comment_attachment_references": 0,
+    "annotation_named_files_found": 0,
+    "ground_truth_or_human_label_keys_found": 0
+  },
+  "method": "Read-only recursive extension inventory and first 16-byte GIF/WebP signature inspection of PNG/JPG/JPEG/GIF/WebP/partial files; parse comment JSONL without printing bodies or URLs; inspect JSON comment-local path candidates. All 92 slash-prefix JSON candidates were nickname fields, not existing files. Counts are storage rows, not unique comments or unique attachments.",
+  "outcome": "blocked_missing_locally_bound_and_labeled_real_comment_media",
+  "actual_visual_requests": 0,
+  "downloads": 0,
+  "new_collection": false,
+  "runtime_configuration_changed": false,
+  "limitations": [
+    "Remote pictures references do not prove an existing local asset or supply ground truth.",
+    "Existing post images and extracted video frames are not comment attachment acceptance samples.",
+    "Search covered this manifest's outputs; it does not assert that no samples exist elsewhere.",
+    "Synthetic nine-frame experiments do not substitute for two-platform real-sample acceptance.",
+    "Credential presence is not a live provider availability or billing verification."
+  ]
+}
