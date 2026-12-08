@@ -10,7 +10,8 @@
 .inv-upload-hint { color: #64748b; font-size: 12px; margin: 4px 0; }
 
 .inv-composer-content { display: flex; flex-direction: column; width: 100%; max-width: 900px; min-width: 0; gap: 4px; }
-.inv-upload-drop-hint { position: absolute; inset: 8px; z-index: 20; border: 2px dashed #2563eb; display: flex; align-items: center; justify-content: center; padding: 12px; border-radius: 12px; background: #eff6fff2; color: #1d4ed8; font-size: 14px; font-weight: 600; pointer-events: none; }
+.inv-upload-drop-hint { position: absolute; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; padding: 12px; background: rgb(59 130 246 / 12%); color: #1d4ed8; font-size: 14px; font-weight: 600; pointer-events: none; }
+.inv-upload-drop-hint > span { padding: 12px 20px; border-radius: 12px; background: rgb(255 255 255 / 94%); box-shadow: 0 4px 20px rgb(30 64 175 / 8%); }
 .inv-composer-content > .inv-upload-list { max-height: 128px; overflow-y: auto; flex-shrink: 0; }
 .inv-composer-content > p { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
 .inv-composer-content .inv-input-box-container { box-sizing: border-box; }

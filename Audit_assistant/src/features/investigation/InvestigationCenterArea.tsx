@@ -367,7 +367,7 @@ export function InvestigationCenterArea({
         if (!attachmentsDisabled) onAddFiles(Array.from(event.dataTransfer.files));
       }}
     >
-      {isDraggingFiles && !attachmentsDisabled && <div className="inv-upload-drop-hint" role="status">松开即可添加图片或视频</div>}
+      {isDraggingFiles && !attachmentsDisabled && <div className="inv-upload-drop-hint" role="status"><span>松开即可添加图片或视频</span></div>}
       {/* Header */}
       <header className="inv-center-header">
         <div className="inv-header-left">
