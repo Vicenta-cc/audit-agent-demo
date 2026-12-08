@@ -520,8 +520,14 @@ def creation_tool_schemas():
     if not settings.investigation_multi_round_enabled:
         return tuple(s for s in schemas if s['name'] not in TOOL_NAMES)
     for schema in schemas:
-        if schema['name'] == 'create_investigation_draft':
-            schema['description'] = schema['description'].split(' A creation Session that already has')[0]
+        if schema['name'] == 'confirm_and_queue_investigation':
+            schema['description'] = schema['description'].replace(
+                'If this creation Session already has a PUBLISHED Run, do not confirm another Run; '
+                'preserve the published report and direct the user to a new Session.',
+                'This Session supports multiple investigation rounds. An existing PUBLISHED Run '
+                'does not prevent confirming a new Draft as a separate Run in this Session; '
+                'preserve earlier frozen configurations and published reports.',
+            )
     return schemas
 
 
