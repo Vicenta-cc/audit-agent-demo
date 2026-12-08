@@ -882,12 +882,17 @@ def parent_authority_ticket(bundle, *, authority_retry=False):
     )
 
 
-def parent_authority_renew_ticket(bundle, prior):
-    """Authority owner performs renewal; never waits for its child to renew it."""
-    from .crawler_route import require_route_renewal
+def parent_authority_renew_ticket(bundle, prior, *, authority_retry=True):
+    """Renew as owner, preserving each caller's existing database wait policy.
 
-    require_route_renewal(bundle, authority_retry=True)
-    current = parent_authority_ticket(bundle, authority_retry=True)
+    Child RPCs retry short reads in their protocol. Parent media calls have no
+    RPC retry loop and use the ordinary database waits and execution checkpoint.
+    """
+    from .crawler_route import _check_bundle_execution, require_route_renewal
+
+    require_route_renewal(bundle, authority_retry=authority_retry)
+    current = parent_authority_ticket(bundle, authority_retry=authority_retry)
+    _check_bundle_execution(bundle, authority_retry=authority_retry)
     if current["lease_version"] > prior["lease_version"]:
         return current
     if current["lease_version"] != prior["lease_version"]:
@@ -898,19 +903,20 @@ def parent_authority_renew_ticket(bundle, prior):
             route_operation_id=bundle.snapshot.operation_id,
             owner_id=bundle.owner_id,
             lease_version=prior["lease_version"],
-            authority_retry=True,
+            authority_retry=authority_retry,
         )
-        # Includes a committed command recovered after an unknown write result.
-        # Confirmation never revives an owner whose authorization changed.
-        require_route_renewal(bundle, authority_retry=True)
-        return renewed
     except ValueError:
         # A concurrent caller may have won the same CAS. Return only the already
         # committed newer ticket, never mint another lease or extend it twice.
-        current = parent_authority_ticket(bundle, authority_retry=True)
+        current = parent_authority_ticket(bundle, authority_retry=authority_retry)
+        _check_bundle_execution(bundle, authority_retry=authority_retry)
         if current["lease_version"] > prior["lease_version"]:
             return current
         raise
+    # Includes a committed command recovered after an unknown write result.
+    # Authorization failures here are not CAS conflicts and must propagate.
+    require_route_renewal(bundle, authority_retry=authority_retry)
+    return renewed
 
 
 def open_authority(snapshot, *, crawler_root, session_options=None):

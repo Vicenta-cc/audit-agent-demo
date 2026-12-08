@@ -282,7 +282,12 @@ class RouteOperationStore:
         if authority_retry:
             from tools.persistent_request_gate import reservation_transaction
         try:
-            with self._lock, (reservation_transaction(sqlite3.connect(self.db_path, timeout=.2), None)
+            # All renewal state is transactional. BEGIN IMMEDIATE serializes
+            # this CAS with other renewals and lifecycle writes, including
+            # other store instances/processes. Do not hold the process lock
+            # across a parent's DB wait: it bypasses the child's .2s wait and
+            # existing retry protocol, potentially closing its RPC channel.
+            with (reservation_transaction(sqlite3.connect(self.db_path, timeout=.2), None)
                              if authority_retry else sqlite3.connect(self.db_path)) as conn:
                 if not authority_retry:
                     conn.execute('BEGIN IMMEDIATE')
@@ -733,29 +738,6 @@ def require_route_renewal(bundle, *, authority_retry=False):
         snapshot.operation_id, recovery_claim=bundle.manual_recovery_claim if interactive_login else snapshot.recovery_claim,
         login_bootstrap=snapshot.login_bootstrap, require_existing=True, require_healthy_exit=interactive_login,
         **_pinned_admission(snapshot), authority_retry=authority_retry)
-
-
-def parent_renew_ticket(bundle, prior):
-    require_route_renewal(bundle)
-    snapshot = bundle.snapshot
-    store = bundle.route_operation_store
-    deadline = time.monotonic()+2
-    while True:
-        current = store.ticket(snapshot.operation_id,owner_id=bundle.owner_id,
-            snapshot_digest=snapshot.snapshot_digest,context_id=snapshot.context_id)
-        _check_bundle_execution(bundle)
-        if current['lease_version'] > prior['lease_version']:
-            return current
-        pipe = getattr(bundle,'child_receipt_pipe',None)
-        child_live = pipe is not None and pipe.process is not None and pipe.process.poll() is None
-        if not child_live:
-            renewed = store.renew(secrets.token_hex(16),route_operation_id=snapshot.operation_id,
-                owner_id=bundle.owner_id,lease_version=prior['lease_version'])
-            _check_bundle_execution(bundle)
-            return renewed
-        if time.monotonic() >= deadline:
-            raise CollectionRouteError('SUPPLEMENT_DEFERRED')
-        time.sleep(.02)
 
 
 def _poll_release_admission(accounts, token):
@@ -1728,6 +1710,7 @@ class _BorrowedChildSession(_AssetLoopSession):
             sys.path.insert(0, path)
         route_contract()
         from tools.bound_proxy import BoundProxySession
+        from .crawler_request_authority import parent_authority_renew_ticket
         self.session = BoundProxySession(self.bundle.snapshot,
             stop_checker=lambda: _check_bundle_execution(self.bundle),
             echo_url=getattr(settings, 'crawler_proxy_echo_url', ''),
@@ -1740,7 +1723,8 @@ class _BorrowedChildSession(_AssetLoopSession):
             ack=self.bundle.route_operation_store.ticket(self.bundle.snapshot.operation_id, owner_id=self.bundle.owner_id,
                 snapshot_digest=self.bundle.snapshot.snapshot_digest,
                 context_id=self.bundle.snapshot.context_id) if self.bundle.snapshot.managed else None,
-            lease_renewer=(lambda prior: parent_renew_ticket(self.bundle,prior)) if self.bundle.snapshot.managed else None)
+            lease_renewer=(lambda prior: parent_authority_renew_ticket(
+                self.bundle, prior, authority_retry=False)) if self.bundle.snapshot.managed else None)
         from tools.trial_limits import from_env
         self.session.trial_limits = from_env(self.bundle.snapshot.scheduler_db_path, env={
             **os.environ, 'MEDIACRAWLER_PROXY_TRIAL_ID': getattr(settings, 'crawler_proxy_trial_id', '')})
