@@ -169,6 +169,13 @@ export function InvestigationCenterArea({
   const [inputText, setText] = useState(initialInputText);
   const inputEdited = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const fileDragDepth = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const attachmentsDisabled = isSendingMessage || isSavingRelevanceScope || session.status === "读取异常";
+  useEffect(() => {
+    fileDragDepth.current = 0;
+    setIsDraggingFiles(false);
+  }, [session.id, attachmentsDisabled, Boolean(onAddFiles)]);
   const sendInFlight = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -334,7 +341,33 @@ export function InvestigationCenterArea({
   };
 
   return (
-    <main className="inv-center-area">
+    <main
+      className={`inv-center-area${isDraggingFiles && !attachmentsDisabled ? " is-dragging-files" : ""}`}
+      onDragEnter={event => {
+        if (!onAddFiles || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        fileDragDepth.current += 1;
+        if (!attachmentsDisabled) setIsDraggingFiles(true);
+      }}
+      onDragOver={event => {
+        if (!onAddFiles || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = attachmentsDisabled ? "none" : "copy";
+      }}
+      onDragLeave={event => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        fileDragDepth.current = Math.max(0, fileDragDepth.current - 1);
+        if (fileDragDepth.current === 0) setIsDraggingFiles(false);
+      }}
+      onDrop={event => {
+        if (!onAddFiles || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        fileDragDepth.current = 0;
+        setIsDraggingFiles(false);
+        if (!attachmentsDisabled) onAddFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
+      {isDraggingFiles && !attachmentsDisabled && <div className="inv-upload-drop-hint" role="status"><span>松开即可添加图片或视频</span></div>}
       {/* Header */}
       <header className="inv-center-header">
         <div className="inv-header-left">
@@ -915,12 +948,12 @@ export function InvestigationCenterArea({
             <button type="button" aria-label={`移除 ${item.file.name}`} disabled={isSendingMessage} onClick={() => onRemoveUpload?.(item.key)}>移除</button>
           </div>)}
         </div>}
-        {onAddFiles && <p className="inv-upload-hint">图片限 50 MiB，视频限 1 GiB；发送后保存到会话，确认任务后开始研判。未发送附件在刷新或离开页面后需重新选择。</p>}
+        {onAddFiles && <p className="inv-upload-hint">可将图片或视频拖到聊天区域，或点击回形针选择文件。图片限 50 MiB，视频限 1 GiB；发送后保存到会话，确认任务后开始研判。未发送附件在刷新或离开页面后需重新选择。</p>}
         {uploadsBlocked && <p className="inv-upload-hint" role="status">请等待附件上传完成；失败的附件请重试或移除。</p>}
         <div className="inv-input-box-container">
           {onAddFiles && <>
-            <input ref={fileInput} type="file" hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,image/jpeg,image/png,image/webp,video/mp4,video/quicktime" aria-label="选择图片或视频" onChange={event => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ""; }} />
-            <button type="button" className="inv-attach-btn" title="添加图片或视频" disabled={isSendingMessage || isSavingRelevanceScope || session.status === "读取异常"} onClick={() => fileInput.current?.click()}><Paperclip size={18} /></button>
+            <input ref={fileInput} type="file" hidden multiple disabled={attachmentsDisabled} accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,image/jpeg,image/png,image/webp,video/mp4,video/quicktime" aria-label="选择图片或视频" onChange={event => { if (!attachmentsDisabled) onAddFiles(Array.from(event.target.files || [])); event.target.value = ""; }} />
+            <button type="button" className="inv-attach-btn" title="添加图片或视频" disabled={attachmentsDisabled} onClick={() => fileInput.current?.click()}><Paperclip size={18} /></button>
           </>}
           <textarea
             ref={inputRef}

@@ -37,6 +37,107 @@ async function setup(page: Page, options: { failUpload?: boolean; failSend?: boo
   await expect(page.getByRole("button", { name: "添加图片或视频" })).toBeVisible();
   return { uploads, turns, release, releaseSend };
 }
+async function draggedFiles(page: Page, files = [image, video]) {
+  return page.evaluateHandle(files => {
+    const transfer = new DataTransfer();
+    for (const file of files) transfer.items.add(new File([new Uint8Array(file.bytes)], file.name, { type: file.mimeType }));
+    return transfer;
+  }, files.map(file => ({ name: file.name, mimeType: file.mimeType, bytes: Array.from(file.buffer) })));
+}
+
+test("dragging a mixed batch over nested input controls adds once and waits for explicit send", async ({ page }) => {
+  const { uploads, turns } = await setup(page);
+  const dataTransfer = await draggedFiles(page);
+  const composer = page.locator(".inv-center-area");
+  await composer.dispatchEvent("dragenter", { dataTransfer });
+  await expect(page.getByText("松开即可添加图片或视频", { exact: true })).toBeVisible();
+  await page.screenshot({ path: "/tmp/upload-chat-drop-active.png" });
+  await page.locator("textarea").dispatchEvent("dragenter", { dataTransfer });
+  await composer.dispatchEvent("dragleave", { dataTransfer });
+  await expect(composer).toHaveClass(/is-dragging-files/);
+  await page.locator("textarea").dispatchEvent("dragover", { dataTransfer });
+  await page.locator(".inv-timeline-inner").dispatchEvent("drop", { dataTransfer });
+  await expect(composer).not.toHaveClass(/is-dragging-files/);
+  await expect(page.getByText("上传完成", { exact: true })).toHaveCount(2);
+  expect(uploads).toHaveLength(2);
+  expect(turns).toHaveLength(0);
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  await expect.poll(() => turns.length).toBe(1);
+  expect(turns[0].attachment_ids).toHaveLength(2);
+  await dataTransfer.dispose();
+});
+
+test("dropped unsupported and oversized files reuse validation without uploading", async ({ page }) => {
+  const { uploads } = await setup(page);
+  const dataTransfer = await page.evaluateHandle(() => {
+    const transfer = new DataTransfer();
+    for (const [name, size] of [["不支持.txt", 5], ["大图片.png", 50 * 1024 * 1024 + 1], ["大视频.mp4", 1024 * 1024 * 1024 + 1]] as const) {
+      const file = new File(["test"], name);
+      Object.defineProperty(file, "size", { value: size });
+      transfer.items.add(file);
+    }
+    return transfer;
+  });
+  await page.locator(".inv-upload-hint").dispatchEvent("drop", { dataTransfer });
+  const pending = page.getByLabel("待发送附件");
+  await expect(pending).toContainText("请选择 JPEG、PNG、WebP 图片或 MP4、MOV 视频");
+  await expect(pending).toContainText("图片不能超过 50 MiB");
+  await expect(pending).toContainText("视频不能超过 1 GiB");
+  expect(uploads).toHaveLength(0);
+  await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeDisabled();
+  await dataTransfer.dispose();
+});
+
+test("leaving the chat area clears the highlight and text drags stay untouched", async ({ page }) => {
+  const { uploads } = await setup(page);
+  const composer = page.locator(".inv-center-area");
+  const dataTransfer = await draggedFiles(page);
+  await composer.dispatchEvent("dragenter", { dataTransfer });
+  await expect(composer).toHaveClass(/is-dragging-files/);
+  await composer.dispatchEvent("dragleave", { dataTransfer });
+  await expect(composer).not.toHaveClass(/is-dragging-files/);
+  const notCancelled = await composer.evaluate(element => {
+    const transfer = new DataTransfer();
+    transfer.setData("text/plain", "保留文字拖拽");
+    return ["dragenter", "dragover", "drop"].map(type => element.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer })));
+  });
+  expect(notCancelled).toEqual([true, true, true]);
+  await expect(composer).not.toHaveClass(/is-dragging-files/);
+  expect(uploads).toHaveLength(0);
+  await dataTransfer.dispose();
+});
+
+test("sidebar does not upload and switching sessions resets drag feedback", async ({ page }) => {
+  const { uploads } = await setup(page);
+  const transfer = await draggedFiles(page);
+  const sidebar = page.getByRole("complementary", { name: "调查会话侧边栏" });
+  await sidebar.dispatchEvent("drop", { dataTransfer: transfer });
+  expect(uploads).toHaveLength(0);
+  const chat = page.locator(".inv-center-area");
+  await chat.dispatchEvent("dragenter", { dataTransfer: transfer });
+  await expect(chat).toHaveClass(/is-dragging-files/);
+  await sidebar.getByText("会话B", { exact: true }).click();
+  await expect(chat).not.toHaveClass(/is-dragging-files/);
+  await transfer.dispose();
+});
+
+test("sending blocks file drops and prevents browser default handling", async ({ page }) => {
+  const { uploads, turns, releaseSend } = await setup(page, { holdSends: true });
+  await page.locator("textarea").fill("处理中");
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  await expect.poll(() => turns.length).toBe(1);
+  const dataTransfer = await draggedFiles(page);
+  const composer = page.locator(".inv-center-area");
+  await composer.dispatchEvent("dragenter", { dataTransfer });
+  await expect(composer).not.toHaveClass(/is-dragging-files/);
+  const cancelled = await composer.evaluate((element, transfer) => !element.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer })), dataTransfer);
+  expect(cancelled).toBe(true);
+  await expect(page.getByLabel("待发送附件")).toHaveCount(0);
+  expect(uploads).toHaveLength(0);
+  releaseSend.forEach(resolve => resolve());
+  await dataTransfer.dispose();
+});
+
 for (const content of ["", "分析图片与视频"]) test(`mixed batch sends only with explicit send: ${content || "attachment-only"}`, async ({ page }) => {
   const { uploads, turns } = await setup(page);
   await page.getByLabel("选择图片或视频").setInputFiles([image, video]);
