@@ -24,8 +24,8 @@ def default_task_parameters() -> InvestigationTaskParameters:
     )
 
 
-# 本地 23339 实验暂调为每词最多 10 条；实验结束恢复 1。博主主页仍使用单任务总上限。
-PICKS_PER_SEARCH_TERM = 10
+# 每个搜索词只选 1 条进精审；博主主页仍使用单任务总采集上限。
+PICKS_PER_SEARCH_TERM = 1
 
 
 def effective_parameters(requested):
