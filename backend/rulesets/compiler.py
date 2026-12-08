@@ -504,7 +504,8 @@ def _comment_media_config(payload, rule_ids):
                     provider_base_url=settings.dashscope_base_url),
                 prompt=prompt, rule_ids=list(rule_ids), max_tokens=3000, max_prompt_chars=12000,
                 max_requests=2, max_seconds=90,
-                download_max_bytes=8388608, download_seconds=30, download_attempts=2,
+                # One attachment shares this deadline across all download attempts.
+                download_max_bytes=8388608, download_seconds=45, download_attempts=3,
                 post_max_resources=100, task_max_resources=600, task_max_bytes=536870912,
                 decode_budget=dict(max_bytes=20971520, max_pixels=16000000, max_total_pixels=256000000,
                                    max_frames=500, max_seconds=15, max_output_bytes=8388608))

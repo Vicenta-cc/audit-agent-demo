@@ -95,6 +95,8 @@ def test_frozen_compilation_keeps_model_and_comment_rule_scope(monkeypatch):
     from backend.audit_agent.comment_media import REVISION
     assert config['decode_revision']==REVISION
     assert config['max_requests']==2
+    assert config['download_attempts']==3
+    assert config['download_seconds']==45
     assert config['decode_budget']['max_frames']>9
 
 

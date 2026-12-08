@@ -7,6 +7,63 @@ BINDING=dict(job_id='task',platform='dy',content_key='post')
 COMMENTS=[dict(comment_id='c',content='',pictures=['https://example.test/a'])]
 
 
+def compiled_download_config():
+    from backend.rulesets.compiler import _comment_media_config
+    return _comment_media_config({'ruleset': {'domain': 'test', 'audit_goal': 'test'},
+        'categories': [], 'rules': []}, [])
+
+
+def test_compiled_policy_succeeds_on_third_attempt_and_replays_locally(tmp_path):
+    calls=[]
+    def download(url,target,**budget):
+        calls.append(url)
+        if len(calls)<3:
+            return DownloadResult(None,'HTTP 503',503,0)
+        target.write_bytes(b'ok')
+        return DownloadResult(target)
+    config=compiled_download_config()
+    result=prepare(tmp_path,BINDING,COMMENTS,config,owner_id='owner',download=download,fence=lambda:None,route_available=True)
+    assert len(calls)==3
+    assert result['resources'][0]['status']=='completed'
+    assert len(result['resources'][0]['attempts'])==3
+    replay=prepare(tmp_path,BINDING,COMMENTS,config,owner_id='owner',download=download,fence=lambda:None,route_available=True)
+    assert len(calls)==3
+    assert replay['resources'][0]['sha256']==result['resources'][0]['sha256']
+
+
+def test_compiled_policy_skips_after_three_failures_and_continues(tmp_path):
+    calls=[]
+    comments=[dict(comment_id='c',pictures=['https://example.test/a','https://example.test/b'])]
+    def download(url,target,**budget):
+        calls.append(url)
+        if url.endswith('/a'):
+            return DownloadResult(None,'HTTP 503',503,0)
+        target.write_bytes(b'ok')
+        return DownloadResult(target)
+    result=prepare(tmp_path,BINDING,comments,compiled_download_config(),owner_id='owner',download=download,fence=lambda:None,route_available=True)
+    assert calls==['https://example.test/a']*3+['https://example.test/b']
+    failed,completed=result['resources']
+    assert failed['status']=='failed'
+    assert failed['error']=='HTTP 503'
+    assert len(failed['attempts'])==3
+    assert completed['status']=='completed'
+
+
+def test_compiled_policy_shares_45_second_deadline_across_attempts(tmp_path,monkeypatch):
+    from backend.audit_agent import comment_media_delivery as delivery
+    clock=[100.0];deadlines=[]
+    monkeypatch.setattr(delivery.time,'time',lambda:clock[0])
+    monkeypatch.setattr(delivery.time,'monotonic',lambda:clock[0])
+    def download(url,target,**budget):
+        deadlines.append(budget['deadline'])
+        clock[0]+=23
+        return DownloadResult(None,'HTTP 503',503,0)
+    result=prepare(tmp_path,BINDING,COMMENTS,compiled_download_config(),owner_id='owner',download=download,fence=lambda:None,route_available=True)
+    assert deadlines==[145.0,145.0]
+    assert result['resources'][0]['status']=='budget_deferred'
+    assert result['resources'][0]['error']=='download_deadline'
+
+
 def test_retry_receipt_and_local_replay(tmp_path):
     calls=[]
     def download(url,target,**budget):
