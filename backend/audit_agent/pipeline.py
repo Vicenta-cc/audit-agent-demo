@@ -61,6 +61,9 @@ from .video_processor import DemoAudioProcessor, DemoFrameExtractor
 
 
 
+UPLOAD_VIDEO_REVIEW_MODEL = "qwen3.8-max"
+
+
 class _TriagePreparationStopped(Exception):
     """User control stopped collection before a selected item was delivered."""
 
@@ -4775,7 +4778,10 @@ class AuditPipeline:
                     gap["stage"] in {"video_segment_audit", "ocr_extraction"} for gap in audit_gaps
                 ):
                     completed_modalities.append("vision")
-                vision_models.append(str(settings.qwen_contact_sheet_model or ""))
+                vision_models.extend(
+                    str(item.get("review_model") or settings.qwen_contact_sheet_model or "")
+                    for item in video_results
+                )
                 if any(
                     str((item.get("transcript") or {}).get("completion_status") or "")
                     in {"completed", "no_speech"}
@@ -4807,7 +4813,8 @@ class AuditPipeline:
             )
         if subject.local_video_paths or subject.video_urls:
             required_models["QWEN_CONTACT_SHEET_MODEL"] = (
-                settings.qwen_contact_sheet_model
+                UPLOAD_VIDEO_REVIEW_MODEL if subject.platform == "local"
+                else settings.qwen_contact_sheet_model
             )
         if not required_models:
             return
@@ -9975,6 +9982,12 @@ class AuditPipeline:
 
     def _analyze_videos(self, subject: AuditSubject, video_dir: Path) -> list[dict]:
         results = []
+        # Platform videos may already be downloaded; only uploads use this profile.
+        video_limits = (
+            {"max_frames": 64, "ocr_max_frames": 32, "sheet_frames": 16,
+             "review_model": UPLOAD_VIDEO_REVIEW_MODEL, "review_image_max_side": 1440}
+            if subject.platform == "local" else {}
+        )
         local_videos = [Path(path) for path in subject.local_video_paths if Path(path).exists()]
         for idx, local in enumerate(local_videos[:1]):
             job_store.log(self.job_id, f"笔记 {subject.note_id}：使用本地视频 {local}")
@@ -9986,6 +9999,7 @@ class AuditPipeline:
                 source="local",
                 title=subject.title,
                 desc=subject.desc,
+                **video_limits,
             ))
 
         if results:
@@ -10025,6 +10039,7 @@ class AuditPipeline:
                 source="download",
                 title=subject.title,
                 desc=subject.desc,
+                **video_limits,
             ))
         return results
 
@@ -10037,7 +10052,16 @@ class AuditPipeline:
         source: str,
         title: str = "",
         desc: str = "",
+        *,
+        max_frames: int | None = None,
+        ocr_max_frames: int | None = None,
+        sheet_frames: int | None = None,
+        review_model: str | None = None,
+        review_image_max_side: int | None = None,
     ) -> dict:
+        review_model = review_model or settings.qwen_contact_sheet_model
+        max_frames = settings.video_review_max_frames if max_frames is None else max_frames
+        ocr_max_frames = settings.video_ocr_max_frames if ocr_max_frames is None else ocr_max_frames
         authoritative_m3 = bool(getattr(self, "authoritative_m3", False))
         started_at = perf_counter()
         video_label = f"视频 {index + 1}"
@@ -10052,7 +10076,7 @@ class AuditPipeline:
             "metrics": {
                 "enabled": settings.ocr_enabled,
                 "mode": "timeline_frame",
-                "max_frames": settings.video_ocr_max_frames,
+                "max_frames": ocr_max_frames,
                 "ocr_calls": 0,
                 "translation_calls": 0,
                 "errors": 0,
@@ -10163,17 +10187,19 @@ class AuditPipeline:
         try:
             job_store.log(
                 self.job_id,
-                f"{video_label}：开始抽取 timeline frames，最多 {settings.video_review_max_frames} 帧，"
+                f"{video_label}：开始抽取 timeline frames，最多 {max_frames} 帧，"
                 f"scene={settings.video_scene_threshold}，fps-floor={settings.video_fps_floor_seconds}s",
             )
             frame_infos = self.frames.extract_timeline_frames(
                 video_path=video_path,
                 output_dir=video_dir / f"frames_{index:02d}",
-                max_frames=settings.video_review_max_frames,
+                max_frames=max_frames,
             )
             job_store.log(self.job_id, f"{video_label}：timeline frames 抽取完成，共 {len(frame_infos)} 帧")
             ocr_started = perf_counter()
-            frame_ocr_results = self._scan_timeline_ocr_batch(index, video_label, frame_infos)
+            frame_ocr_results = self._scan_timeline_ocr_batch(
+                index, video_label, frame_infos, max_frames=ocr_max_frames,
+            )
             for frame_idx, frame in enumerate(frame_infos, start=1):
                 frame_ts = float(frame.get("timestamp") or 0.0)
                 frame_ocr = frame_ocr_results.get(frame_idx) or {}
@@ -10210,16 +10236,11 @@ class AuditPipeline:
             )
 
             _, _, duration = self.frames.video_meta(video_path)
-            sheet_size = max(1, settings.video_review_sheet_frames)
-            chunks = [timeline_frames[:sheet_size]]
-            if len(timeline_frames) > sheet_size:
-                chunks.append(timeline_frames[sheet_size : settings.video_review_max_frames])
-            chunks = [chunk for chunk in chunks if chunk]
-            boundary_ts = (
-                float(timeline_frames[sheet_size - 1].get("timestamp") or 0.0)
-                if len(timeline_frames) > sheet_size
-                else duration
-            )
+            sheet_size = max(1, settings.video_review_sheet_frames if sheet_frames is None else sheet_frames)
+            chunks = [
+                timeline_frames[start:start + sheet_size]
+                for start in range(0, len(timeline_frames), sheet_size)
+            ]
             duration = max(duration, max((float(frame.get("timestamp") or 0.0) for frame in timeline_frames), default=0.0))
             review_jobs: list[dict] = []
             review_sheets_created: list[dict] = []
@@ -10229,11 +10250,16 @@ class AuditPipeline:
                 segment_id = f"video:{index + 1}/segment:{segment_idx}"
                 sheet_path = video_dir / f"review_sheets_{index:02d}" / f"segment_{segment_idx:02d}.jpg"
                 self.frames.create_contact_sheet(chunk, sheet_path, columns=4, rows=4)
-                main_start = 0.0 if segment_idx == 1 else boundary_ts
-                main_end = boundary_ts if segment_idx == 1 and len(chunks) > 1 else duration
+                has_next_segment = segment_idx < len(chunks)
+                main_start = (
+                    float(chunks[segment_idx - 2][-1].get("timestamp") or 0.0)
+                    if segment_idx > 1 else 0.0
+                )
+                main_end = float(chunk[-1].get("timestamp") or 0.0) if has_next_segment else duration
+                boundary_ts = main_end if has_next_segment else main_start
                 overlap = max(0.0, settings.video_review_asr_overlap_seconds)
                 asr_start = max(0.0, main_start - (overlap if segment_idx > 1 else 0.0))
-                asr_end = min(duration, main_end + (overlap if segment_idx == 1 and len(chunks) > 1 else 0.0))
+                asr_end = min(duration, main_end + (overlap if has_next_segment else 0.0))
                 ocr_chunks = self._build_ocr_context_chunks(chunk, segment_id)
                 asr_chunks = self._build_asr_context_chunks(transcript, asr_start, asr_end, segment_id)
                 sheet = {
@@ -10267,6 +10293,8 @@ class AuditPipeline:
                         "prompt": prompt,
                         "frames": chunk,
                         "library_policy": library_policy,
+                        "review_model": review_model,
+                        "review_image_max_side": review_image_max_side,
                     })
 
             workers = max(1, min(settings.video_review_concurrency, len(review_jobs) or 1))
@@ -10385,6 +10413,10 @@ class AuditPipeline:
             "transcript": transcript,
             "ocr_track": ocr_track,
             "ocr_metrics": ocr_track.get("metrics") or {},
+            "review_model": review_model,
+            "review_image_max_side": (
+                settings.vl_image_max_side if review_image_max_side is None else review_image_max_side
+            ),
             "timeline_frames": timeline_frames,
             "review_sheets": moment_sheets,
             "segment_reviews": moments,
@@ -10412,10 +10444,13 @@ class AuditPipeline:
             result["errors"] = errors
         return result
 
-    def _scan_timeline_ocr_batch(self, video_index: int, video_label: str, frame_infos: list[dict]) -> dict[int, dict]:
+    def _scan_timeline_ocr_batch(
+        self, video_index: int, video_label: str, frame_infos: list[dict], *, max_frames: int | None = None,
+    ) -> dict[int, dict]:
         if not frame_infos:
             return {}
-        ocr_frames = self._select_timeline_ocr_frames(frame_infos, settings.video_ocr_max_frames)
+        max_frames = settings.video_ocr_max_frames if max_frames is None else max_frames
+        ocr_frames = self._select_timeline_ocr_frames(frame_infos, max_frames)
         if len(ocr_frames) < len(frame_infos):
             job_store.log(
                 self.job_id,
@@ -10766,6 +10801,11 @@ class AuditPipeline:
     def _audit_review_sheet(self, job: dict, *, authoritative_m3: bool) -> dict:
         """Select short rule codes, restore stable IDs, and correct at most once."""
         sheet = job["sheet"]
+        review_model = job.get("review_model") or settings.qwen_contact_sheet_model
+        image_options = (
+            {"image_max_side": job["review_image_max_side"]}
+            if job.get("review_image_max_side") is not None else {}
+        )
         is_v2 = self._is_ruleset_v2()
         mapping = self._video_rule_code_mapping() if is_v2 else {}
         base_prompt = job["prompt"]
@@ -10799,7 +10839,8 @@ class AuditPipeline:
                 "protocol": "video-rule-codes-v1", "attempt": attempt,
                 "segment_id": sheet.get("segment_id"), "rule_code_mapping": mapping,
                 "request_prompt": prompt, "sheet": sheet, "frames": job["frames"],
-                "model": settings.qwen_contact_sheet_model, "max_tokens": settings.fusion_max_tokens,
+                "model": review_model, "max_tokens": settings.fusion_max_tokens,
+                "image_max_side": image_options.get("image_max_side", settings.vl_image_max_side),
                 "allowed_ids": allowed, "status": "requesting",
             }
             trace_path = settings.outputs_dir / self.job_id / "video_review_requests" / f"{trace_id}-{attempt}.json"
@@ -10809,7 +10850,8 @@ class AuditPipeline:
                 raw = self.qwen.analyze_image(
                     job["sheet_path"], prompt,
                     max_tokens=settings.fusion_max_tokens,
-                    model=settings.qwen_contact_sheet_model,
+                    model=review_model,
+                    **image_options,
                 )
                 trace.update(parsed_response=raw, raw_provider_response=self._image_raw_response(),
                              status="response_received")

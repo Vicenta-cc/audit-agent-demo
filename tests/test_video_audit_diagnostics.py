@@ -179,3 +179,27 @@ def test_failure_diagnostics_propagate_through_video_wrapper(setup, tmp_path):
     assert record["diagnostic_paths"] == paths
     assert record["cause_types"] == ["AuditProviderCallError", "TypeError"]
     assert record["error_code"] == "post_audit_failed"
+
+
+@pytest.mark.parametrize("upload", [False, True])
+def test_review_profile_reaches_provider_and_contract_retry(setup, tmp_path, monkeypatch, upload):
+    p, job = setup
+    monkeypatch.setattr(module.settings, "qwen_contact_sheet_model", "platform-vision")
+    monkeypatch.setattr(module.settings, "vl_image_max_side", 1024)
+    if upload:
+        job.update(review_model=module.UPLOAD_VIDEO_REVIEW_MODEL, review_image_max_side=1440)
+    invalid = valid()
+    invalid["segment_level"] = []
+    p.qwen.analyze_image.side_effect = [invalid, valid()]
+    p._audit_review_sheet(job, authoritative_m3=True)
+    assert p.qwen.analyze_image.call_count == 2
+    for call in p.qwen.analyze_image.call_args_list:
+        assert call.kwargs["model"] == ("qwen3.8-max" if upload else "platform-vision")
+        if upload:
+            assert call.kwargs["image_max_side"] == 1440
+        else:
+            assert "image_max_side" not in call.kwargs
+    for path in tmp_path.glob("video-diagnostics/video_review_requests/*.json"):
+        trace = json.loads(path.read_text())
+        assert trace["model"] == ("qwen3.8-max" if upload else "platform-vision")
+        assert trace["image_max_side"] == (1440 if upload else 1024)

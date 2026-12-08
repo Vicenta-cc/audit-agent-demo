@@ -1241,9 +1241,11 @@ def test_non_authoritative_pipeline_preserves_raw_response_compatibility(
     ("decision", "risk_level"),
     [("pass", "none"), ("reject", "high")],
 )
+@pytest.mark.parametrize("platform", ["xhs", "local"])
 def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    platform: str,
     audio_kind: str,
     expected_status: str,
     expected_modality: str,
@@ -1263,6 +1265,16 @@ def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
         else ExplicitAudioTestDouble(None, extract_status="no_audio_track")
     )
     qwen = ExplicitQwenTestDouble()
+    original_analyze = qwen.analyze_image
+    actual_models = []
+    def analyze_video(*args, **kwargs):
+        actual_models.append(kwargs["model"])
+        if kwargs["model"] == pipeline_module.UPLOAD_VIDEO_REVIEW_MODEL:
+            kwargs["model"] = "test-only-video-model"
+        return original_analyze(*args, **kwargs)
+    qwen.analyze_image = analyze_video
+    subject = _subject(video=video)
+    subject.platform = platform
     monkeypatch.setattr(pipeline_module.settings, "use_remote_asr", False)
     monkeypatch.setattr(pipeline_module.settings, "asr_engine", "dolphin")
     monkeypatch.setattr(pipeline_module.settings, "dolphin_model", "test-model")
@@ -1270,7 +1282,7 @@ def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
     job, stats, result_page = _run_authoritative_pipeline(
         tmp_path,
         monkeypatch,
-        subject=_subject(video=video),
+        subject=subject,
         audio=audio,
         qwen=qwen,
         fusion_result=_fusion_result(decision=decision, risk_level=risk_level),
@@ -1286,9 +1298,9 @@ def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
     assert result["video_results"][0]["transcript"]["completion_status"] == expected_status
     assert "vision" in result["model_provenance"]["completed_modalities"]
     assert expected_modality in result["model_provenance"]["completed_modalities"]
-    assert result["model_provenance"]["vision_models"] == [
-        "test-only-video-model"
-    ]
+    expected_model = "qwen3.8-max" if platform == "local" else "test-only-video-model"
+    assert actual_models == [expected_model]
+    assert result["model_provenance"]["vision_models"] == [expected_model]
 
 
 def test_only_deterministic_ffmpeg_markers_prove_no_audio_track() -> None:
