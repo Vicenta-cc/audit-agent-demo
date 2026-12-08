@@ -197,7 +197,7 @@ export function TaskOutputDetailPage() {
   const translatedText = useMemo(() => (detail ? buildTranslatedText(detail.audit_result) : ""), [detail]);
   const transcript = useMemo(() => (detail ? buildTranscript(detail.audit_result) : { source: "", translation: "" }), [detail]);
   const ocrText = useMemo(() => buildOcrText(detail?.audit_result || {}), [detail]);
-  const comments = useMemo(() => (detail ? normalizeComments(detail.audit_result.comments || []) : []), [detail]);
+  const comments = useMemo(() => (detail ? normalizeComments(detail.audit_result.comments || [], String(detail.audit_result.job_id || "")) : []), [detail]);
   const visibleComments = comments.slice(0, INITIAL_COMMENT_RENDER_COUNT);
   const currentMedia = mediaItems.length ? mediaItems[Math.min(mediaIndex, mediaItems.length - 1)] : null;
 
@@ -1004,6 +1004,17 @@ function EvidenceDetail({
             <div><dt>评论ID</dt><dd>{commentId}</dd></div>
             <div><dt>评论原文</dt><dd>{content}</dd></div>
             {evidence.translation_zh ? <div><dt>中文译文</dt><dd>{evidence.translation_zh}</dd></div> : null}
+            {comment && comment.pictures.length > 0 ? (
+              <div>
+                <dt>评论图片</dt>
+                <dd>
+                  <div className="detail-comment-pictures">
+                    {comment.pictures.map((url, pictureIndex) => <CommentPicture key={url} url={url} index={pictureIndex} />)}
+                  </div>
+                  {comment.raw.coverage_summary?.description ? <p>{comment.raw.coverage_summary.description}</p> : null}
+                </dd>
+              </div>
+            ) : null}
           </>
         ) : null}
         {type === "text" || type === "vision" ? <div><dt>{type === "vision" ? "画面描述" : "原文"}</dt><dd>{content}</dd></div> : null}
@@ -1207,17 +1218,33 @@ function buildTranscript(result: AuditResult): DetailTranscript {
   };
 }
 
-function commentPictures(value: AuditComment["pictures"]): string[] {
+function commentPictures(value: AuditComment["pictures"], mediaAudits: AuditComment["media_audits"], jobId: string): string[] {
   // The crawler stores comma-delimited URLs. A comma inside a signed URL is significant.
-  const candidates = typeof value === "string" ? value.split(/,\s*(?=https?:\/\/)/i) : value;
+  let candidates: unknown = value;
+  if (typeof value === "string") {
+    try {
+      candidates = JSON.parse(value);
+    } catch {
+      candidates = value.split(/,\s*(?=https?:\/\/)/i);
+    }
+  }
   if (!Array.isArray(candidates)) return [];
   const urls = new Set<string>();
-  for (const candidate of candidates) {
+  // Execution records one receipt per source attachment, including failures.
+  // Pair before filtering/deduplication; an incomplete list cannot establish that mapping.
+  const alignedMedia = mediaAudits?.length === candidates.length ? mediaAudits : [];
+  for (const [index, candidate] of candidates.entries()) {
     if (typeof candidate !== "string") continue;
     const url = candidate.trim();
     try {
       const parsed = new URL(url);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") urls.add(parsed.href);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        const media = alignedMedia[index];
+        const preview = media?.source_format === "HEIC" && media.coverage === "primary_image" && media.asset_rel
+          && (jobId || media.asset_rel.startsWith("/api/"))
+          ? resolveMediaUrl(jobId, media.asset_rel) : "";
+        urls.add(preview || parsed.href);
+      }
     } catch {
       continue;
     }
@@ -1233,12 +1260,12 @@ function confirmedFindings(comment: AuditComment) {
       && ["low", "medium", "high"].includes(f.risk_level)) : [];
 }
 
-export function normalizeComments(comments: AuditComment[]): DetailComment[] {
+export function normalizeComments(comments: AuditComment[], jobId = ""): DetailComment[] {
   return comments
     .flatMap((comment, index) => {
       const content = firstText(comment.content, comment.text, comment.source_text);
       const translation = firstText(comment.translation_zh);
-      const pictures = commentPictures(comment.pictures);
+      const pictures = commentPictures(comment.pictures, comment.media_contract_version === "comment-media-v1" ? comment.media_audits : [], jobId);
       if (!content && !translation && pictures.length === 0) return [];
       const auditStatus = !content && pictures.length > 0 && comment.audit_source === "local_empty"
         ? "image_unreviewed"
@@ -1271,12 +1298,14 @@ export function normalizeComments(comments: AuditComment[]): DetailComment[] {
 }
 
 function resolveEvidenceComment(evidence: AuditEvidenceGroupItem, comments: DetailComment[]): DetailComment | null {
-  const evidenceId = firstText(evidence.comment_id, evidence.id?.replace(/^comment:/, ""));
-  const exactMatch = evidenceId ? comments.find((comment) => comment.id === evidenceId) : undefined;
+  const commentId = firstText(evidence.comment_id, evidence.id?.startsWith("comment:") ? evidence.id.slice(8).split("/finding:")[0] : "");
+  if (commentId) return comments.find((comment) => comment.id === commentId) || null;
+  const exactMatch = comments.find((comment) => comment.id === evidence.id);
   if (exactMatch) return exactMatch;
 
   const content = firstText(evidence.content, evidence.text);
-  return (content && comments.find((comment) => comment.content === content)) || null;
+  const matches = content ? comments.filter((comment) => comment.content === content) : [];
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function buildCommentRelationContext(result: AuditResult, comment: DetailComment) {

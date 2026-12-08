@@ -86,7 +86,7 @@ export interface AuditComment {
   media_contract_version?: string;
   coverage_summary?: { sampled_media?: number; failed_media?: number; description?: string };
   findings?: Array<{ audit_status?: string; comment_id?: string; evidence_id: string; risk_level: string; rule_id: string; reason?: string; visual_quote?: string; frame_ids?: string[] }>;
-  media_audits?: Array<{ resource_id: string; audit_status: string; error?: string; reason?: string; coverage?: string }>;
+  media_audits?: Array<{ resource_id: string; audit_status: string; error?: string; reason?: string; coverage?: string; source_format?: string; asset_rel?: string }>;
 
   comment_id?: string;
   id?: string | number;

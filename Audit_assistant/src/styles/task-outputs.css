@@ -1931,7 +1931,7 @@
   margin: 0;
 }
 
-.detail-evidence-item dl div {
+.detail-evidence-item dl > div {
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
   gap: 12px;
@@ -2222,6 +2222,14 @@
   height: 64px;
   border-radius: 6px;
   object-fit: cover;
+}
+
+.detail-evidence-item .detail-comment-pictures img {
+  width: 160px;
+  height: 160px;
+  max-width: 100%;
+  object-fit: contain;
+  background: #f8fafc;
 }
 
 .detail-comment-picture-unavailable {
@@ -2637,7 +2645,7 @@
     display: block;
   }
 
-  .detail-evidence-item dl div {
+  .detail-evidence-item dl > div {
     grid-template-columns: 1fr;
     gap: 4px;
   }

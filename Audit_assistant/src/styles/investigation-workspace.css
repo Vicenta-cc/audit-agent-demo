@@ -2248,7 +2248,6 @@
 
 /* Upload drafts share the existing actions and rules, with a compact material summary. */
 .task-suggestion-card.is-upload {
-  max-width: 820px;
   border-radius: var(--radius-large);
   background: var(--color-surface);
 }
@@ -10318,7 +10317,6 @@
 
 /* Upload confirmation shares the material summary and uses full-width sections. */
 .task-final-confirm-card.is-upload {
-  max-width: 820px;
   border-radius: var(--radius-large);
 }
 .task-final-confirm-card.is-upload .task-final-heading {
