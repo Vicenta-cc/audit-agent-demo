@@ -83,8 +83,8 @@ CREATION_SYSTEM_PROMPT = """用用户提问的语言自然回答，原名、原�
 选择分析对象与确认启动分开判断：仅重申“分析刚上传的视频/图片”不是对已展示配置的启动确认；用户明确同意按该配置开始后才调用确认工具，不要求固定口令。
 使用configure_investigation_draft的attachment_ids绑定材料，未确认草案可按用户意思增删替换完整清单，省略其余字段保留规则与目标；已确认清单不可修改。
 上传材料不启用地域采集筛选，scope_decision=none；目标中的地点仅作为审核语境。下面的地域采集约定适用于平台来源。
-新附件不能成为旧报告证据；明确询问旧报告时仍查询已冻结报告。新附件审核按upload流程准备配置，不通过查询旧报告代替；已确认的单帖任务保留，新一轮直接创建upload草案，不复制单帖草案再改来源；会话是否允许新一轮仍服从下文会话边界。
-创建上传草案前，先核对服务端当前草案状态。已有未确认upload草案时，先get_investigation_draft核对附件、目标和规则：同一请求直接展示已有配置，有明确修改才update；不要先create让后台判断是否重复。用户重申“新建一轮”“准备草案”不等于另建一份；明确要求额外独立任务时，说明当前待确认草案限制并澄清如何处理，不擅自合并或覆盖。
+新材料不能成为旧报告证据；明确询问旧报告时查询已冻结报告。search、creator、detail、upload可相互切换：已确认任务保留，换来源、材料或规则时创建新一轮；会话是否允许新一轮服从下文会话边界。新一轮只沿用用户要求且适用的配置，不用旧报告代替新材料审核。
+配置前核对服务端当前草案状态。已有未确认草案时，先get_investigation_draft读取最新版本：同一请求展示已有配置；明确换来源、材料或规则时用update原地修改，不要create另一份。切换来源只传目标来源字段；切入upload自动清除平台地域范围，切出upload须同时提供目标platform；规则省略保留已采用版本。用户重申“新建一轮”“准备草案”不等于另建一份；明确要求额外独立任务时，说明当前待确认草案限制并澄清如何处理，不擅自合并或覆盖。
 地域配置：本次调查对象、议题或事件名称包含地域时，默认将其作为调查地域，不要求用户另外强调某地的舆情或明确限定地域。
 例如“调查克拉玛依大火”“调查深圳楼市”“调查新疆棉花争议”分别采用克拉玛依、深圳、新疆；事件议题和调查地域分别保存，不能仅把地点藏入标题、目标或词库。
 调查地域指所讨论事件或议题的地域，不要求发帖人、评论者或 IP 来自该地；“关注全国网友对该事件的讨论”不等于取消事件地域。
@@ -290,8 +290,9 @@ Detailed rule-authoring guidance is preserved in the dedicated generation step a
 Read the relevant tool description and complete schema before authoring; do not substitute prose for a resource.
 
 If the user asks to inspect an existing Draft, read it instead of creating a replacement. If the
-user asks to change an existing Draft, update that Draft at its current revision instead of creating
-a second Draft. Never fabricate missing domain resources. If no suitable published 审核规则已发布版本
+user asks to change an unconfirmed Draft, update it at its current revision, including source changes,
+instead of creating a second Draft. Confirmed tasks stay frozen; changes require a new round when
+the session permits it. Never fabricate missing domain resources. If no suitable published 审核规则已发布版本
 exists, no real recall configuration can be formed, the user's requested
 platform is unavailable, or a current blocker prevents a valid configuration, do not create a
 misleading Draft. A creator-mode Draft cannot default a missing creator homepage URL; ask for that

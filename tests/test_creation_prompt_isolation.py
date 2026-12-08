@@ -295,6 +295,8 @@ READABILITY_CHANGED_RANGES["RESOURCE_PROMPT"] += [
 # a4997d3 (4 failures / 6 passes). Preserve the immutable fixture and account
 # for each changed line with an asserted replacement behavior, not a blanket waiver.
 CONFIGURATION_CONTRACT_CHANGED_LINES = {
+    210: ('2026-12-08: source changes edit only unconfirmed drafts; confirmed tasks remain immutable.', 'user asks to change an unconfirmed Draft, update it at its current revision, including source changes,'),
+    211: ('2026-12-08: preserve no-second-draft and no-fabricated-resource guards while making confirmed-task round handling explicit.', 'instead of creating a second Draft. Confirmed tasks stay frozen; changes require a new round when\nthe session permits it. Never fabricate missing domain resources. If no suitable published 审核规则已发布版本'),
     54: ('2026-12-02: recall lexicon applies only to search, not creator/detail.', 'matching published 审核规则已发布版本 directly as the Judgement resource and, for a search investigation, independently select a'),
     77: ('2026-12-08: include the supported upload mode alongside the three platform modes; creator homepage validation remains unchanged.', 'There are four draft modes: search (keywords/topics/lexicons/geography), creator (a creator homepage),'),
     38: ('Unified configuration entry point replaces legacy create name; read-only final replies still need no canonical JSON.', 'configure_investigation_draft. A final assistant answer does not need canonical decision JSON.'),

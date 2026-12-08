@@ -62,8 +62,12 @@ def test_edit_order_remove_preserves_rules_and_objective_and_title_without_sessi
     assert updated.title == '新标题' and len(updated.configuration.investigation.upload_manifest.assets) == 1
     config['platform'] = 'xhs'
     config['investigation'] = {'mode': 'search', 'recall_plan': {'strategy': 'temporary_terms', 'terms': ['风险'], 'source_lexicon_ids': []}}
-    with pytest.raises(ConfigurationValidationError):
-        app.update_draft(UpdateDraftCommand(draft_id=draft.id, expected_revision=4, configuration=config), principal=P)
+    switched = app.update_draft(UpdateDraftCommand(draft_id=draft.id, expected_revision=4,
+        configuration=config), principal=P)
+    assert switched.current_revision == 5
+    assert switched.configuration.investigation.mode == 'search'
+    assert switched.configuration.judgement == updated.configuration.judgement
+    assert 'upload_manifest' not in switched.configuration.investigation.model_dump()
 
 
 def test_confirmation_freezes_and_replay_does_not_revalidate_mutated_file(creation_stack):

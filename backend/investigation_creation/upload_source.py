@@ -45,8 +45,8 @@ def validate_records(connection, value, *, principal, root, verify_content=False
 
 def validate_transition(configuration, previous=None):
     current, prior = manifest(configuration), manifest(previous)
-    if previous is not None and (current is None) != (prior is None):
-        invalid('上传与平台采集需要分别创建调查。')
+    # Editable drafts may replace their source. The mutation boundary protects
+    # confirmed drafts; attachment ownership and session checks still apply.
     if current is not None and prior is not None and current.session_id != prior.session_id:
         invalid('不能改变上传素材所属会话。')
     return current

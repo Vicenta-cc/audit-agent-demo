@@ -405,6 +405,13 @@ class InvestigationCreationService:
         """Only the conversation tool may create provenance; omitted API fields preserve it."""
         if not isinstance(configuration, InvestigationDraftConfiguration):
             return configuration
+        if configuration.investigation.mode == 'upload':
+            if scope_change is not None:
+                raise ConfigurationValidationError('上传素材不支持地域采集筛选。',
+                    code='UPLOAD_SOURCE_INVALID', details={'mutation_applied': False})
+            # Source replacement drops platform-only scope rather than restoring
+            # it from the previous draft. Upload contracts reject supplied scope.
+            return configuration
         body = configuration.model_dump(mode='json')
         for key in ('relevance_scope', 'relevance_scope_state'):
             old = getattr(previous, key, None)
