@@ -92,6 +92,20 @@ def blocked_review_fields(result: dict) -> dict:
             detail = _comment_media_failures(result, gap)
         elif code == "fusion_contract_invalid" and stage == "fusion_audit" and _has_fusion_diagnostics(result, gap):
             detail = [{"stage": BLOCKED_STAGE_LABELS[stage], "reason": "综合研判输出校验失败，未形成有效融合结论"}]
+        elif stage == "asr_transcription" and code in {"asr_request_timeout", "asr_connection_failed"}:
+            # Match the gap to its persisted video result. A bare unknown/partial
+            # flag must never turn an unexplained failure into a publishable report.
+            videos = [video for video in result.get("video_results") or []
+                      if isinstance(video, dict) and type(video.get("index")) is int
+                      and video["index"] >= 0 and gap.get("source") == f"video:{video['index'] + 1}"]
+            transcript = videos[0].get("transcript") if len(videos) == 1 else None
+            if not (isinstance(transcript, dict) and transcript.get("completion_status") == "unreviewed"
+                    and transcript.get("error_code") == code and transcript.get("text") == ""
+                    and transcript.get("segments") == []):
+                continue
+            reason = "语音转写请求超时" if code == "asr_request_timeout" else "语音转写连接失败"
+            detail = [{"stage": BLOCKED_STAGE_LABELS[stage], "source": gap["source"],
+                       "reason": reason + "，请求重试已结束；语音未审，需人工复核"}]
         else:
             continue
         if not detail:

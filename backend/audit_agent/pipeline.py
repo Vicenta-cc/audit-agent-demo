@@ -21,6 +21,7 @@ from pathlib import Path
 from time import perf_counter, time_ns
 
 import requests
+from websockets.exceptions import ConnectionClosed
 
 from .auth_state_cipher import auth_state_cipher
 from .asr_chunks import ASROutOfMemoryError, is_asr_oom
@@ -2472,10 +2473,23 @@ class AuditPipeline:
         if provider_failure:
             raise AuditProviderCallError(provider_failure)
 
+    @staticmethod
+    def _asr_request_failure_code(exc: Exception) -> str:
+        # Only called at the transcribe boundary, after the client's retries.
+        # Do not classify generic OSError (disk/permissions), API rejection,
+        # configuration, cancellation or translation failures as a missing voice track.
+        if isinstance(exc, (TimeoutError, requests.Timeout)):
+            return "asr_request_timeout"
+        if isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError)):
+            return ""
+        if isinstance(exc, (ConnectionError, requests.ConnectionError, ConnectionClosed)):
+            return "asr_connection_failed"
+        return ""
+
     def _record_audit_gap(self, exc: Exception, *, stage: str, label: str,
                           source: str = "", start=None, end=None,
                           note_id: str = "", **metadata) -> dict:
-        """Persist only a provider refusal or a diagnosed fusion contract failure."""
+        """Persist an explicitly supported, diagnosed stage failure."""
         contract_error = exc if isinstance(exc, FusionAuditContractError) else (
             exc.__cause__ if isinstance(exc, AuditProviderCallError) else None
         )
@@ -2483,11 +2497,16 @@ class AuditPipeline:
         contract_failed = (stage == "fusion_audit"
                            and isinstance(contract_error, FusionAuditContractError)
                            and bool(diagnostic_refs))
-        if not contract_failed and not is_content_blocked(exc):
+        asr_code = self._asr_request_failure_code(exc) if stage == "asr_transcription" else ""
+        if not contract_failed and not asr_code and not is_content_blocked(exc):
             raise exc
-        error_code = "fusion_contract_invalid" if contract_failed else "audit_content_blocked"
+        error_code = asr_code or ("fusion_contract_invalid" if contract_failed else "audit_content_blocked")
         reason = ("综合研判输出未通过证据或格式校验，有限重试已结束；保留已完成阶段结果，需人工复核"
                   if contract_failed else "模型供应商内容安全检查拦截，需人工复核；不代表已判定违规")
+        if asr_code:
+            reason = ("语音转写请求超时" if asr_code == "asr_request_timeout" else "语音转写连接失败") + (
+                "，请求重试已结束；语音未审，需人工复核，不代表无语音或无风险"
+            )
         def seconds(value):
             if isinstance(value, bool) or value is None or value == "":
                 return None
@@ -10050,23 +10069,34 @@ class AuditPipeline:
                 job_store.log(self.job_id, f"{video_label}：音频抽取完成，开始 ASR 转写")
                 if authoritative_m3:
                     self._validate_authoritative_asr_configuration()
-                transcript = self.audio.transcribe(audio_path)
-                if authoritative_m3:
-                    transcript = self._validated_authoritative_transcript(transcript)
-                transcript = self._translate_transcript_if_needed(
-                    transcript,
-                    video_label,
-                )
+                try:
+                    transcript = self.audio.transcribe(audio_path)
+                except Exception as exc:
+                    if not authoritative_m3 or not self._asr_request_failure_code(exc):
+                        raise
+                    gap = self._record_audit_gap(
+                        exc, stage="asr_transcription", label=f"{video_label}语音转写",
+                        source=f"video:{index + 1}", failure_type=type(exc).__name__,
+                    )
+                    transcript = {"text": "", "segments": [], "completion_status": "unreviewed",
+                                  "error_code": gap["error_code"]}
+                else:
+                    if authoritative_m3:
+                        transcript = self._validated_authoritative_transcript(transcript)
+                    transcript = self._translate_transcript_if_needed(
+                        transcript,
+                        video_label,
+                    )
+                    job_store.log(
+                        self.job_id,
+                        f"{video_label}：ASR 转写完成，engine={transcript.get('asr_engine', transcript.get('provider', 'unknown'))}，"
+                        f"device={transcript.get('device', 'unknown')}，"
+                        f"文本长度={len(transcript.get('text', ''))}",
+                    )
                 transcript = self._persist_asr_raw(
                     transcript,
                     video_dir / f"audio_{index:02d}" / "asr_raw.json",
                     settings.outputs_dir / self.job_id,
-                )
-                job_store.log(
-                    self.job_id,
-                    f"{video_label}：ASR 转写完成，engine={transcript.get('asr_engine', transcript.get('provider', 'unknown'))}，"
-                    f"device={transcript.get('device', 'unknown')}，"
-                    f"文本长度={len(transcript.get('text', ''))}",
                 )
             else:
                 extract_status = str(
@@ -10217,6 +10247,7 @@ class AuditPipeline:
                     "boundary_timestamp": boundary_ts if len(chunks) > 1 else None,
                     "ocr_chunks": ocr_chunks,
                     "asr_chunks": asr_chunks,
+                    "asr_completion_status": transcript.get("completion_status", ""),
                     "library_ids": [policy.get("id") for policy in library_policies if policy.get("id")],
                 }
                 review_sheets_created.append(sheet)
@@ -10674,6 +10705,13 @@ class AuditPipeline:
             "ocr_chunks": segment.get("ocr_chunks") or [],
             "asr_chunks": segment.get("asr_chunks") or [],
         }
+        if segment.get("asr_completion_status") == "unreviewed":
+            payload["asr_completion_status"] = "unreviewed"
+            payload["coverage_instruction"] = (
+                "语音未审，不代表没有语音或语音无风险。只审核可用画面、OCR 与帖子上下文，"
+                "不得根据画面猜测语音，不得生成 ASR 风险证据；asr_risks 必须为空。"
+                "在 segment_summary 说明语音未审，结论仅覆盖已审核内容。"
+            )
         if self._is_ruleset_v2():
             return self._render_v2_json_prompt(
                 self.prompt_set.frame_prompt,
