@@ -18,6 +18,8 @@ import traceback
 
 import pytest
 
+from backend import main
+
 from test_investigation_creation_conversation import creation_stack
 from test_ruleset_proposal_presentation import content
 from test_startup_continuity_protocol import install_real_child
@@ -816,7 +818,6 @@ def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
         wrapped_unknown=wrapped_unknown,
         observed_seconds=time.monotonic()-initial, cleanup='synthetic owner formal stop_all; not automatic UNKNOWN settlement')
     (output / 'unknown-before-user-stop.json').write_text(json.dumps(frozen, ensure_ascii=False, indent=2))
-    from backend import main
     from backend.application_auth.store import AuthStore
     from backend.application_auth.service import ApplicationAuthService
     from backend.investigation_creation.principal import Principal
