@@ -63,7 +63,7 @@ CHILD = Path(__file__).with_name('startup_protocol_child.py').resolve()
 REAL_POPEN = subprocess.Popen
 
 
-def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario='normal', kind='ordinary'):
+def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario='normal', kind='ordinary', *, process_validator=None, read_options=None, detail_subdirectory=None, process_observer=None):
     from backend.audit_agent import pipeline as module, crawler_route
     from backend.audit_agent.crawler_adapter import MediaCrawlerAdapter
     from backend.audit_agent.crawler_read_operation import current_read_operation
@@ -91,8 +91,11 @@ def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario=
     children, reads = [], []
     def launch(command, *a, **kw):
         assert isinstance(command, list)
-        assert command[0] in ('ps', '/bin/ps') or command[:2] == [sys.executable, str(CHILD)], command
+        extra_allowed = process_validator(command, kw) if process_validator is not None else False
+        assert extra_allowed or command[0] in ('ps', '/bin/ps') or command[:2] == [sys.executable, str(CHILD)], command
         child = REAL_POPEN(command, *a, **kw)
+        if process_observer is not None:
+            process_observer(command, child)
         if command[:2] == [sys.executable, str(CHILD)]:
             children.append(child)
         return child
@@ -101,8 +104,13 @@ def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario=
         op = current_read_operation()
         assert op is not None
         reads.append((phase, kw.get('keyword', kw.get('source_keyword', '')), op.identity.attempt_id))
-        command = [sys.executable, str(CHILD), '--save_data_path', str(kw['save_root']),
+        save_root = Path(kw['save_root'])
+        if phase == 'detail' and detail_subdirectory:
+            save_root = save_root / detail_subdirectory
+        command = [sys.executable, str(CHILD), '--save_data_path', str(save_root),
             '--phase', phase, '--keyword', reads[-1][1], '--content-id', key]
+        if read_options is not None:
+            command += read_options(phase, kw, key)
         if kw.get('geographic_continuation'):
             command += ['--geographic-options', json.dumps(kw['geographic_continuation'])]
         if len(reads) == 3 and scenario in {'ack_expired', 'reply_lost', 'drain_failed'}:
@@ -110,7 +118,7 @@ def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario=
             command += ['--delay-ack', '1.1']
         if len(reads) == 3 and scenario == 'unknown':
             command += ['--omit-result']
-        output = actual._run_command(command=command, save_root=kw['save_root'], platform='dy',
+        output = actual._run_command(command=command, save_root=save_root, platform='dy',
             max_notes=10 if phase == 'search' else 1, progress_callback=None, content_callback=None,
             stop_checker=kw.get('stop_checker'), auth_state=kw.get('auth_state'),
             account_id=kw['account_id'], route_context=kw['route_context'])

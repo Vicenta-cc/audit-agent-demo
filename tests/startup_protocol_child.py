@@ -17,6 +17,8 @@ def main():
     parser.add_argument('--save_data_path', required=True)
     parser.add_argument('--phase', required=True)
     parser.add_argument('--comment-fixtures', action='store_true')
+    parser.add_argument('--fixture-assets', default='')
+    parser.add_argument('--auth-rejected', action='store_true')
     parser.add_argument('--keyword', default='')
     parser.add_argument('--content-id', default='')
     parser.add_argument('--delay-ack', type=float, default=0)
@@ -66,6 +68,8 @@ def main():
         print('OFFLINE_REQUEST_CONSUMED ' + json.dumps({
             'phase': args.phase, 'identity': json.loads(os.environ[read_result.IDENTITY_ENV]),
             'route': snap.operation_id, 'pid': os.getpid()}), flush=True)
+        if args.auth_rejected:
+            raise read_result.AuthenticationRejected()
         provenance = dict(schema_version=1, observation_id='offline-' + snap.operation_id,
             source_task_id=os.environ['MEDIACRAWLER_SOURCE_TASK_ID'],
             source_batch_id=os.environ['MEDIACRAWLER_SOURCE_BATCH_ID'], collected_at=time.time(),
@@ -81,6 +85,22 @@ def main():
             user_id='offline-author', sec_uid='offline-sec-user', nickname='离线作者',
             follower_count=1, source_keyword=args.keyword, collection_route_provenance=provenance)
             for key in keys]
+        if args.fixture_assets and args.phase == 'detail':
+            import shutil
+            assets = Path(args.fixture_assets)
+            kind = 'videos' if args.keyword == '离线第二词' else 'images'
+            filename = 'video.mp4' if kind == 'videos' else '000.png'
+            source = assets / ('video.mp4' if kind == 'videos' else 'image.png')
+            destination = Path(args.save_data_path) / 'douyin' / kind / args.content_id / filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+            rows[0].update(aweme_type='0' if kind == 'videos' else '68',
+                video_download_url='https://example.test/video.mp4' if kind == 'videos' else '',
+                note_download_url='https://example.test/image.png' if kind == 'images' else '')
+            status = Path(args.save_data_path) / 'douyin' / 'collection_status'
+            status.mkdir(parents=True, exist_ok=True)
+            (status / ('media-' + hashlib.sha256(args.content_id.encode()).hexdigest() + '.json')).write_text(
+                json.dumps(dict(platform='dy', content_id=args.content_id, stage='media', status='complete')))
         output = Path(args.save_data_path) / 'douyin' / 'jsonl'
         output.mkdir(parents=True, exist_ok=True)
         (output / 'offline_contents_1.jsonl').write_text(
@@ -88,7 +108,14 @@ def main():
         if args.comment_fixtures:
             print('OFFLINE_ROWS ' + json.dumps(dict(phase=args.phase, count=len(rows),
                 attempt=json.loads(os.environ[read_result.IDENTITY_ENV])['attempt_id'])), flush=True)
-        if args.comment_fixtures and args.phase == 'detail' and args.keyword == '离线第二词':
+        if args.fixture_assets and args.phase == 'detail':
+            comments = [dict(aweme_id=args.content_id, comment_id=args.content_id + '-' + cid,
+                content=body, pictures=['https://example.test/' + name] if name else [])
+                for cid, body, name in [('text', '完整评论文字', ''), ('image', '图片文字', 'image.png'),
+                    ('gif', '动画文字', 'animation.gif')]]
+            (output / 'offline_comments_1.jsonl').write_text(
+                ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in comments))
+        if args.comment_fixtures and args.phase == 'detail'  and args.keyword == '离线第二词':
             comments = [dict(aweme_id=args.content_id, comment_id=args.content_id + '-' + cid,
                 content=body, pictures=['https://example.test/' + name])
                 for cid, body, name in [('image', '图片文字', 'image.png'),
