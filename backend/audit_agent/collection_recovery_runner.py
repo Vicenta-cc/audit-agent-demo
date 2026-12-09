@@ -1038,10 +1038,10 @@ class CollectionRecoveryRunner:
                                     exit_id = json.dumps([observed_exit, generation], separators=(',', ':'))
                                     self._reconcile_busy_intents()
                                     if self.local_wait is not None:
-                                        from .collection_wait import RecoveryWaitActive, RecoveryWaitExhausted
+                                        from .collection_wait import RecoveryWaitExhausted
                                         try:
-                                            self.local_wait.ensure_idle()
-                                        except (RecoveryWaitActive, RecoveryWaitExhausted) as error:
+                                            self.local_wait.check()
+                                        except RecoveryWaitExhausted as error:
                                             raise self._local_deferred(error) from error
                                     prepare_invoked = True
                                     prepared = self._write(self.recovery.prepare, attempt_id, account_id=account_id,
@@ -1056,9 +1056,11 @@ class CollectionRecoveryRunner:
                                     self.check()
                                     if self.local_wait is not None:
                                         try:
-                                            self.local_wait.ensure_idle()
-                                        except (RecoveryWaitActive, RecoveryWaitExhausted) as error:
+                                            self.local_wait.check()
+                                        except RecoveryWaitExhausted as error:
                                             raise self._local_deferred(error) from error
+                                    from .crawler_route import issue_route_execution
+                                    issue_route_execution(route)
                                     output = None
                                     try:
                                         output = read_call(claimed, route, directory)
@@ -1096,7 +1098,7 @@ class CollectionRecoveryRunner:
                                     if (prepare_invoked or error.reason not in {
                                             'database_read_budget_unavailable', 'database_read_wait_exhausted',
                                             'database_mutation_wait_exhausted', 'database_busy_reconcile_before_resume',
-                                            'wait_budget_exhausted', 'reconcile_active_wait'}):
+                                            'wait_budget_exhausted'}):
                                         raise
                                     # No prepare or READ was invoked. Exit the original
                                     # Route normally before declaring a non-auth outcome.

@@ -95,6 +95,7 @@ def test_media_hop_rechecks_owner_and_always_releases_reserved_capacity(monkeypa
 
 
 def test_parent_route_renewal_rechecks_after_waiting_for_child_ticket(monkeypatch):
+    from backend.audit_agent.crawler_request_authority import parent_authority_renew_ticket
     health = Health()
     snapshot = SimpleNamespace(operation_id='r', snapshot_digest='d', context_id='c')
 
@@ -106,7 +107,7 @@ def test_parent_route_renewal_rechecks_after_waiting_for_child_ticket(monkeypatc
                              route_operation_store=SimpleNamespace(ticket=ticket))
     monkeypatch.setattr(routes, 'require_route_renewal', lambda *a, **k: None)
     with pytest.raises(LeaseLostError):
-        routes.parent_renew_ticket(bundle, {'lease_version': 1})
+        parent_authority_renew_ticket(bundle, {'lease_version': 1}, authority_retry=False)
 
 
 def test_existing_borrowed_media_session_stops_before_next_reservation():

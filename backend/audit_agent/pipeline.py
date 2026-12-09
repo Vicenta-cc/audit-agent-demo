@@ -2179,7 +2179,8 @@ class AuditPipeline:
             raise RecoveryDeferred('previous_route_still_bound')
         owner = str((job_store.get(self.job_id) or {}).get('owner_user_id') or 'local-user')
         pin = getattr(self, '_direct_egress_pin', None)
-        bundle = acquire_route_execution(account_id, self.job_id, owner,
+        from .crawler_route import reserve_route_execution
+        bundle = reserve_route_execution(account_id, self.job_id, owner,
             account_store=getattr(self.crawler, 'account_store', None) or crawler_account_store,
             investigation_collection=True,
             **({'direct_egress_pin': pin} if pin is not None else {}))

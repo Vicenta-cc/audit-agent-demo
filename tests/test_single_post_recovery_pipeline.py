@@ -28,6 +28,7 @@ from test_on_demand_accounts import pool_setup
 @pytest.fixture
 def single_post(freeze_stack, pool_setup, content, tmp_path, monkeypatch):
     stack, pool = freeze_stack, pool_setup
+    monkeypatch.setattr('backend.audit_agent.crawler_route.issue_route_execution', lambda route: None)
     accounts = stack['app_service'].resource_service.crawler_account_store
     user = pool.auth.create_user(username='single-post-owner', password='offline test password', activation_mode='created_at')
     with pool.auth._connect() as db:

@@ -529,7 +529,7 @@ def _pinned_admission(snapshot):
     return {}
 
 
-def acquire_route_execution(account_id, execution_id, owner_id, *, account_store=None,
+def reserve_route_execution(account_id, execution_id, owner_id, *, account_store=None,
                             account_handle=None, snapshot=None, allow_probe=False, recovery_claim=None, human_login_operation_id=None,
                             migration_id=None, investigation_collection=False, interactive_intent=False, direct_egress_pin=None):
     from .account_operation_guard import guard_account_operation, guard_login_recovery
@@ -568,6 +568,7 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
         and not account_store.direct_exit_paused()
     )
     bundle = ExecutionLeaseBundle(execution_id, owner_id, account_id, snapshot, interactive_login=interactive_login)
+    bundle.route_issue_pending = True
     from backend.investigation_creation.execution_health import current_health
     bundle.execution_health = current_health()
     # The first exit check runs before a managed snapshot exists. All helpers
@@ -616,7 +617,6 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
             from dataclasses import replace
             contract = route_contract()
             now = time.time()
-            expiry = _ticket_expiry(now, snapshot.expires_at)
             if pinned:
                 if not fresh or fresh.route_mode != snapshot.route_mode or fresh.proxy_id != snapshot.proxy_id:
                     raise CollectionRouteError('PROXY_REVISION_MISMATCH')
@@ -663,18 +663,12 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
             if pinned:
                 managed = replace(managed, local_direct_pinned=True)
             managed = replace(managed, snapshot_digest=contract.snapshot_digest(managed))
-            operation = RouteOperation(operation_id=managed.operation_id, lease_id=managed.lease_id,
-                lease_version=managed.lease_version, owner_id=owner_id, account_id=account_id,
-                profile_key=managed.profile_key, route_mode=managed.route_mode, proxy_id=managed.proxy_id,
-                resource_revision=managed.config_revision, observed_exit=managed.observed_exit_ip or '',
-                exit_generation=managed.exit_generation, expires_at=expiry, context_id=managed.context_id,
-                scope_ids=managed.scope_ids, snapshot_digest=managed.snapshot_digest, proxy_expires_at=managed.expires_at or 0)
             bundle.route_operation_store = RouteOperationStore(str(settings.request_scheduler_db.resolve()))
             token = bundle.account_store.admit_route(account_id, managed.observed_exit_ip, managed.exit_generation, managed.operation_id, recovery_claim=recovery_claim, login_bootstrap=managed.login_bootstrap,
                 require_healthy_exit=interactive_login, **_pinned_admission(managed))
             bundle.add_closer(lambda: bundle.account_store.release_route_admission(token),
                 retry=lambda: _poll_release_admission(bundle.account_store, token))
-            _issue_route_operation(bundle, managed, operation)
+            bundle.snapshot = managed
         except BaseException as exc:
             try:
                 with ExitStack() as cleanup:
@@ -686,7 +680,57 @@ def acquire_route_execution(account_id, execution_id, owner_id, *, account_store
                 if not isinstance(exc, Exception):
                     raise exc
             raise _safe_error(exc) from None
+    bundle.reserved_snapshot = bundle.snapshot
     return bundle
+
+
+def issue_route_execution(bundle):
+    """Issue the frozen reservation only after its caller has prepared the READ."""
+    if (not bundle.route_issue_pending or bundle.snapshot != bundle.reserved_snapshot
+            or bundle._closing or not bundle._owns_account_handle()
+            or any(handle.closed for handle in bundle._handles)):
+        raise CollectionRouteError('PROXY_REVISION_MISMATCH')
+    managed = bundle.snapshot
+    if managed is not None and managed.managed:
+        if getattr(bundle, '_exit_capacity_key', None) != managed.observed_exit_ip:
+            raise CollectionRouteError('PROXY_REVISION_MISMATCH')
+        require_route_renewal(bundle)
+        operation = RouteOperation(operation_id=managed.operation_id, lease_id=managed.lease_id,
+            lease_version=managed.lease_version, owner_id=bundle.owner_id, account_id=bundle.account_id,
+            profile_key=managed.profile_key, route_mode=managed.route_mode, proxy_id=managed.proxy_id,
+            resource_revision=managed.config_revision, observed_exit=managed.observed_exit_ip or '',
+            exit_generation=managed.exit_generation, expires_at=_ticket_expiry(time.time(), managed.expires_at),
+            context_id=managed.context_id, scope_ids=managed.scope_ids,
+            snapshot_digest=managed.snapshot_digest, proxy_expires_at=managed.expires_at or 0)
+        _issue_route_operation(bundle, managed, operation)
+    else:
+        _check_bundle_execution(bundle)
+    bundle.route_issue_pending = False
+    return bundle
+
+
+def acquire_route_execution(account_id, execution_id, owner_id, *, account_store=None,
+                            account_handle=None, snapshot=None, allow_probe=False, recovery_claim=None, human_login_operation_id=None,
+                            migration_id=None, investigation_collection=False, interactive_intent=False, direct_egress_pin=None):
+    """Existing callers still acquire one ready-to-use Route in a single call."""
+    bundle = reserve_route_execution(account_id, execution_id, owner_id, account_store=account_store,
+        account_handle=account_handle, snapshot=snapshot, allow_probe=allow_probe, recovery_claim=recovery_claim,
+        human_login_operation_id=human_login_operation_id, migration_id=migration_id,
+        investigation_collection=investigation_collection, interactive_intent=interactive_intent,
+        direct_egress_pin=direct_egress_pin)
+    try:
+        return issue_route_execution(bundle)
+    except BaseException as exc:
+        try:
+            with ExitStack() as cleanup:
+                if human_login_operation_id and not recovery_claim:
+                    cleanup.callback(bundle.account_store.finish_manual_recovery, account_id,
+                        human_login_operation_id, bundle.manual_recovery_claim, 'uncertain', owner_id=owner_id)
+                bundle.close()
+        finally:
+            if not isinstance(exc, Exception):
+                raise exc
+        raise _safe_error(exc) from None
 
 
 def _require_same_route(snapshot, accounts, *, allow_probe=False):
@@ -1203,6 +1247,7 @@ def _check_bundle_execution(bundle, *, authority_retry=False):
 
 
 def _asset_helper(bundle, *, lazy=False):
+    bundle.require_issued()
     child_active = getattr(bundle, "child_active", False)
     if not hasattr(bundle, "_asset_session_lock"):
         with bundle._lock:
@@ -1559,6 +1604,7 @@ def renew_same_route_phase(bundle, *, allowed_borrowers=1):
 
 def prepare_collection_child(bundle, *, allowed_borrowers=0, timeout=15):
     """Hand off the previous collection or supplementary browser before launch."""
+    bundle.require_issued()
     process=getattr(bundle,'asset_browser_process',None)
     if process is None:
         pipe=getattr(bundle,'child_receipt_pipe',None)
@@ -1625,6 +1671,7 @@ def _close_authority(authority):
 
 def start_asset_browser_child(bundle):
     """Use the configured crawler interpreter, never import browser deps in App."""
+    bundle.require_issued()
     _check_bundle_execution(bundle)
     import subprocess
     from pathlib import Path

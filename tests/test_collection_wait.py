@@ -43,7 +43,7 @@ def test_wait_union_idle_and_resource_end_reason(tmp_path):
     wait.event('end', 'ready')
     clock.sleep(500)
     assert wait.used_ms == 200 and not wait.active
-    wait.ensure_idle()
+    wait.check()
 
 
 def test_shared_budget_limit_and_immutable_binding(tmp_path):

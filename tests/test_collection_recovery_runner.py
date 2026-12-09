@@ -16,10 +16,18 @@ from backend.audit_agent.crawler_read_operation import current_read_operation, C
 
 
 @pytest.fixture
-def setup(pool_setup, tmp_path):
+def setup(pool_setup, tmp_path, monkeypatch):
     s = pool_setup
     s.health.deadline = time.monotonic() + 300
     s.calls, s.closed = [], []
+    s.issued = []
+    def issue(route):
+        operation = current_read_operation()
+        attempt = s.recovery.snapshot()['attempts'][operation.identity.attempt_id]
+        assert attempt['route_id'] == route.snapshot.operation_id
+        assert attempt['status'] == 'pending'
+        s.issued.append(route.snapshot.operation_id)
+    monkeypatch.setattr('backend.audit_agent.crawler_route.issue_route_execution', issue)
     @contextmanager
     def route(account_id):
         yield SimpleNamespace(snapshot=SimpleNamespace(operation_id='route-'+account_id,
@@ -651,3 +659,15 @@ def test_verification_isolation_proof_rejects_corruption(setup, field):
     broken = deepcopy(state)
     broken['progress_ids'][_key('verification-notify', ident, 'complete')][field] = 'corrupt'
     assert not verification_recorded(broken, ident)
+
+
+def test_issue_only_after_current_prepare_grant(setup, monkeypatch):
+    s = setup
+    prepare = s.recovery.prepare
+    def denied(*args, **kwargs):
+        assert not s.issued
+        return dict(prepare(*args, **kwargs), launch_allowed=False)
+    monkeypatch.setattr(s.recovery, 'prepare', denied)
+    with pytest.raises(RecoveryDeferred):
+        s.runner.read('term', 'search', {}, producer(s, [SUCCESS]))
+    assert s.issued == [] and s.calls == []

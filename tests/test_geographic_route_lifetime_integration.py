@@ -26,6 +26,9 @@ def test_geographic_worker_releases_source_route_before_local_analysis(
     from backend.task_admission.resources import acquire_account_handle
 
     monkeypatch.setattr(pipeline.settings, 'crawler_proxy_enabled', False)
+    for name, value in dict(crawler_safety_enabled=True, crawler_direct_degrade_enabled=False,
+                            crawler_proxy_trial_id='', crawler_proxy_default_id='', crawler_proxy_pool_ids=()).items():
+        monkeypatch.setattr(pipeline.settings, name, value)
     monkeypatch.setattr(pipeline.settings, 'crawler_camoufox_state_root', tmp_path / 'physical-profiles')
     monkeypatch.setattr(pipeline.settings, 'request_scheduler_db', tmp_path / 'scheduler.db')
     contract = crawler_route.route_contract()
@@ -33,28 +36,29 @@ def test_geographic_worker_releases_source_route_before_local_analysis(
     # route admission, immutable route snapshot and owner/borrow implementation.
     monkeypatch.setattr(crawler_route, '_run_maintenance_probe', lambda bundle:
         contract.ProbeReceipt('service-direct', 1, 'probe', '203.0.113.9', time.time()))
-    original_acquire = pipeline.acquire_route_execution
+    original_reserve = crawler_route.reserve_route_execution
     bundles, detail_bundles, handles, observed = [], [], [], []
     closed_owner = threading.Event()
     current = []
 
-    def acquire(*args, **kwargs):
-        bundle = original_acquire(*args, **kwargs)
+    def reserve(*args, **kwargs):
+        bundle = original_reserve(*args, **kwargs)
         bundles.append(bundle)
         handles.extend(bundle._handles)
         current[:] = [bundle]
         close = bundle.close
         def close_and_signal():
-            close()
+            result = close()
             if bundle in detail_bundles:
                 # The durable media handoff, rather than the whole model audit,
                 # is the last user of this source route.
                 observed.append('owner_closed')
                 assert not bundle.pass_fds
                 closed_owner.set()
+            return result
         bundle.close = close_and_signal
         return bundle
-    monkeypatch.setattr(pipeline, 'acquire_route_execution', acquire)
+    monkeypatch.setattr(crawler_route, 'reserve_route_execution', reserve)
 
     detail = AuthoredCrawler.run_detail
     def routed_detail(self, **kwargs):

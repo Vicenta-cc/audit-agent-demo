@@ -330,6 +330,7 @@ class ExecutionLeaseBundle:
         self._retry_at = 0.0
         self._retry_delay = _CLEANUP_MIN_DELAY
         self.capacity_wait_reason = ''
+        self.route_issue_pending = False
 
     @property
     def pass_fds(self):
@@ -397,8 +398,13 @@ class ExecutionLeaseBundle:
                     return True
             return False
 
+    def require_issued(self):
+        if self.route_issue_pending:
+            raise ResourceBusy('PROXY_BUSY')
+
     @contextmanager
     def borrow(self, *, execution_id=None, owner_id=None, account_id=None):
+        self.require_issued()
         with self._lock:
             if self.interactive_login or self._closing or not self._handles or any(value is not None and value != actual for value, actual in ((execution_id, self.execution_id), (owner_id, self.owner_id), (account_id, self.account_id))):
                 raise ResourceBusy('PROXY_BUSY')
