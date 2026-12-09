@@ -741,7 +741,8 @@ def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
         for line in path.read_text().splitlines() if line]
     waits = [event for event in waits if event['run'] == target.id
         and event['reason'] in {'read_result_unknown', 'reconcile_original_attempt',
-            'original_read_reconciliation_required', 'read_safe_end_unconfirmed'}]
+            'original_read_reconciliation_required', 'read_safe_end_unconfirmed',
+            'original_operation_pending'}]
     if not waits:
         return False
     initial = min(event['at'] for event in waits)
@@ -756,6 +757,48 @@ def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
     assert state['launches'] == len(state['attempts']) == 3
     assert state['plan']['wait_limit_ms'] == 3600000
     assert sum(attempt['status'] == 'settled' for attempt in state['attempts'].values()) == 2
+    wrapped_unknown = None
+    if any(event['reason'] == 'original_operation_pending' for event in waits):
+        from backend.audit_agent.config import settings
+        pending = [(key, value) for key, value in state['attempts'].items() if value['status'] != 'settled']
+        assert len(pending) == 1
+        attempt_id, attempt = pending[0]
+        assert attempt['sequence'] == 3 and attempt['phase'] == 'search' and not attempt.get('read_result')
+        job_root = settings.outputs_dir / live.job_id
+        attempt_root = job_root / 'crawler/ordinary_recovery/reads' / attempt_id
+        diagnostics = list(attempt_root.glob('crawler_attempts/*/diagnostic.json'))
+        assert len(diagnostics) == 1
+        diagnostic = json.loads(diagnostics[0].read_text())
+        assert diagnostic['returncode'] == 0 and diagnostic['read_receipt'] is None
+        assert diagnostic['read_drained'] is True
+        assert diagnostic['route']['child_active'] is False
+        assert diagnostic['route']['has_route_error'] is False
+        assert diagnostic['route']['account_risk_recorded'] is False
+        assert not diagnostic.get('archive_errors') and not diagnostic['stderr_markers']
+        assert diagnostic['exceptions'] and all(error['type'] == 'CrawlerReadError'
+            and error['role'] in {'primary', 'before_outer_cleanup', 'propagated'}
+            for error in diagnostic['exceptions'])
+        consumed = [json.loads(line.removeprefix('OFFLINE_REQUEST_CONSUMED '))
+            for line in diagnostics[0].with_name('mediacrawler_stdout.log').read_text().splitlines()
+            if line.startswith('OFFLINE_REQUEST_CONSUMED ')]
+        assert len(consumed) == 1
+        assert consumed[0]['identity'] == dict(account_id=attempt['account_id'], attempt_id=attempt_id,
+            operation_token=attempt['account_operation_token'], payload_hash=attempt['payload_hash'], phase='search')
+        assert consumed[0]['route'] == attempt['route_id'] and consumed[0]['phase'] == 'search'
+        with closing(sqlite3.connect(settings.request_scheduler_db)) as db:
+            route = db.execute('SELECT account_id,state,child_pgid FROM route_operations WHERE operation_id=?',
+                (attempt['route_id'],)).fetchone()
+        assert route == (attempt['account_id'], 'ended', consumed[0]['pid'])
+        failures = [json.loads(path.read_text()) for path in (job_root / 'collection_failures').glob('*.json')]
+        assert len(failures) == 1 and failures[0]['job_id'] == live.job_id
+        chain = failures[0]['exception_chain']
+        assert chain[0].get('reason') == 'original_operation_pending'
+        assert chain[-1].get('reason') == 'read_result_unknown'
+        assert all(error['error_type'] in {'RecoveryDeferred', 'AccountOperationPending'} for error in chain)
+        assert all(error.get('reason') in {None, 'original_operation_pending', 'read_result_unknown'} for error in chain)
+        assert not any(frame['file'].endswith('/crawler_route.py') for error in chain for frame in error['stack_frames'])
+        wrapped_unknown = dict(attempt_id=attempt_id, diagnostic_path=str(diagnostics[0]),
+            diagnostic=diagnostic, consumed=consumed[0], ended_route=route, original_failure=failures[0])
     reads = [json.loads(line) for path in output.glob('live-reads-*.jsonl')
         for line in path.read_text().splitlines() if line]
     reads = [event for event in reads if event['account'] == state['plan']['eligible_accounts'][0]]
@@ -770,6 +813,7 @@ def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
     frozen = dict(run=target.id, job=live.job_id, owner=live.owner_principal,
         claim_hash=hashlib.sha256(live.claim_token.encode()).hexdigest(), state=state,
         account_operations=operations, reads=reads, heartbeats=beats, waits=waits,
+        wrapped_unknown=wrapped_unknown,
         observed_seconds=time.monotonic()-initial, cleanup='synthetic owner formal stop_all; not automatic UNKNOWN settlement')
     (output / 'unknown-before-user-stop.json').write_text(json.dumps(frozen, ensure_ascii=False, indent=2))
     from backend import main
@@ -787,4 +831,37 @@ def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
         principal=Principal(live.owner_principal), idempotency_key='isolated-unknown-cleanup')
     assert not background.tasks
     (output / 'unknown-user-stop.json').write_text(json.dumps(dict(status=response['status'], at=time.monotonic())))
+    # Cancellation fences wait_for_resume; the Worker can return INTERRUPTED.
+    # Scheduler then reacquires a NEW execution lock and release_stopped writes
+    # the authoritative DB terminal projection. Observe that complete combination.
+    deadline = time.monotonic() + 45
+    while True:
+        stopped = worker.store.get_run_for_worker(target.id)
+        admission = worker.store.admission.for_task(target.id)
+        job = adapter.job_store.get(live.job_id)
+        terminal = (stopped.status.value, stopped.error_code,
+            admission['state'], admission['decision'], admission['queue_state'],
+            job['status'], job['crawl_status'], job['analysis_status'])
+        if terminal == ('FAILED', 'cancelled', 'RELEASED', 'CANCELLED', 'DONE',
+                'stopped', 'stopped', 'stopped'):
+            break
+        assert time.monotonic() < deadline, terminal
+        time.sleep(.1)
+    assert not stopped.report_version_id
+    with closing(sqlite3.connect(worker.store.db_path)) as db:
+        after = json.loads(db.execute('SELECT state FROM collection_recovery_runs WHERE run_id=?', (target.id,)).fetchone()[0])
+    assert after['plan'] == state['plan'] and after['launches'] == state['launches'] == 3
+    assert after['attempts'] == state['attempts'], 'Owner stop must not reconcile UNKNOWN or replay READ'
+    assert adapter.crawler_account_store.pending_account_operations(state['plan']['eligible_accounts'][0])
+    after_reads = [json.loads(line) for path in output.glob('live-reads-*.jsonl')
+        for line in path.read_text().splitlines() if line]
+    assert [event for event in after_reads if event['account'] == state['plan']['eligible_accounts'][0]] == reads
+    (output / 'unknown-after-user-stop.json').write_text(json.dumps(dict(run=stopped.id,
+        job=stopped.job_id, owner=stopped.owner_principal, status=stopped.status.value,
+        error_code=stopped.error_code, admission_state=admission['state'],
+        admission_decision=admission['decision'], admission_queue_state=admission['queue_state'],
+        job_status=job['status'], crawl_status=job['crawl_status'], analysis_status=job['analysis_status'],
+        status_source='persisted Run after scheduler reconciliation; Worker return is in lane payload',
+        report_version=stopped.report_version_id, state=after,
+        cleanup='explicit synthetic-owner action; original UNKNOWN remains pending'), ensure_ascii=False, indent=2))
     return True
