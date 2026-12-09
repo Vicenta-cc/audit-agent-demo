@@ -153,7 +153,7 @@ def handoff(tmp_path, monkeypatch):
     neighbor.mkdir(parents=True, mode=0o700)
     (neighbor / "keep.txt").write_text("keep")
 
-    def run(mode="normal", *, save_root=None, extra=(), executable=sys.executable, started_callback=None):
+    def run(mode="normal", *, save_root=None, extra=(), executable=sys.executable, started_callback=None, stop_checker=None):
         destination = save_root or tmp_path / "published"
         return adapter._run_command_locked(
             [
@@ -175,6 +175,7 @@ def handoff(tmp_path, monkeypatch):
             account_id=account["id"],
             route_context=bundle,
             started_callback=started_callback,
+            stop_checker=stop_checker,
         )
 
     item = SimpleNamespace(
@@ -232,6 +233,35 @@ def test_adapter_drains_exact_group_before_final_transfer_and_cleanup(handoff, m
     if mode == "descendant":
         assert (item.control / "descendant.drained").read_text() == "terminated"
     assert all(p.poll() is not None for p in item.processes)
+
+
+def test_control_stop_after_leader_exit_drains_live_descendant_in_shared_stopper(handoff, monkeypatch):
+    item=handoff
+    worker=item.tmp_path/'worker.py'
+    worker.write_text(worker.read_text().replace('os._exit(7 if',
+        "while not (control/'exit-leader').exists():time.sleep(.01)\nos._exit(7 if"))
+    callers=[]
+    original=crawler_route._stop_probe_process_group
+    def observed(process):
+        callers.append(sys._getframe(1).f_code.co_name)
+        return original(process)
+    monkeypatch.setattr(crawler_route,'_stop_probe_process_group',observed)
+    def started():
+        deadline=time.monotonic()+5
+        while not (item.control/'descendant.pid').exists():
+            assert time.monotonic()<deadline
+            time.sleep(.01)
+    def stop_after_leader_exit():
+        if (item.control/'exit-leader').exists():
+            return True
+        (item.control/'exit-leader').touch()
+        assert item.spools[0]._process.wait(timeout=5)==0
+        assert not (item.control/'descendant.drained').exists()
+        return True
+    output=item.run('descendant',started_callback=started,stop_checker=stop_after_leader_exit)
+    assert callers[0]=='stop_process'
+    assert (item.control/'descendant.drained').read_text()=='terminated'
+    assert Path(output.contents[0]['video_path']).read_bytes()==b'final-after-group-drain'
 
 
 def test_adapter_nonzero_exit_preserves_transferred_output_and_reaps_group(handoff):

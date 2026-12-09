@@ -1,11 +1,14 @@
 import base64
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import pytest
 
 from backend.audit_agent.config import settings
 from backend.audit_agent.crawler_adapter import (
@@ -37,6 +40,39 @@ class RecordingAdapter(MediaCrawlerAdapter):
             output_dir=kwargs["save_root"],
             command=kwargs["command"],
         )
+
+
+@pytest.mark.parametrize('os_name', ['posix', 'nt'])
+def test_other_platform_stop_keeps_existing_process_and_wait_path(tmp_path, monkeypatch, os_name):
+    from backend.audit_agent import crawler_adapter as module, crawler_route
+    events=[]
+    class Process:
+        pid=987654
+        returncode=None
+        def __init__(self,*args,**kwargs):pass
+        def poll(self):return self.returncode
+        def terminate(self):
+            events.append('terminate')
+            self.returncode=-15
+        def wait(self,timeout):
+            events.append(('wait',timeout))
+            self.returncode=-15
+            return self.returncode
+    class OS:
+        name=os_name
+        def __getattr__(self,name):return getattr(os,name)
+        def killpg(self,pid,sig):
+            assert pid==Process.pid
+            events.append(sig)
+    def unexpected(process):pytest.fail('non-dy stop must retain its existing path')
+    monkeypatch.setattr(module,'os',OS())
+    monkeypatch.setattr(module.subprocess,'Popen',Process)
+    monkeypatch.setattr(crawler_route,'_stop_probe_process_group',unexpected)
+    adapter=MediaCrawlerAdapter(tmp_path)
+    adapter._run_command_locked(command=['offline'],save_root=tmp_path/'output',platform='xhs',
+        max_notes=1,progress_callback=None,content_callback=None,stop_checker=lambda:True)
+    assert events==([signal.SIGTERM,('wait',10),signal.SIGKILL] if os_name=='posix'
+                    else ['terminate',('wait',10)])
 
 
 class CrawlerAdapterExecutionSettingsTest(unittest.TestCase):

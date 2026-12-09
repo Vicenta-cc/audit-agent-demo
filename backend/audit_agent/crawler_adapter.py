@@ -1162,6 +1162,18 @@ class MediaCrawlerAdapter:
                     nonlocal cleanup_failed
                     if not stop_reason:
                         stop_reason = reason
+                    if spool is not None and os.name == 'posix':
+                        # dy uses the same bounded group stop as final handoff,
+                        # including after leader exit. Keep other transports'
+                        # existing stop path and its separate wait limits below.
+                        from .crawler_route import _stop_probe_process_group
+                        try:
+                            _stop_probe_process_group(completed)
+                        except Exception as exc:
+                            diagnostic.error(exc, "cleanup")
+                            append_stop_error(f"process group cleanup failed: {type(exc).__name__}")
+                            cleanup_failed = True
+                        return
                     if completed.returncode is not None:
                         return
 

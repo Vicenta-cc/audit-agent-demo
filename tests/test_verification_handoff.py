@@ -15,7 +15,7 @@ from backend.audit_agent.crawler_read_operation import bind_read_operation, Craw
 
 
 CHILD = r'''
-import argparse, asyncio, json, os, sys
+import argparse, asyncio, json, os, signal, sys
 from pathlib import Path
 from types import SimpleNamespace
 def offline(event,args):
@@ -73,8 +73,10 @@ async def cleanup():
         fd=int(os.environ[read_result.FD_ENV]);data=json.loads(os.pread(fd,8192,0))
         data['identity']['attempt_id']='foreign'
         os.ftruncate(fd,0);os.pwrite(fd,json.dumps(data).encode(),0)
+    if mode=='stubborn_leader':signal.signal(signal.SIGTERM,signal.SIG_IGN)
     (control/'receipt-ready').touch()
-    if mode in {'published_then_lingers','cancel_during_drain','fenced_during_drain'}:await asyncio.sleep(60)
+    if mode in {'published_then_lingers','cancel_during_drain','fenced_during_drain',
+                'stop_permission_denied','stop_observation_failed','stubborn_leader'}:await asyncio.sleep(60)
 try:run(main.main,cleanup,cleanup_timeout_seconds=15)
 finally:event('finished',error=type(main._read_error).__name__,close_calls=calls,
     reference_cleared=c.browser_context is None)
@@ -85,7 +87,8 @@ finally:event('finished',error=type(main._read_error).__name__,close_calls=calls
                                  'hung_close', 'cancel', 'unknown', 'foreign_receipt',
                                  'cancel_during_drain', 'fenced_during_drain',
                                  'cancel_during_finalizer', 'fenced_during_finalizer',
-                                 'success_risk_finalizer', 'success_cancel_finalizer'])
+                                 'success_risk_finalizer', 'success_cancel_finalizer',
+                                 'stop_permission_denied', 'stop_observation_failed', 'stubborn_leader'])
 def test_risk_notification_handoff(handoff,monkeypatch,mode):
     item=handoff
     executable=Path(settings.crawler_login_python)
@@ -98,7 +101,8 @@ def test_risk_notification_handoff(handoff,monkeypatch,mode):
     monkeypatch.setattr('backend.task_admission.execution.launch_crawler',launch)
     from backend.audit_agent import crawler_adapter as module
     monkeypatch.setattr(module,'_VERIFICATION_DRAIN_GRACE_SECONDS',.2 if mode in {
-        'published_then_lingers','hung_close','cancel_during_drain','fenced_during_drain'} else 15,raising=False)
+        'published_then_lingers','hung_close','cancel_during_drain','fenced_during_drain',
+        'stop_permission_denied','stop_observation_failed','stubborn_leader'} else 15,raising=False)
     late_cancel=[]
     from backend.audit_agent.crawler_route import RouteReceiptPipe
     close_receipt=RouteReceiptPipe.close
@@ -109,16 +113,32 @@ def test_risk_notification_handoff(handoff,monkeypatch,mode):
         if mode=='success_risk_finalizer':item.bundle.account_risk_recorded=True
         return result
     monkeypatch.setattr(RouteReceiptPipe,'close',finish_receipt)
-    signals=[];killpg=os.killpg
+    signals=[];signal_times=[];stop_failures=[];killpg=os.killpg
     def observe(pgid,sig):
+        if sig==signal.SIGTERM and mode=='stop_permission_denied' and not stop_failures:
+            assert children[0].poll() is None and pgid==children[0].pid
+            stop_failures.append('permission')
+            raise PermissionError(1,'isolated live-group denial')
         result=killpg(pgid,sig)
-        if sig:signals.append(sig)
+        if sig:
+            signals.append(sig)
+            signal_times.append(time.monotonic())
         if sig==signal.SIGTERM and mode=='cancel_during_drain':late_cancel.append(True)
         if sig==signal.SIGTERM and mode=='fenced_during_drain':item.bundle.route_error='EXECUTION_FENCED'
         return result
     monkeypatch.setattr(os,'killpg',observe)
+    if mode=='stop_observation_failed':
+        from backend.audit_agent import crawler_route
+        original_probe=crawler_route._probe_process_group_stopped
+        def failed_observation(process):
+            if process is children[0] and not stop_failures and process.poll() is None:
+                stop_failures.append('observation')
+                raise subprocess.TimeoutExpired(['ps'],2)
+            return original_probe(process)
+        monkeypatch.setattr(crawler_route,'_probe_process_group_stopped',failed_observation)
     def started():
-        marker='receipt-ready' if mode in {'published_then_lingers','cancel_during_drain','fenced_during_drain'} else 'close-entered'
+        marker='receipt-ready' if mode in {'published_then_lingers','cancel_during_drain','fenced_during_drain',
+            'stop_permission_denied','stop_observation_failed','stubborn_leader'} else 'close-entered'
         deadline=time.monotonic()+25
         while not ((item.control/marker).exists() and getattr(item.bundle,'account_risk_recorded',False)):
             if children[0].poll() is not None:
@@ -141,11 +161,11 @@ def test_risk_notification_handoff(handoff,monkeypatch,mode):
         with pytest.raises(Exception) as caught:
             adapter._run_command(save_root=item.tmp_path/'published',platform='dy')
         assert item.bundle.close()
-        if mode in {'fenced_during_drain','fenced_during_finalizer'}:
+        if mode in {'fenced_during_drain','fenced_during_finalizer','stop_permission_denied','stop_observation_failed'}:
             with pytest.raises(RuntimeError,match='READ_SAFE_END_UNCONFIRMED'):op.confirm_safe_end()
         else:
             op.confirm_safe_end()
-        if mode in {'graceful','published_then_lingers'}:
+        if mode in {'graceful','published_then_lingers','stubborn_leader'}:
             assert isinstance(caught.value,CrawlerReadError)
             assert op.receipt['code']=='ACCOUNT_VERIFY'
             assert op.receipt['effect']=='read'
@@ -169,4 +189,29 @@ def test_risk_notification_handoff(handoff,monkeypatch,mode):
         if mode.startswith('success_'):
             assert json.loads(terminal.read_text())['code']=='READ_COMPLETE'
             assert isinstance(caught.value,CrawlerReadError)
+        if mode in {'stop_permission_denied','stop_observation_failed'}:
+            assert len(stop_failures)==1
+            assert 'final' in item.events  # Later stop success cannot erase the original failure.
+            assert op.receipt is None and not op._drained
+        if mode=='stubborn_leader':
+            assert signals==[signal.SIGTERM,signal.SIGKILL]
+            # dy now uses the existing shared 2-second TERM grace, then bounded
+            # wait/drain, rather than the adapter's separate 10+5 second path.
+            assert 1.5 <= signal_times[1]-signal_times[0] < 8
         with pytest.raises(ProcessLookupError):os.killpg(children[0].pid,0)
+
+
+def test_completed_verification_never_sends_redundant_kill(handoff, monkeypatch):
+    original=os.killpg
+    rejected=[]
+    def exited_group(pgid,sig):
+        assert handoff.spools and pgid==handoff.spools[0]._process.pid
+        if sig==signal.SIGKILL:
+            try:original(pgid,0)
+            except ProcessLookupError:
+                rejected.append(sig)
+                raise PermissionError(1,'isolated exited-group denial')
+        return original(pgid,sig)
+    monkeypatch.setattr(os,'killpg',exited_group)
+    test_risk_notification_handoff(handoff,monkeypatch,'published_then_lingers')
+    assert rejected==[]
