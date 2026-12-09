@@ -64,4 +64,3 @@ def test_ffmpeg_failure_keeps_real_cv2_fallback_and_bounded_diagnostic(transitio
     assert diagnostic['stderr_summary'] == 'unsupported_option'
     assert 'private-secret' not in json.dumps(diagnostic)
     assert frames and all(Path(frame['path']).is_file() for frame in frames)
-

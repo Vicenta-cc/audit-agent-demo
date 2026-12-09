@@ -1,6 +1,6 @@
 # V2 独立复审后的最小修正
 
-日期：2026-12-09。状态：四个修正包已完成定向回归，等待独立复审及新六组组合验收；尚未更新 23339。
+日期：2026-12-09。本文件记录修正范围与验收门槛；阶段结果不能替代最终批准。最终结论及本机切换状态以本机验收根中的补充复审、六组和 runtime 收据为准。
 
 独立审查对象为 App `b45c2541c5b85c8be0303bc6e4958e7cf209b751`、Crawler `a36f5f56084ed8a2eb71857f6bc8c8384932f22b`。审查结论是 REQUEST CHANGES / BLOCK；原验收通过不能消除本轮反例。完整报告保存在 `/Users/ext.wanghongtao6/Documents/Codex/acceptance/v2-independent-astra6-high-20261209/REVIEW.md`。
 
@@ -49,3 +49,22 @@ HTTP 使用新进程内 ASGI TestClient，真实中间件、Cookie、CSRF、prin
 原始 `os.killpg` 权限错误缺少当时系统现场，仍不能确定唯一原因。本轮证明并修复停止观测与 Spool 交接不一致，以及具体可重现的僵尸进程机制；不将其冒称为原事件的完整系统根因。
 
 历史 provider 包装可能把控制异常转为 provider 错误，后续健康 fence 仍拒绝提交；本轮未证明越权发布，作为 MEDIUM 追踪项保留，不扩展修改模型调用层。旧失败收据和旧验收报告保留；本文件的新门槛优先于旧报告的阶段批准。
+
+## d9d550d 的复核结果与最后两个补充包
+
+同一冻结 `d9d550d` 的 `final-six-groups-01` 六组全部通过（668.04 秒），只读核验得到 18 Run、17 唯一发布及 1 个 UNKNOWN 正式 owner 停止；506 个 HTTP 检查、46 次周期心跳、568 个令牌释放、35 个 browser helper、17 次场景 ffmpeg 退出成功。真实平台、模型和 ASR 响应仍为隔离替身。
+
+随后 Astra 6 High 独立故障注入确认三处具体遗漏，因此该版本的最终结论是 **REQUEST CHANGES / BLOCK**，覆盖早先两个阶段批准。证据为验收根 `final-astra-review.md`、`astra-final-storage-red-01`、`astra-final-stop-red-01`，保持原样。
+
+两个补充包：
+
+- H1a/H1b：同一显式发布 guard 识别本地 SQLite 错误；视频 timeline 的输出目录、选定帧复制、索引写入复用已有持久化标记。异常持久化文案只附固定原因类别和整数 errno/sqlite_errorcode。SQL 事务算法、重试、Worker、pipeline 未改。`supp-h1-regression-01` 389 通过，含原独立反例；三个视频故障的真实 Worker 均中断、ASR 一次且已有收据保留、零失败帖子和报告。
+- H2b：正式 dy Spool＋POSIX 的 stop_process 复用现有共享停止函数，避免冗余 SIGKILL 推翻合法 verification 收据。真实停止失败仍 sticky，Profile/FD/owner/UNKNOWN 不变；其他 transport 和非 POSIX 原路径保留。dy 采用共享 stopper 的 2 秒 TERM 宽限及已有 wait/drain 上限，替代旧独立 10＋5 秒路径；真实顽固子进程时序已验证。`supp-h2-green-01` 130 通过，真实 leader 退出／后代存活用例另 1 通过。非 POSIX 仅模拟测试，不声称 Windows 实机验收。
+
+两包先记录红例，再完成局部回归；作者没有自行批准。下一步只进行一次合并独立复审、一次新固定版本完整六组及只读证据核验，保留 d9d550d 的全部旧证据，不覆盖为新结果。
+
+## 固定退出条件
+
+用户明确质疑无限 review—修复循环。本轮终点限定为上述三处已证缺口和本次改动的直接回归；审查检查完整调用链，不重新发起无边界全仓找问题。历史非阻断项目延期，不搭车。
+
+新版本达到代码 APPROVE、架构 CLEAR、六组及本机预检门槛后，就更新 23339 交给用户实测。若这次最终门槛仍有执行权、账号互斥、UNKNOWN 或结果正确性的实证阻断，停止该候选交付并报告，不自动再接新一轮补丁。全仓零 Bug 不是交付条件；测试轮数也不能成为放行已知安全缺陷的理由。
