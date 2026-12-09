@@ -18,7 +18,8 @@ import traceback
 
 import pytest
 
-from backend import main
+from backend import main  # Initialize parent defaults before fixture settings change.
+from continuity_http_probe import run_probe
 
 from test_investigation_creation_conversation import creation_stack
 from test_ruleset_proposal_presentation import content
@@ -362,6 +363,7 @@ def test_three_private_users_full_media(request, creation_stack, content, tmp_pa
         'asr_engine':settings.asr_engine, 'app_auth_mode':settings.app_auth_mode,
         'db_paths':dict(creation=str(worker.store.db_path), ingestion=str(adapter.ingestion_store.db_path),
             audit=str(adapter.audit_result_store.db_path), report=str(report_store.db_path)), 'browser_sha256':settings.crawler_camoufox_executable_sha256}, indent=2))
+    run_probe(output, creation_stack, adapter, runs, 'before')
     ctx = multiprocessing.get_context('fork')
     def lane(index):
         try:
@@ -465,7 +467,7 @@ def test_three_private_users_full_media(request, creation_stack, content, tmp_pa
             if list(output.glob('*.error')):
                 pytest.fail('\n'.join(p.read_text() for p in output.glob('*.error')))
             if case == 'unknown' and not unknown_stop:
-                unknown_stop = finish_observed_unknown(output, runs, worker, adapter, monkeypatch)
+                unknown_stop = finish_observed_unknown(output, runs, worker, adapter, creation_stack)
             time.sleep(.2)
         assert all(p.exitcode == 0 for p in processes), str(output)
         results = [json.loads((output / f'{i}.json').read_text()) for i in range(user_count)]
@@ -476,15 +478,8 @@ def test_three_private_users_full_media(request, creation_stack, content, tmp_pa
             for process in result['launched']:
                 command = process['command']
                 assert process['exitcode'] is not None, process
-                # Scene candidates are optional: production falls back to real cv2.
-                # Persisted decoded frames/sheets below prove that fallback completed.
-                if (Path(command[0]).resolve() == Path(os.environ['FFMPEG_PATH']).resolve()
-                        and len(command) == 10 and command[1:3] == ['-hide_banner', '-i']
-                        and command[4] == '-vf' and command[5].startswith("select='isnan(prev_selected_t)")
-                        and command[5].endswith("',showinfo")
-                        and command[6:9] == ['-vsync', 'vfr', '-y']
-                        and Path(command[-1]).name == 'candidate_%05d.png'):
-                    continue
+                # The fixed runtime must exercise its real ffmpeg scene path here.
+                # A separate extractor test verifies the retained real cv2 fallback.
                 if '--auth-rejected' in command:
                     assert case == 'rotation' and process['exitcode'] == 1, process
                 else:
@@ -551,6 +546,7 @@ def test_three_private_users_full_media(request, creation_stack, content, tmp_pa
         (output / 'browser-identities.json').write_text(json.dumps(browser_profiles, indent=2))
         assert_recovery_and_isolation(results, runs, accounts, creation_stack, adapter, case, output)
         assert_request_and_capacity_evidence(results, case, output)
+        run_probe(output, creation_stack, adapter, runs, 'published')
         assert worker.run_once() is None
     finally:
         for process in processes:
@@ -736,7 +732,7 @@ def assert_recovery_and_isolation(results, runs, accounts, stack, adapter, case,
     (output / 'recovery-isolation.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
-def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
+def finish_observed_unknown(output, runs, worker, adapter, creation_stack):
     """Stop only after observed native UNKNOWN safety wait; never claim auto recovery."""
     target = runs[0]
     waits = [json.loads(line) for path in output.glob('live-wait-*.jsonl')
@@ -818,20 +814,10 @@ def finish_observed_unknown(output, runs, worker, adapter, monkeypatch):
         wrapped_unknown=wrapped_unknown,
         observed_seconds=time.monotonic()-initial, cleanup='synthetic owner formal stop_all; not automatic UNKNOWN settlement')
     (output / 'unknown-before-user-stop.json').write_text(json.dumps(frozen, ensure_ascii=False, indent=2))
-    from backend.application_auth.store import AuthStore
-    from backend.application_auth.service import ApplicationAuthService
-    from backend.investigation_creation.principal import Principal
-    from fastapi import BackgroundTasks
-    monkeypatch.setattr(main, 'job_store', adapter.job_store)
-    monkeypatch.setattr(main, 'ingestion_store', adapter.ingestion_store)
-    monkeypatch.setattr(main, 'investigation_creation_store', worker.store)
-    monkeypatch.setattr(main, 'auth_service', ApplicationAuthService(AuthStore(worker.store.db_path)))
-    monkeypatch.setattr(main, 'enrich_job', lambda value: value)
-    background = BackgroundTasks()
-    response = main.control_job(live.job_id, main.JobControlRequest(action='stop_all'), background,
-        principal=Principal(live.owner_principal), idempotency_key='isolated-unknown-cleanup')
-    assert not background.tasks
-    (output / 'unknown-user-stop.json').write_text(json.dumps(dict(status=response['status'], at=time.monotonic())))
+    receipt = run_probe(output, creation_stack, adapter, runs, 'stop')
+    (output / 'unknown-user-stop.json').write_text(json.dumps(dict(
+        transport=receipt['transport'], status=receipt['stop_status'], http_status=200,
+        target=receipt['stop_target'], at=time.monotonic())))
     # Cancellation fences wait_for_resume; the Worker can return INTERRUPTED.
     # Scheduler then reacquires a NEW execution lock and release_stopped writes
     # the authoritative DB terminal projection. Observe that complete combination.
