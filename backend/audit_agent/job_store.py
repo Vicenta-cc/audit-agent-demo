@@ -10,6 +10,8 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import Callable
 
+from backend.investigation_creation.execution_health import run_sql_transaction
+
 from .config import settings
 from .creator_url import account_identity_text, douyin_author_profile_url, douyin_numeric_user_id, douyin_sec_uid
 
@@ -127,9 +129,13 @@ class JobStore:
     def _connect(self) -> sqlite3.Connection:
         from backend.investigation_creation.execution_health import FencedConnection
         conn = sqlite3.connect(self.db_path, timeout=30, factory=FencedConnection)
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.row_factory = sqlite3.Row
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _init_db(self) -> None:
         # The API and the persistent worker share this file. WAL lets short
@@ -755,12 +761,15 @@ class JobStore:
         fields.append("updated_at = ?")
         values.append(now)
         values.append(job_id)
-        with self._lock, self._connect() as conn:
+        def write(conn):
             conn.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?", values)
+
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="job_database")
 
     def advance_creator_checkpoint(self, job_id: str, epoch: int, previous: str, updated: str) -> None:
         """Fence a completed page to the task attempt that actually ingested it."""
-        with self._lock, self._connect() as conn:
+        def write(conn):
             changed = conn.execute(
                 """UPDATE jobs SET creator_checkpoint = ? WHERE id = ?
                    AND COALESCE(creator_checkpoint, '') = ?
@@ -770,6 +779,9 @@ class JobStore:
             if changed.rowcount != 1:
                 raise RuntimeError("主页续抓断点已变更，请重新读取任务进度")
 
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="job_database")
+
     def control(self, job_id: str) -> dict:
         job = self.get(job_id)
         if not job:
@@ -777,7 +789,7 @@ class JobStore:
         return dict(job.get("control") or DEFAULT_CONTROL)
 
     def update_control(self, job_id: str, **kwargs) -> dict:
-        with self._lock, self._connect() as conn:
+        def write(conn):
             row = conn.execute("SELECT control FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(job_id)
@@ -789,6 +801,9 @@ class JobStore:
                 (json.dumps(control, ensure_ascii=False), now, job_id),
             )
             return dict(control)
+
+        return run_sql_transaction(self._connect, write, lock=self._lock,
+                                   reason="job_database")
 
     def log(
         self,
@@ -821,7 +836,7 @@ class JobStore:
                 default_action,
             ) = self._warning_metadata(message)
         resolved_retryable = default_retryable if retryable is None else retryable
-        with self._lock, self._connect() as conn:
+        def write(conn):
             conn.execute(
                 """INSERT INTO job_logs (
                        job_id, time, stage, level, message,
@@ -840,6 +855,9 @@ class JobStore:
                 ),
             )
             conn.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
+
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="job_database")
 
     def archive(self, job_id: str) -> None:
         now = datetime.now().isoformat(timespec="seconds")

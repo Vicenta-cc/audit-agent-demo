@@ -127,6 +127,6 @@ def test_reopen_detects_replaced_upload_coverage(upload_reporting, monkeypatch):
     store = ReportStore(state.reports.db_path)
     manifest = deepcopy(store.get_source_snapshot(result.report_version_id))
     manifest["statistics"]["source_coverage"]["uploaded_materials"][0]["filename"] = "replaced.png"
-    monkeypatch.setattr(store, "get_source_snapshot", lambda _: manifest)
+    monkeypatch.setattr(store, "get_source_snapshot", lambda _, *, connection=None: manifest)
     with pytest.raises(ReportGenerationError, match="Snapshot hash"):
         store.load_immutable_snapshot(result.report_version_id)

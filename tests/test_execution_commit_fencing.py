@@ -36,7 +36,7 @@ def test_claim_replaced_while_job_write_waits_rolls_back(store, tmp_path, monkey
     connect = jobs._connect
     def traced():
         db = connect()
-        db.set_trace_callback(lambda sql: began.set() if sql.startswith('UPDATE jobs') else None)
+        db.set_trace_callback(lambda sql: began.set() if sql == 'BEGIN IMMEDIATE' else None)
         return db
     monkeypatch.setattr(jobs, '_connect', traced)
     lease = _LeaseHeartbeat(store, 'run', 'claim', interval_seconds=30)
@@ -134,7 +134,7 @@ def test_other_task_heartbeat_advances_during_target_write_wait(store, tmp_path,
     original = jobs._connect
     def connect():
         connection = original()
-        connection.set_trace_callback(lambda sql: began.set() if sql.startswith('UPDATE jobs') else None)
+        connection.set_trace_callback(lambda sql: began.set() if sql == 'BEGIN IMMEDIATE' else None)
         return connection
     monkeypatch.setattr(jobs, '_connect', connect)
     with _LeaseHeartbeat(store, 'run', 'claim', interval_seconds=30) as lease:

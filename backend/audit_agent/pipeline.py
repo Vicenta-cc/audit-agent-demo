@@ -880,6 +880,7 @@ class AuditPipeline:
                             request.platform,
                             subject_key,
                             analyze_limit=analyze_limit,
+                            retry_check=wait_if_analysis_paused,
                         )
                         if claim is False:
                             analyzed_ids.add(subject_key)
@@ -948,6 +949,7 @@ class AuditPipeline:
                             request.platform,
                             subject_key,
                             analyze_limit=analyze_limit,
+                            retry_check=wait_if_analysis_paused,
                         )
                         if claim is False:
                             analyzed_ids.add(subject.note_id)
@@ -1853,6 +1855,7 @@ class AuditPipeline:
                                 output.platform,
                                 subject_key,
                                 analyze_limit=analyze_limit,
+                                retry_check=wait_if_analysis_paused,
                             )
                             if claim is False:
                                 analyzed_ids.add(subject.note_id)
@@ -2651,6 +2654,13 @@ class AuditPipeline:
             if self._analysis_media_scope() == "image_text" and not getattr(self, "_upload_manifest", None):
                 job_store.log(self.job_id, "继续分析范围：仅分析图文内容，视频内容将跳过")
             job_store.log(self.job_id, f"继续分析开始：待处理 {len(refs)} 条")
+            def analysis_can_continue():
+                if settings.app_auth_mode == "required":
+                    self._assert_collection_execution()
+                current = job_store.control(self.job_id)
+                return not any(current.get(key) for key in (
+                    "stop_all_requested", "analysis_stop_requested", "analysis_paused"))
+
             batch_size = max(1, analysis_batch_size)
             for batch_start in range(0, len(refs), batch_size):
                 if settings.app_auth_mode == "required":
@@ -2687,6 +2697,7 @@ class AuditPipeline:
                                 platform,
                                 subject_key,
                                 analyze_limit=max(0, analyze_limit),
+                                retry_check=analysis_can_continue,
                             )
                             if claim is False:
                                 continue

@@ -81,15 +81,16 @@ def test_clean_startup_retry_waits_for_original_account(setup, tmp_path, monkeyp
                 return after_retry(claimed, route, directory)
             operation = current_read_operation()
             if kind == 'launch_busy':
-                store = AdmissionStore(tmp_path/'launch.db', enabled=False)
-                connection = sqlite3.connect(store.db_path, timeout=0)
-                monkeypatch.setattr(store, 'connect', lambda **kw: connection)
+                from backend.audit_agent.account_operation_guard import current_protected_account_binding
+                store = s.admission
+                account_db, identity = current_protected_account_binding()
+                original_connect = store.connect
+                monkeypatch.setattr(store, 'connect', lambda **kw: original_connect(timeout=0))
                 with sqlite3.connect(store.db_path) as blocker:
                     blocker.execute('BEGIN IMMEDIATE')
                     try:
-                        with store._collection_launch_transaction(s.health.run_id, s.health.claim_token,
-                                dict(operation_token=operation.identity.operation_token, account_id=first), typed=True) as db:
-                            db.execute('BEGIN IMMEDIATE')
+                        store.collection_launch(s.health.run_id, s.health.claim_token,
+                            account_id=first, operation_identity=identity, account_db=account_db)
                     except CollectionLaunchUncommitted as error:
                         operation.register_uncommitted_launch(error, route=route, health=s.health)
                         raise

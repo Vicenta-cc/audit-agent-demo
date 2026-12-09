@@ -20,36 +20,44 @@ def busy():
     return error
 
 
-@pytest.mark.parametrize('mode', ['busy', 'rollback_failed', 'close_failed', 'commit_lost', 'commit_busy', 'non_native'])
+@pytest.mark.parametrize('mode', ['busy', 'rollback_failed', 'rollback_incomplete', 'close_failed', 'commit_lost', 'commit_busy', 'non_native'])
 def test_launch_transaction_only_proves_precommit_native_busy(tmp_path, monkeypatch, mode):
     store = AdmissionStore(tmp_path/'control.db', enabled=False)
-    raw = sqlite3.connect(store.db_path)
-    raw.execute('CREATE TABLE marker(value TEXT)')
-    raw.commit()
-    class Connection:
+    with store.connect() as db:
+        store.reserve(db, owner='owner', task_id='run', kind='investigation', key='key', payload={}, job_id='job')
+    store.start('run', 'claim')
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            result = super().execute(sql, *args)
+            if sql.startswith("UPDATE task_admissions SET collection_phase") and mode not in {'commit_lost', 'commit_busy'}:
+                raise sqlite3.OperationalError('database is locked') if mode == 'non_native' else busy()
+            return result
         def commit(self):
             if mode == 'commit_busy':
                 raise busy()
-            raw.commit()
+            super().commit()
             if mode == 'commit_lost':
                 raise sqlite3.OperationalError('lost commit response')
         def rollback(self):
             if mode == 'rollback_failed':
                 raise RuntimeError('rollback failed')
-            raw.rollback()
+            if mode != 'rollback_incomplete':
+                super().rollback()
         def close(self):
-            raw.close()
+            super().close()
             if mode == 'close_failed':
                 raise RuntimeError('close failed')
-    monkeypatch.setattr(store, 'connect', lambda **kw: Connection())
+    def connect(**kw):
+        db = sqlite3.connect(store.db_path, factory=Connection)
+        db.row_factory = sqlite3.Row
+        return db
+    monkeypatch.setattr(store, 'connect', connect)
     with pytest.raises(Exception) as caught:
-        with store._collection_launch_transaction('run', 'claim', {'operation_token':'op'}, typed=True):
-            raw.execute("INSERT INTO marker VALUES('written')")
-            if mode not in {'commit_lost', 'commit_busy'}:
-                raise sqlite3.OperationalError('database is locked') if mode == 'non_native' else busy()
+        store.collection_launch('run', 'claim')
     assert isinstance(caught.value, CollectionLaunchUncommitted) == (mode == 'busy')
     with sqlite3.connect(store.db_path) as db:
-        assert db.execute('SELECT count(*) FROM marker').fetchone()[0] == (mode == 'commit_lost')
+        phase = db.execute("SELECT collection_phase FROM task_admissions WHERE task_id='run'").fetchone()[0]
+        assert (phase == 'MAY_HAVE_STARTED') == (mode == 'commit_lost')
 
 
 def test_real_native_busy_rolls_back_closes_and_does_not_write(tmp_path, monkeypatch):
@@ -59,8 +67,7 @@ def test_real_native_busy_rolls_back_closes_and_does_not_write(tmp_path, monkeyp
     with sqlite3.connect(store.db_path) as blocker:
         blocker.execute('BEGIN IMMEDIATE')
         with pytest.raises(CollectionLaunchUncommitted):
-            with store._collection_launch_transaction('run', 'claim', {}, typed=True) as db:
-                db.execute('BEGIN IMMEDIATE')
+            store.collection_launch('run', 'claim')
     with pytest.raises(sqlite3.ProgrammingError):
         raw.execute('SELECT 1')
 
@@ -121,3 +128,53 @@ def test_issue_refusal_before_read_settles_but_does_not_replay(setup, monkeypatc
     attempt, = s.recovery.snapshot()['attempts'].values()
     assert attempt['outcome'] == Outcome.NOT_STARTED.value
     assert s.recovery.snapshot()['auth_failures'] == 0
+
+
+@pytest.mark.parametrize('stage', ['pragma', 'attach'])
+def test_admission_connection_setup_failure_closes(tmp_path, monkeypatch, stage):
+    store = AdmissionStore(tmp_path/'control.db', enabled=False)
+    store.enabled = True
+    store.auth_db = tmp_path/'auth.db'
+    closed = []
+    class BrokenSetup:
+        def execute(self, sql, *args):
+            if sql.startswith('PRAGMA' if stage == 'pragma' else 'ATTACH'):
+                raise sqlite3.OperationalError('setup failure')
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: BrokenSetup())
+    with pytest.raises(sqlite3.OperationalError, match='setup failure'):
+        store.connect()
+    assert closed == [True]
+
+
+@pytest.mark.parametrize('cleanup', ['clean', 'rollback_failed', 'close_failed'])
+def test_launch_helper_deadline_exhaustion_proof_requires_closed_attempt(tmp_path, monkeypatch, cleanup):
+    import time
+    from backend.investigation_creation.execution_health import health_context
+    from tests.test_sql_transaction import Health
+    store = AdmissionStore(tmp_path/'control.db', enabled=False)
+    attempts = []
+    class Connection(sqlite3.Connection):
+        def rollback(self):
+            super().rollback()
+            if cleanup == 'rollback_failed':
+                raise RuntimeError('rollback failed')
+        def close(self):
+            super().close()
+            if cleanup == 'close_failed':
+                raise RuntimeError('close failed')
+    def connect(**kwargs):
+        attempts.append(1)
+        return sqlite3.connect(store.db_path, timeout=0, factory=Connection)
+    monkeypatch.setattr(store, 'connect', connect)
+    health = Health()
+    health.deadline = time.monotonic() + .025
+    with sqlite3.connect(store.db_path) as blocker:
+        blocker.execute('BEGIN IMMEDIATE')
+        with health_context(health), pytest.raises(Exception) as caught:
+            store.collection_launch('run', 'claim')
+    assert isinstance(caught.value, CollectionLaunchUncommitted) == (cleanup == 'clean')
+    assert len(attempts) >= 1
+    if cleanup != 'clean':
+        assert len(attempts) == 1

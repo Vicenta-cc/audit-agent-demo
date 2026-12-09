@@ -18,6 +18,8 @@ from backend.task_admission.store import AdmissionError
 @pytest.fixture
 def launch_setup(pool_setup, monkeypatch):
     item=pool_setup
+    import time
+    item.health.deadline = time.monotonic() + 5
     with item.admission.connect() as db:
         db.execute('UPDATE task_admissions SET payload_json=? WHERE task_id=?',
                    (json.dumps(dict(platform='dy',crawl_mode='search',collection_recovery_protocol=1)),'run'))

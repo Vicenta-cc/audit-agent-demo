@@ -10,6 +10,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Callable, Iterable
 
+from backend.investigation_creation.execution_health import run_sql_transaction
+
 from . import monitored_risk
 from .config import settings
 from .creator_url import account_identity_text, douyin_author_profile_url
@@ -218,9 +220,8 @@ class AuditResultStore:
         assignments = ", ".join(f"{column} = excluded.{column}" for column in update_columns)
         values = [payload[column] for column in columns]
 
-        with self._lock, self._connect() as conn:
+        def write(conn):
             # Serialize the archive check with this write so deletion cannot race a late result.
-            conn.execute("BEGIN IMMEDIATE")
             if self._job_is_archived(conn, job_id):
                 return {}
             conn.execute(
@@ -235,6 +236,10 @@ class AuditResultStore:
                 "SELECT * FROM audit_results WHERE job_id = ? AND content_key = ?",
                 (job_id, stable_content_key),
             ).fetchone()
+            return row
+
+        row = run_sql_transaction(self._connect, write, lock=self._lock,
+                                  reason="audit_result_database")
         return self._row_to_item(row) if row else {}
 
     def list_results(
@@ -1811,7 +1816,7 @@ class IngestionStore:
         if self._task_scope(task_id, platform, content_key) is not None:
             return self.mark_task_content_status(task_id, platform, content_key, status,
                 result_path=result_path, audit_result_id=audit_result_id)
-        with self._lock, self._connect() as conn:
+        def write(conn):
             conn.execute(
                 """
                 UPDATE contents
@@ -1838,6 +1843,9 @@ class IngestionStore:
                         (status, result_path, audit_result_id, utc_now(), task_id, int(row["id"])),
                     )
 
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="analysis_status_database")
+
     def claim_content_for_analysis(
         self,
         task_id: str,
@@ -1845,6 +1853,7 @@ class IngestionStore:
         content_key: str,
         *,
         analyze_limit: int = 0,
+        retry_check: Callable[[], bool] | None = None,
     ) -> bool | None:
         """Atomically claim one task/content row for a single analysis worker.
 
@@ -1853,9 +1862,17 @@ class IngestionStore:
         """
         if not task_id or not content_key:
             return False
+        from backend.investigation_creation.execution_health import current_health
+        health = current_health()
+        controller = (getattr(health, 'collection_wait_controller', None)
+                      if health is not None and getattr(health, 'collection_wait_enabled', True)
+                      else None)
+        retry_allowed = (controller is not None and controller.health is health
+                         and callable(retry_check))
+        from .collection_wait import RecoveryWaitExhausted
         scope = self._task_scope(task_id, platform, content_key)
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+
+        def write(conn):
             row = conn.execute(
                 "SELECT id FROM contents WHERE platform = ? AND content_key = ?",
                 (platform, content_key),
@@ -1904,6 +1921,16 @@ class IngestionStore:
                 )
             return True
 
+        try:
+            return run_sql_transaction(
+                self._connect, write, lock=self._lock,
+                retry_check=retry_check, reason="analysis_claim_database",
+                retry_allowed=retry_allowed,
+            )
+        except RecoveryWaitExhausted as error:
+            from .collection_recovery_runner import RecoveryDeferred
+            raise RecoveryDeferred(error.reason) from error
+
     def mark_task_content_status(
         self,
         task_id: str,
@@ -1916,7 +1943,7 @@ class IngestionStore:
         if not task_id or not content_key:
             return
         self._task_scope(task_id, platform, content_key)
-        with self._lock, self._connect() as conn:
+        def write(conn):
             row = conn.execute(
                 "SELECT id FROM contents WHERE platform = ? AND content_key = ?",
                 (platform, content_key),
@@ -1934,6 +1961,9 @@ class IngestionStore:
                 """,
                 (status, result_path, audit_result_id, utc_now(), task_id, int(row["id"])),
             )
+
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="analysis_status_database")
 
     def reset_analyzing_for_task(self, task_id: str) -> int:
         with self._lock, self._connect() as conn:

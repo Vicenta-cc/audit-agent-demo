@@ -179,7 +179,7 @@ def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario=
                 time.sleep(max(0, issued[-1].expires_at - time.time()) + .03)
             return original_launch(*a, **kw)
         monkeypatch.setattr(execution, 'launch_crawler', delayed_launch)
-    if scenario in {'launch_busy', 'committed_before_popen', 'commit_lost'}:
+    if scenario in {'launch_busy', 'launch_busy_exhaust', 'committed_before_popen', 'commit_lost'}:
         from backend.task_admission.store import AdmissionStore
         original_collection_launch = AdmissionStore.collection_launch
         injected = []
@@ -187,10 +187,56 @@ def install_real_child(request, creation_stack, tmp_path, monkeypatch, scenario=
             if len(issued) != 3 or injected:
                 return original_collection_launch(store, *args, **kwargs)
             injected.append(True)
-            if scenario == 'launch_busy':
+            if scenario == 'launch_busy_exhaust':
                 with sqlite3.connect(store.db_path) as blocker:
                     blocker.execute('BEGIN IMMEDIATE')
                     return original_collection_launch(store, *args, **kwargs)
+            if scenario == 'launch_busy':
+                import threading
+                from backend.investigation_creation.execution_health import current_health
+                controller = current_health().collection_wait_controller
+                before_used = controller.used_ms
+                ready, saw_busy, release = threading.Event(), threading.Event(), threading.Event()
+                errors = []
+                def hold_writer():
+                    try:
+                        with sqlite3.connect(store.db_path) as blocker:
+                            blocker.execute('BEGIN IMMEDIATE')
+                            ready.set()
+                            assert saw_busy.wait(5), 'no native BUSY observed'
+                            blocker.rollback()
+                            release.set()
+                    except BaseException as error:
+                        errors.append(error)
+                thread = threading.Thread(target=hold_writer)
+                thread.start()
+                assert ready.wait(5)
+                connect = store.connect
+                class ObservedConnection:
+                    def __init__(self, raw):
+                        self.raw = raw
+                    def __getattr__(self, name):
+                        return getattr(self.raw, name)
+                    def execute(self, sql, *values):
+                        try:
+                            return self.raw.execute(sql, *values)
+                        except sqlite3.OperationalError as error:
+                            if (sql == 'BEGIN IMMEDIATE'
+                                    and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_BUSY):
+                                saw_busy.set()
+                            raise
+                try:
+                    with monkeypatch.context() as patch:
+                        patch.setattr(store, 'connect', lambda **kw: ObservedConnection(connect(**kw)))
+                        result = original_collection_launch(store, *args, **kwargs)
+                    assert release.is_set() and saw_busy.is_set()
+                    assert current_health().collection_wait_controller is controller
+                    assert controller.used_ms >= before_used and controller.limit_ms == 3000
+                    return result
+                finally:
+                    saw_busy.set()
+                    thread.join(5)
+                    assert not thread.is_alive() and not errors
             result = original_collection_launch(store, *args, **kwargs)
             if scenario == 'commit_lost':
                 raise sqlite3.OperationalError('actual commit succeeded but response was lost')
@@ -218,10 +264,10 @@ def test_real_startup_recovers_to_unique_report(request, creation_stack, content
     attempts = list(state['attempts'].values())
     assert all(attempt['status'] == 'settled' for attempt in attempts)
     not_started = [a for a in attempts if a.get('outcome') == 'not_started']
-    assert len(not_started) == int(scenario == 'launch_busy')
+    assert len(not_started) == 0
     assert all('read_result' not in a for a in not_started)
-    if not_started:
-        assert len(pipelines) == 1  # Same invocation, unchanged budget.
+    if scenario == 'launch_busy':
+        assert len(pipelines) == 1  # Same invocation and SQL retry, unchanged budget.
     failed = [a for a in attempts if a.get('read_result', {}).get('receipt', {}).get('status') == 'failed']
     assert len(failed) == int(scenario not in {'normal', 'prepare_delayed', 'launch_busy'})
     assert all(a['read_result']['receipt']['kind'] == 'startup_rejected' for a in failed)
@@ -274,3 +320,21 @@ def test_real_startup_control_fence_prevents_next_child(request, creation_stack,
     assert not reports
     assert len(children) == len(reads) == 2
     assert all(child.poll() is not None for child in children)
+
+
+def test_real_startup_persistent_launch_busy_exhausts_without_replay(request, creation_stack, content,
+        tmp_path, monkeypatch, ordinary_confirmed):
+    workflow, reads, children = install_real_child(request, creation_stack, tmp_path, monkeypatch, 'launch_busy_exhaust')
+    worker, adapter, crawler, model, events, pipelines, reports, report_store = workflow
+    result = worker.run_once()
+    assert result.status.value == 'INTERRUPTED'
+    assert result.error_code == 'collection_recovery_wait_budget_exhausted'
+    assert not reports and len(children) == 2 and len(reads) == 3
+    assert all(child.poll() is not None for child in children)
+    with sqlite3.connect(worker.store.db_path) as db:
+        state = json.loads(db.execute('SELECT state FROM collection_recovery_runs WHERE run_id=?',
+            (result.id,)).fetchone()[0])
+    pending = [(key, a) for key, a in state['attempts'].items() if a['status'] != 'settled']
+    assert len(pending) == 1 and pending[0][0] == reads[-1][2]
+    assert pending[0][1].get('outcome') != 'not_started'
+    assert worker.run_once() is None and len(children) == 2

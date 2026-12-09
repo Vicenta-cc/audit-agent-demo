@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from .execution import collection_recovery_protocol
 from backend.audit_agent.config import settings
 from backend.investigation_creation.errors import InvestigationCreationError
+from backend.investigation_creation.execution_health import run_sql_transaction
 
 
 DAILY_TASK_LIMIT = 6
@@ -157,15 +158,28 @@ class AdmissionStore:
                            ("operation_token", "begin_nonce", "account_id", "job_id", "owner_id"))
                     or operation_identity.get("account_id") != account_id):
                 raise AdmissionError("采集操作身份不匹配。", code="EXECUTION_FENCED")
-        with self._collection_launch_transaction(task_id, token, operation_identity, typed=typed) as db:
-            account_schema = None
-            if typed:
+        account_schema = None
+
+        def connect():
+            nonlocal account_schema
+            db = self.connect(timeout=.2 if typed else 30)
+            try:
+                needs_account = typed
+                if not typed and self.enabled:
+                    row = db.execute("SELECT resource_account_id FROM task_admissions "
+                                     "WHERE task_id=? AND state='RESERVED'", (task_id,)).fetchone()
+                    needs_account = bool(row and row[0])
+                if needs_account and not any(Path(row[2]).resolve() == self.account_db
+                                     for row in db.execute("PRAGMA database_list")):
+                    db.execute("ATTACH DATABASE ? AS admission_accounts", (str(self.account_db),))
                 account_schema = next((str(row[1]) for row in db.execute("PRAGMA database_list")
                                        if Path(row[2]).resolve() == self.account_db), None)
-                if account_schema is None:
-                    db.execute("ATTACH DATABASE ? AS admission_accounts", (str(self.account_db),))
-                    account_schema = "admission_accounts"
-            db.execute("BEGIN IMMEDIATE")
+                return db
+            except BaseException:
+                db.close()
+                raise
+
+        def write(db):
             row = db.execute(
                 "SELECT * FROM task_admissions WHERE task_id=? AND state='RESERVED'",
                 (task_id,),
@@ -197,6 +211,8 @@ class AdmissionStore:
                     raise AdmissionError("采集操作已失效。", code="EXECUTION_FENCED")
                 self.validate_user(db, row["owner_id"], account_id)
             else:
+                if self.enabled and row["resource_account_id"] and account_schema is None:
+                    raise AdmissionError("采集账号绑定已变更。", code="EXECUTION_FENCED")
                 self.validate_user(db, row["owner_id"], row["resource_account_id"])
             first = row["collection_phase"] == "NOT_STARTED"
             db.execute(
@@ -205,29 +221,12 @@ class AdmissionStore:
             )
             return first
 
-    @contextmanager
-    def _collection_launch_transaction(self, task_id, token, operation_identity, *, typed):
-        # Only this startup write exposes a no-commit capability. In particular,
-        # an exception from COMMIT is never converted, even after rollback.
-        db = self.connect(timeout=.2 if typed else 30)
-        committing = False
         try:
-            yield db
-            committing = True
-            db.commit()
-        except BaseException as error:
-            safe = False
-            try:
-                db.rollback()
-                safe = True
-            finally:
-                db.close()
-            if (safe and not committing and isinstance(error, sqlite3.OperationalError)
-                    and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_BUSY):
+            return run_sql_transaction(connect, write, reason="collection_launch_database")
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sql_transaction_uncommitted", False):
                 raise CollectionLaunchUncommitted(task_id, token, operation_identity) from error
             raise
-        else:
-            db.close()
 
     def system_fault(self, task_id, token, reason, *, launch_rejected=False):
         with self.connect() as db:
@@ -257,21 +256,25 @@ class AdmissionStore:
         # that project cancellation or recovery state. _crawler_account_scope
         # performs a separate read when the database is not attached.
         db = sqlite3.connect(self.db_path, timeout=timeout)
-        db.row_factory = sqlite3.Row
-        db.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
-        if self.enabled and self.auth_db != self.db_path:
-            db.execute("ATTACH DATABASE ? AS admission_auth", (str(self.auth_db),))
-        if (
-            attach_account_db
-            and
-            self.enabled
-            and self.account_db != self.db_path
-            and self.account_db != self.auth_db
-        ):
-            db.execute(
-                "ATTACH DATABASE ? AS admission_accounts", (str(self.account_db),)
-            )
-        return db
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
+            if self.enabled and self.auth_db != self.db_path:
+                db.execute("ATTACH DATABASE ? AS admission_auth", (str(self.auth_db),))
+            if (
+                attach_account_db
+                and
+                self.enabled
+                and self.account_db != self.db_path
+                and self.account_db != self.auth_db
+            ):
+                db.execute(
+                    "ATTACH DATABASE ? AS admission_accounts", (str(self.account_db),)
+                )
+            return db
+        except BaseException:
+            db.close()
+            raise
 
     def now(self):
         return self.clock().astimezone(timezone.utc).isoformat()
@@ -616,8 +619,7 @@ class AdmissionStore:
     def publication(self, job_id, report_id, token):
         # Durable intent serializes cancellation BEFORE touching the report DB.
         # A crash after intent leaves RESERVED; recovery checks this exact version.
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        def write(db):
             row = db.execute(
                 "SELECT * FROM task_admissions WHERE job_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
                 (job_id,),
@@ -642,9 +644,12 @@ class AdmissionStore:
                 "UPDATE task_admissions SET decision='PUBLISHING',report_version_id=?,updated_at=? WHERE id=?",
                 (report_id, self.now(), row["id"]),
             )
+            return row["id"]
+
+        admission_id = run_sql_transaction(self.connect, write, reason="publication_intent_database")
         yield
         with self.connect() as db:
             db.execute(
                 "UPDATE task_admissions SET decision='PUBLISHED',updated_at=? WHERE id=? AND decision='PUBLISHING'",
-                (self.now(), row["id"]),
+                (self.now(), admission_id),
             )
