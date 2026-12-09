@@ -140,6 +140,9 @@ def test_worker_interrupts_real_pipeline_on_internal_receipt_failure(creation_st
     assert result.status.value == 'INTERRUPTED'
     assert result.error_code == 'pipeline_result_unknown'
     assert len(calls) == 1, result.error_message
+    assert 'cause=filesystem' in result.error_message and 'errno=5' in result.error_message
+    assert 'provider success receipt failed' not in result.error_message
+    assert app_store_message(creation_stack, run.id) == result.error_message
     state = adapter.get_job_state(result.job_id)
     assert state['task_stats']['failed_analysis_count'] == 0
     assert not state['audit_results']
@@ -426,6 +429,8 @@ def test_worker_interrupts_on_real_receipt_run_writer_contention(creation_stack,
     assert isinstance(failures[0], AnalysisPersistenceError)
     assert isinstance(failures[0].__cause__, RunFenceBusy)
     assert failures[0].__cause__.run_connection_closed
+    assert 'cause=run_fence_busy' in result.error_message and 'sqlite_errorcode=5' in result.error_message
+    assert app_store_message(creation_stack, run.id) == result.error_message
     state = adapter.get_job_state(result.job_id)
     assert state['task_stats']['failed_analysis_count'] == 0
     assert not state['audit_results']
@@ -449,3 +454,65 @@ def test_receipt_run_fence_preserves_control_identity(claim, tmp_path, monkeypat
             AuditPipeline._write_execution_json(SimpleNamespace(_execution_health=claim.health), path, {})
     assert caught.value is error
     assert not path.exists()
+
+
+@pytest.mark.parametrize('writer', ['receipt', 'execution_json'])
+def test_native_fence_cantopen_is_not_a_post_failure(creation_stack, tmp_path, monkeypatch, writer):
+    import inspect
+    import json
+    import sqlite3
+    from test_upload_worker_contract import prepared
+    from backend.audit_agent.pipeline import AuditPipeline
+    from backend.audit_agent.comment_media_execution import save_text_receipt
+    from backend.audit_agent import pipeline as module
+    real_connect = sqlite3.connect
+    calls, errors = [], []
+    def analyze(self, subject):
+        calls.append(subject.note_id)
+        def connect(database, *args, **kwargs):
+            caller = inspect.currentframe().f_back
+            if caller.f_code.co_name == 'commit_guard' and caller.f_code.co_filename.endswith('/execution_health.py'):
+                # Actual SQLite CANTOPEN; scoped to this publication fence only.
+                # Other Stores and subsequent failure recording remain healthy.
+                return real_connect(str(tmp_path / 'nonexistent-parent' / 'fence.sqlite3'), *args, **kwargs)
+            return real_connect(database, *args, **kwargs)
+        with monkeypatch.context() as local:
+            local.setattr(sqlite3, 'connect', connect)
+            try:
+                path = tmp_path / f'{subject.note_id}.json'
+                if writer == 'receipt':
+                    save_text_receipt(path, {'audit_status': 'completed'}, lambda: None, self._execution_health)
+                else:
+                    self._write_execution_json(path, {'audit_status': 'completed'})
+            except Exception as error:
+                errors.append({'type': type(error).__name__, 'sqlite_errorcode': getattr(error, 'sqlite_errorcode', None),
+                               'cause_type': type(error.__cause__).__name__ if error.__cause__ else None,
+                               'cause_sqlite_errorcode': getattr(error.__cause__, 'sqlite_errorcode', None)})
+                raise
+    monkeypatch.setattr(AuditPipeline, '_analyze_subject', analyze)
+    _, run, adapter, worker = prepared(creation_stack, count=2)
+    monkeypatch.setattr(module, 'job_store', adapter.job_store)
+    monkeypatch.setattr(module, 'IngestionStore', lambda: adapter.ingestion_store)
+    monkeypatch.setattr(module, 'AuditResultStore', lambda: adapter.audit_result_store)
+    result = worker._execute_claimed_run(run)
+    state = adapter.get_job_state(result.job_id)
+    evidence = {'writer': writer, 'run_status': result.status.value, 'run_error_code': result.error_code,
+                'calls': len(calls), 'errors': errors, 'failed_analysis_count': state['task_stats']['failed_analysis_count'],
+                'report_version': result.report_version_id, 'results_count': len(state['audit_results'])}
+    (tmp_path / 'native-fence-result.json').write_text(json.dumps(evidence, indent=2))
+    assert result.status.value == 'INTERRUPTED', evidence
+    assert result.error_code == 'pipeline_result_unknown'
+    assert len(calls) == 1 and state['task_stats']['failed_analysis_count'] == 0
+
+    assert not result.report_version_id and not state['audit_results']
+    assert errors == [{'type': 'AnalysisPersistenceError', 'sqlite_errorcode': None,
+                       'cause_type': 'OperationalError', 'cause_sqlite_errorcode': 14}]
+    assert 'cause=sqlite' in result.error_message
+    assert 'sqlite_errorcode=14' in result.error_message
+    assert str(tmp_path) not in result.error_message
+    assert app_store_message(creation_stack, run.id) == result.error_message
+
+
+def app_store_message(stack, run_id):
+    # Read the durable Run, not just the exception object in the Worker stack.
+    return stack['app_service'].store.get_run_for_worker(run_id).error_message

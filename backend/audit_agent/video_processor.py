@@ -12,6 +12,7 @@ from pathlib import Path
 from time import perf_counter
 
 from .config import settings
+from .analysis_errors import audit_storage_write
 from .asr_chunks import transcribe_in_chunks
 from .remote_inference import RemoteInferenceClient
 from .xfyun_asr import XfyunASRClient
@@ -638,7 +639,8 @@ class DemoFrameExtractor:
 
     def extract_timeline_frames(self, video_path: Path, output_dir: Path, max_frames: int) -> list[dict]:
         _load_frame_deps()
-        output_dir.mkdir(parents=True, exist_ok=True)
+        with audit_storage_write():
+            output_dir.mkdir(parents=True, exist_ok=True)
         fps, total_frames, duration = self._video_meta(video_path)
         if total_frames <= 0:
             return []
@@ -679,7 +681,8 @@ class DemoFrameExtractor:
             target = output_dir / f"{frame_id}.png"
             source = Path(str(item["path"]))
             if source.resolve() != target.resolve():
-                shutil.copy2(source, target)
+                with audit_storage_write():
+                    shutil.copy2(source, target)
             frames.append({
                 "index": idx,
                 "frame_id": frame_id,
@@ -691,24 +694,25 @@ class DemoFrameExtractor:
                 "kind": "timeline_frame",
             })
 
-        (output_dir / "timeline_index.json").write_text(
-            json.dumps(
-                {
-                    "fps": fps,
-                    "duration": duration,
-                    "scene_threshold": settings.video_scene_threshold,
-                    "fps_floor_seconds": settings.video_fps_floor_seconds,
-                    "candidate_count": len(candidates),
-                    "deduped_count": len(deduped),
-                    "selected_count": len(frames),
-                    "extraction": extraction,
-                    "frames": frames,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        with audit_storage_write():
+            (output_dir / "timeline_index.json").write_text(
+                json.dumps(
+                    {
+                        "fps": fps,
+                        "duration": duration,
+                        "scene_threshold": settings.video_scene_threshold,
+                        "fps_floor_seconds": settings.video_fps_floor_seconds,
+                        "candidate_count": len(candidates),
+                        "deduped_count": len(deduped),
+                        "selected_count": len(frames),
+                        "extraction": extraction,
+                        "frames": frames,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         return frames
 
     def video_meta(self, video_path: Path) -> tuple[float, int, float]:
