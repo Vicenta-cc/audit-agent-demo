@@ -5,6 +5,7 @@ This is a stop signal, never a replacement for task, account or Route authority.
 from contextlib import contextmanager, ExitStack, nullcontext
 from contextvars import ContextVar
 import sqlite3
+import sys
 import threading
 import time
 
@@ -337,4 +338,9 @@ def publish_json(path, payload, *, health=None):
         with commit_guard(health):
             temporary.replace(path)
     finally:
-        temporary.unlink(missing_ok=True)
+        primary_error = sys.exc_info()[1]
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            if primary_error is None:
+                raise

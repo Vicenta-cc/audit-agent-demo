@@ -28,6 +28,7 @@ from .asr_chunks import ASROutOfMemoryError, is_asr_oom
 from .asset_utils import download_url_with_error, safe_filename_from_url, split_csv_urls
 from backend.investigation_creation.errors import InvestigationCreationError
 from .collection_wait import RecoveryWaitExhausted
+from .analysis_errors import AnalysisPersistenceError, audit_storage_write
 from .collection_recovery_runner import RecoveryDeferred
 from .crawler_route import CollectionRouteError, get_current_route_context, acquire_route_execution, route_execution_context
 from .config import settings
@@ -896,7 +897,7 @@ class AuditPipeline:
                         except CollectionRouteError as exc:
                             defer_stream_subject(subject, subject_key, exc)
                             continue
-                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
                             raise
                         except Exception as exc:
                             self._record_subject_failure(request.platform, subject_key, subject, exc)
@@ -967,7 +968,7 @@ class AuditPipeline:
                         except CollectionRouteError as exc:
                             defer_stream_subject(subject, subject_key, exc)
                             continue
-                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
                             raise
                         except Exception as exc:
                             self._record_subject_failure(request.platform, subject_key, subject, exc)
@@ -1044,8 +1045,8 @@ class AuditPipeline:
                         # Preserve the recovery reason for the owning thread;
                         # a bounded authority wait is not a permanent user stop.
                         analysis_errors.append(exc)
-                    except (InvestigationCreationError, RecoveryWaitExhausted) as exc:
-                        # Hand the same control failure to the owner after thread cleanup.
+                    except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError) as exc:
+                        # Hand control/storage failures unchanged to the owner after cleanup.
                         analysis_errors.append(exc)
                     except CrawlerVerificationError as exc:
                         analysis_errors.append(exc)
@@ -1671,7 +1672,7 @@ class AuditPipeline:
                         stream_queue.put(None)
                         stream_analyzer.join()
                 for analysis_error in analysis_errors:
-                    if isinstance(analysis_error, (InvestigationCreationError, RecoveryWaitExhausted)):
+                    if isinstance(analysis_error, (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError)):
                         raise analysis_error
                 for analysis_error in analysis_errors:
                     if isinstance(analysis_error, (CrawlerVerificationError, CollectionRouteError)):
@@ -1876,7 +1877,7 @@ class AuditPipeline:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
                             raise
                         except Exception as exc:
                             self._record_subject_failure(output.platform, subject_key, subject, exc)
@@ -2038,7 +2039,7 @@ class AuditPipeline:
             first_error = getattr(self, "_stream_route_error", None) or exc
             self._record_route_block(first_error, caught_error=exc)
             raise first_error from None
-        except (InvestigationCreationError, RecoveryWaitExhausted):
+        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
             raise
         except Exception as exc:
             self._assert_geographic_lease()
@@ -2555,11 +2556,8 @@ class AuditPipeline:
         self._audit_gaps.append(gap)
         note_id = note_id or getattr(self, "_audit_note_id", "")
         folder = settings.outputs_dir / self.job_id / "audit_gaps"
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{note_id or 'content'}-{time_ns()}.json").write_text(
-            json.dumps({"note_id": note_id, "action": "skip_unit", **gap}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._write_execution_json(folder / f"{note_id or 'content'}-{time_ns()}.json",
+                                   {"note_id": note_id, "action": "skip_unit", **gap})
         job_store.log(self.job_id, f"笔记 {note_id}：{label}未完成，{reason}；继续其余部分",
                       level="warning", error_code=error_code, retryable=False, action="skip_unit")
         return gap
@@ -2721,7 +2719,7 @@ class AuditPipeline:
                             self._assert_authoritative_provider_healthy()
                         except CollectionRouteError:
                             raise
-                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
                             raise
                         except Exception as exc:
                             self._record_subject_failure(platform, subject_key, subject, exc)
@@ -2793,7 +2791,7 @@ class AuditPipeline:
         except CollectionRouteError as exc:
             self._record_route_block(exc)
             raise
-        except (InvestigationCreationError, RecoveryWaitExhausted):
+        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
             raise
         except Exception as exc:
             job_store.update(self.job_id, status="failed", analysis_status="failed", error=str(exc))
@@ -3991,11 +3989,10 @@ class AuditPipeline:
     def _write_execution_json(self, path: Path, payload: dict) -> None:
         from backend.investigation_creation.execution_health import publish_json
         health = getattr(self, "_execution_health", None)
-        if health is not None:
-            publish_json(path, payload, health=health)
-        else:
-            with self._geographic_commit_guard():
-                publish_json(path, payload)
+        with self._geographic_commit_guard() if health is None else nullcontext():
+            with audit_storage_write():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                publish_json(path, payload, health=health)
 
     def _resolve_source_root(self, source_output_id: str | None) -> Path:
         if not source_output_id:
@@ -4567,6 +4564,8 @@ class AuditPipeline:
                     )
                 ) if self._is_ruleset_v2() else None,
             )
+        except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+            raise
         except Exception as exc:
             self._record_audit_gap(exc, stage="fusion_audit", label="整帖汇总审核", source="post")
             audit = self._partial_fusion_result(subject, evidence_index)
@@ -5746,7 +5745,6 @@ class AuditPipeline:
             except FusionAuditContractError as exc:
                 elapsed = perf_counter() - started_at
                 diagnostic_dir = settings.outputs_dir / self.job_id / "assets" / note_id / "fusion_failures"
-                diagnostic_dir.mkdir(parents=True, exist_ok=True)
                 try:
                     valid_ids = sorted(self._fusion_visible_ids(prompt))
                 except (ValueError, IndexError, TypeError):
@@ -5761,11 +5759,13 @@ class AuditPipeline:
                     "raw_provider_response": raw_response,
                     "parsed_response": audit,
                 }
-                # Exclusive names retain earlier failures when a post is replayed.
+                # Exclusive creation retains earlier evidence even if timestamps collide.
                 diagnostic_path = diagnostic_dir / f"attempt-{attempt}-{time_ns()}.json"
-                with diagnostic_path.open("x", encoding="utf-8") as handle:
-                    diagnostic_path.chmod(0o600)
-                    json.dump(diagnostic, handle, ensure_ascii=False, indent=2)
+                with audit_storage_write():
+                    diagnostic_dir.mkdir(parents=True, exist_ok=True)
+                    with diagnostic_path.open("x", encoding="utf-8") as handle:
+                        diagnostic_path.chmod(0o600)
+                        json.dump(diagnostic, handle, ensure_ascii=False, indent=2)
                 diagnostic_refs.append({
                     "note_id": note_id, "attempt": attempt, "error_code": "fusion_contract_invalid",
                     "path": str(diagnostic_path.relative_to(settings.outputs_dir / self.job_id)),
@@ -7089,7 +7089,6 @@ class AuditPipeline:
 
     def _write_evidence_index(self, note_id: str, evidence_index: dict) -> Path:
         target = settings.outputs_dir / self.job_id / "assets" / note_id / "evidence_index.json"
-        target.parent.mkdir(parents=True, exist_ok=True)
         self._write_execution_json(target, evidence_index)
         return target
 
@@ -7541,13 +7540,14 @@ class AuditPipeline:
             # Persist each batch before another batch or fusion can fail. These
             # receipts are evidence, not an automatic cross-configuration cache.
             folder = settings.outputs_dir / self.job_id / "comment_audit_batches"
-            folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{subject.note_id}-{batch_index}-{time_ns()}.json"
             payload = {"note_id": subject.note_id, "batch": batch_index,
                        "results": result}
-            with path.open("x", encoding="utf-8") as handle:
-                path.chmod(0o600)
-                json.dump(payload, handle, ensure_ascii=False)
+            with audit_storage_write():
+                folder.mkdir(parents=True, exist_ok=True)
+                with path.open("x", encoding="utf-8") as handle:
+                    path.chmod(0o600)
+                    json.dump(payload, handle, ensure_ascii=False)
             return result
 
         batch_workers = max(1, min(4, settings.comment_audit_concurrency, len(batches)))
@@ -7833,6 +7833,8 @@ class AuditPipeline:
                         action="mark_batch_unreviewed",
                     )
                     continue
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     current = {}
                     error = str(exc)
@@ -7996,7 +7998,6 @@ class AuditPipeline:
 
     def _write_comment_id_failure(self, subject, comments, raw, attempt, batch_label):
         folder = settings.outputs_dir / self.job_id / "comment_audit_failures"
-        folder.mkdir(parents=True, exist_ok=True)
         record = {"note_id": subject.note_id, "batch": batch_label, "attempt": attempt,
                   "mapping": {f"C{i:02d}": c["comment_id"] for i, c in enumerate(comments, 1)},
                   "rule_code_mapping": (
@@ -8005,8 +8006,7 @@ class AuditPipeline:
                       else {}
                   ),
                   "response": raw}
-        (folder / f"{subject.note_id}-{time_ns()}.json").write_text(
-            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_execution_json(folder / f"{subject.note_id}-{time_ns()}.json", record)
 
     @staticmethod
     def _empty_comment_audit_result() -> dict:
@@ -9844,6 +9844,8 @@ class AuditPipeline:
                 })
             except CollectionRouteError:
                 raise
+            except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                raise
             except Exception as exc:
                 if authoritative_m3:
                     if isinstance(
@@ -9918,6 +9920,8 @@ class AuditPipeline:
                 })
             except CollectionRouteError:
                 raise
+            except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                raise
             except Exception as exc:
                 if authoritative_m3:
                     if isinstance(
@@ -9964,6 +9968,8 @@ class AuditPipeline:
                 idx = int(candidate.get("index") or 0)
                 try:
                     _, result = future.result()
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     if is_content_blocked(exc):
                         self._record_audit_gap(exc, stage="ocr_extraction", label=f"图片 {idx + 1} OCR 识别",
@@ -10126,6 +10132,8 @@ class AuditPipeline:
                     self._validate_authoritative_asr_configuration()
                 try:
                     transcript = self.audio.transcribe(audio_path)
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     if not authoritative_m3 or not self._asr_request_failure_code(exc):
                         raise
@@ -10179,6 +10187,8 @@ class AuditPipeline:
                     detail = getattr(self.audio, "last_extract_error", "") or "audio extraction failed"
                     errors.append(f"audio extraction failed: {detail}")
                     job_store.log(self.job_id, f"{video_label}：音频抽取失败：{detail}，跳过转写")
+        except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+            raise
         except Exception as exc:
             if is_content_blocked(exc) and audio_phase == "asr":
                 self._record_audit_gap(exc, stage="asr_transcription", label=f"{video_label}语音转写",
@@ -10346,6 +10356,8 @@ class AuditPipeline:
                 vlm_started = perf_counter()
                 try:
                     analysis = self._audit_review_sheet(job, authoritative_m3=authoritative_m3)
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     gap = self._record_audit_gap(
                         exc, stage="video_segment_audit", label=f"{video_label}第 {segment_idx} 段联合审核（画面/OCR/ASR）",
@@ -10423,6 +10435,8 @@ class AuditPipeline:
                     ],
                 })
 
+        except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+            raise
         except Exception as exc:
             if authoritative_m3:
                 if isinstance(exc, AuditProviderCallError):
@@ -10504,6 +10518,8 @@ class AuditPipeline:
                     state_id=f"video_{video_index + 1}_frame_{frame_idx:04d}",
                     log=lambda message: job_store.log(self.job_id, f"{video_label}：{message}"),
                 )
+            except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                raise
             except Exception as exc:
                 if not is_content_blocked(exc):
                     raise
@@ -10530,6 +10546,8 @@ class AuditPipeline:
                 idx = future_map[future]
                 try:
                     frame_idx, result = future.result()
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     results[idx] = {
                         "text": "",
@@ -11949,7 +11967,6 @@ class AuditPipeline:
             raw_payload["mms_raw"] = mms.pop("raw")
         if not raw_payload:
             return transcript
-        target.parent.mkdir(parents=True, exist_ok=True)
         self._write_execution_json(target, raw_payload)
         transcript["asr_raw_path"] = str(target)
         transcript["asr_raw_rel"] = self._to_job_rel(str(target), job_root)

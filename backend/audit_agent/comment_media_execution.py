@@ -6,6 +6,9 @@ from pathlib import Path
 import tempfile
 import time
 import errno
+import sys
+
+from .analysis_errors import audit_storage_write
 
 from backend.domain.comment_audit import merge_comment_media
 from backend.investigation_creation.execution_health import commit_guard
@@ -18,22 +21,29 @@ def _digest(value):
 
 
 def _save(path, value, check_active, health):
-    path.parent.mkdir(parents=True, exist_ok=True)
     pending = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
-            pending = Path(stream.name)
-            os.chmod(pending, 0o600)
-            json.dump(value, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
+        with audit_storage_write():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+                pending = Path(stream.name)
+                os.chmod(pending, 0o600)
+                json.dump(value, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
         check_active()
-        with commit_guard(health):
+        with audit_storage_write(), commit_guard(health):
             check_active()
             os.replace(pending, path)
     finally:
+        primary_error = sys.exc_info()[1]
         if pending is not None:
-            pending.unlink(missing_ok=True)
+            try:
+                with audit_storage_write():
+                    pending.unlink(missing_ok=True)
+            except Exception:
+                if primary_error is None:
+                    raise
 
 
 def text_receipt_path(root, subject, comment, media_summary, profile, inference_options=None):

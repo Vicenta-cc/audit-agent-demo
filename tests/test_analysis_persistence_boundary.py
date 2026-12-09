@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 from backend.investigation_creation.errors import InvestigationCreationError
 from backend.audit_agent.collection_wait import RecoveryWaitExhausted
+from backend.audit_agent.analysis_errors import AnalysisPersistenceError
 
 
 @pytest.fixture(params=['analyze_stream_ref', 'analyze_stream_batch', 'batch', '_resume_pending_analysis'])
@@ -41,12 +42,12 @@ def subject_block(request):
     return compile(ast.fix_missing_locations(module), str(source), 'exec')
 
 
-@pytest.mark.parametrize('failure', [None, 'model', 'json', 'result', 'status', 'lease', 'admission', 'budget'])
+@pytest.mark.parametrize('failure', [None, 'model', 'json', 'result', 'status', 'lease', 'admission', 'budget', 'storage', 'cancel'])
 def test_successful_model_is_not_reclassified_or_repeated(subject_block, failure, tmp_path):
     from backend.investigation_creation.errors import LeaseLostError
     from backend.task_admission.store import AdmissionError
     controls = {'lease': LeaseLostError('lost'), 'admission': AdmissionError('stopped'),
-                'budget': RecoveryWaitExhausted()}
+                'budget': RecoveryWaitExhausted(), 'storage': AnalysisPersistenceError('storage failed'), 'cancel': InterruptedError('cancelled')}
     error = controls.get(failure, OSError('isolated injected storage failure'))
     def step(name, value=None):
         return Mock(side_effect=error if failure == name or (failure in controls and name == 'model') else None, return_value=value)
@@ -58,7 +59,7 @@ def test_successful_model_is_not_reclassified_or_repeated(subject_block, failure
         _write_result_json=step('json', tmp_path / 'result.json'),
         _persist_audit_result=step('result', {'id': 1, 'note_id': 'one'}),
         _record_subject_failure=Mock())
-    env = dict(InvestigationCreationError=InvestigationCreationError, RecoveryWaitExhausted=RecoveryWaitExhausted, self=pipeline, subject=SimpleNamespace(note_id='one'), subject_key='one',
+    env = dict(AnalysisPersistenceError=AnalysisPersistenceError, InvestigationCreationError=InvestigationCreationError, RecoveryWaitExhausted=RecoveryWaitExhausted, self=pipeline, subject=SimpleNamespace(note_id='one'), subject_key='one',
         ref={}, subject_ref={}, request=SimpleNamespace(platform='dy'),
         output=SimpleNamespace(platform='dy'), platform='dy', analyze_limit=1,
         wait_if_analysis_paused=lambda: True, analysis_can_continue=lambda: True,
@@ -89,14 +90,14 @@ def test_successful_model_is_not_reclassified_or_repeated(subject_block, failure
 
 
 @pytest.mark.parametrize('entry', ['run', 'resume_pending_analysis'])
-@pytest.mark.parametrize('control', ['lease', 'admission', 'budget'])
+@pytest.mark.parametrize('control', ['lease', 'admission', 'budget', 'storage', 'cancel'])
 def test_real_pipeline_entry_preserves_control_error(tmp_path, monkeypatch, entry, control):
     from backend.audit_agent import pipeline
     from backend.audit_agent.job_store import JobStore
     from backend.investigation_creation.errors import LeaseLostError
     from backend.task_admission.store import AdmissionError
     errors = {'lease': LeaseLostError('lost'), 'admission': AdmissionError('stopped'),
-              'budget': RecoveryWaitExhausted()}
+              'budget': RecoveryWaitExhausted(), 'storage': AnalysisPersistenceError('storage failed'), 'cancel': InterruptedError('cancelled')}
     error = errors[control]
     jobs = JobStore(tmp_path / 'audit.sqlite3')
     jobs.create(job_id='task', platform='xhs', run_crawler=False)
@@ -126,7 +127,7 @@ from test_triage_account_rotation import env
 
 
 @pytest.mark.parametrize('delivery', ['ref', 'batch'])
-@pytest.mark.parametrize('control', ['lease', 'admission', 'budget'])
+@pytest.mark.parametrize('control', ['lease', 'admission', 'budget', 'storage', 'cancel'])
 def test_real_stream_thread_returns_original_control_without_stop_or_replay(env, monkeypatch, delivery, control):
     import inspect
     import threading
@@ -137,7 +138,7 @@ def test_real_stream_thread_returns_original_control_without_stop_or_replay(env,
     from test_triage_account_rotation import _run_pipeline
     error = {'lease': LeaseLostError('lost stream claim'),
              'admission': AdmissionError('stream admission stopped'),
-             'budget': RecoveryWaitExhausted()}[control]
+             'budget': RecoveryWaitExhausted(), 'storage': AnalysisPersistenceError('storage failed'), 'cancel': InterruptedError('cancelled')}[control]
     producer_done = threading.Event()
     calls, caller_names, threads, control_writes = [], [], [], []
     from backend.audit_agent.job_store import JobStore
@@ -149,10 +150,26 @@ def test_real_stream_thread_returns_original_control_without_stop_or_replay(env,
     subject_failures = Mock()
     monkeypatch.setattr(pipeline.AuditPipeline, '_record_subject_failure', subject_failures)
     def analyze(self, subject):
+        nonlocal error
         calls.append(subject.note_id)
         caller_names.append(inspect.currentframe().f_back.f_code.co_name)
         threads.append(threading.current_thread())
         assert producer_done.wait(5), 'producer must finish queueing before the control failure'
+        if control == 'storage':
+            from backend.audit_agent.comment_media_execution import save_text_receipt
+            original_replace = __import__('os').replace
+            def reject(source, target):
+                if str(target).endswith('h1-storage-receipt.json'):
+                    raise OSError(5, 'receipt write failed')
+                return original_replace(source, target)
+            with monkeypatch.context() as local:
+                local.setattr('os.replace', reject)
+                try:
+                    save_text_receipt(pipeline.settings.outputs_dir / 'h1-storage-receipt.json',
+                                      {'audit_status': 'completed'}, lambda: None, None)
+                except AnalysisPersistenceError as exc:
+                    error = exc
+                    raise
         raise error
     monkeypatch.setattr(pipeline.AuditPipeline, '_analyze_subject', analyze)
     monkeypatch.setattr(pipeline.settings, 'stream_crawl_analysis', True)

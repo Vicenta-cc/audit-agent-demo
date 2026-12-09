@@ -13,6 +13,10 @@ from time import monotonic
 from typing import Callable
 import math
 import os
+import sys
+from contextlib import contextmanager
+
+from .analysis_errors import audit_storage_write
 
 from PIL import Image
 
@@ -94,13 +98,31 @@ def _validate_animation_container(data: bytes, check: Callable[[], None]) -> Non
                 raise ValueError("truncated_webp_chunk")
 
 
+@contextmanager
+def _preparation_directory(output_dir):
+    with audit_storage_write():
+        output_dir.mkdir(parents=True, exist_ok=True)
+        temporary = TemporaryDirectory(prefix=".comment-media-", dir=output_dir)
+    try:
+        yield temporary.name
+    finally:
+        primary_error = sys.exc_info()[1]
+        try:
+            with audit_storage_write():
+                temporary.cleanup()
+        except Exception:
+            if primary_error is None:
+                raise
+
+
 def _publish_visual(target, output_dir, budget, check):
     check()
-    if target.stat().st_size > budget.max_output_bytes:
-        raise ValueError("output_byte_budget")
-    output_hash = sha256(target.read_bytes()).hexdigest()
-    destination = output_dir / f"{output_hash}.jpg"
-    os.replace(target, destination)
+    with audit_storage_write():
+        if target.stat().st_size > budget.max_output_bytes:
+            raise ValueError("output_byte_budget")
+        output_hash = sha256(target.read_bytes()).hexdigest()
+        destination = output_dir / f"{output_hash}.jpg"
+        os.replace(target, destination)
     return destination, output_hash
 
 
@@ -139,10 +161,10 @@ def _prepare_heic_primary(data, output_dir, budget, check, expected_hash):
         # orientation. Do not rotate a second time or decode auxiliary images.
         rgba = image.convert("RGBA")
         rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, BACKGROUND + (255,)), rgba).convert("RGB")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".comment-media-", dir=output_dir) as temp:
+        with _preparation_directory(output_dir) as temp:
             target = Path(temp) / "visual.jpg"
-            rgb.save(target, format="JPEG", quality=88)
+            with audit_storage_write():
+                rgb.save(target, format="JPEG", quality=88)
             destination, output_hash = _publish_visual(target, output_dir, budget, check)
     return dict(path=str(destination), source_hash=expected_hash, input_hash=output_hash,
                 revision=REVISION, kind="static", coverage="primary_image",
@@ -238,8 +260,7 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
         selected = sorted({0, count - 1, *(min(count - 1, bisect_right(starts, starts[-1] * i / 8) - 1) for i in range(1, 8))})
     else:
         selected = sorted({round((count - 1) * i / 8) for i in range(9)})
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".comment-media-", dir=output_dir) as temp:
+    with _preparation_directory(output_dir) as temp:
         temp = Path(temp)
         frames = []
         with decode(Image.open, BytesIO(data)) as image:
@@ -251,16 +272,19 @@ def prepare_comment_media(source: Path, output_dir: Path, *, budget: DecodeBudge
                 rgba = image.convert("RGBA")
                 rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, BACKGROUND + (255,)), rgba).convert("RGB")
                 path = temp / f"f{index:06d}.png"
-                rgb.save(path)
+                with audit_storage_write():
+                    rgb.save(path)
                 frames.append(dict(frame_id=f"f{index:06d}", source_index=index, path=str(path),
                                    timestamp=starts[index] / 1000 if reliable else None,
                                    time_label=f"{starts[index] / 1000:.3f}s" if reliable else f"frame {index}"))
         target = temp / "visual.jpg"
         if count == 1:
             with Image.open(frames[0]["path"]) as image:
-                image.save(target, format="JPEG", quality=88)
+                with audit_storage_write():
+                    image.save(target, format="JPEG", quality=88)
         else:
-            DemoFrameExtractor.create_contact_sheet(DemoFrameExtractor.__new__(DemoFrameExtractor), frames, target, columns=3, rows=3, strict=True)
+            with audit_storage_write():
+                DemoFrameExtractor.create_contact_sheet(DemoFrameExtractor.__new__(DemoFrameExtractor), frames, target, columns=3, rows=3, strict=True)
         destination, output_hash = _publish_visual(target, output_dir, budget, check)
     return dict(path=str(destination), source_hash=expected_hash, input_hash=output_hash,
                 revision=REVISION, source_frame_count=count,

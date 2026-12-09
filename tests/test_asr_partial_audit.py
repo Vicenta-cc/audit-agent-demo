@@ -105,8 +105,11 @@ def test_other_failures_are_not_downgraded(pipeline, tmp_path, error):
     p = pipeline
     setup_provider(p, bad_sheets=())
     configure_audio(p, tmp_path, Mock(side_effect=error))
-    with pytest.raises((AuditProviderCallError, AuditProviderUnavailableError)):
+    expected = InterruptedError if isinstance(error, InterruptedError) else (AuditProviderCallError, AuditProviderUnavailableError)
+    with pytest.raises(expected) as caught:
         p._analyze_subject_with_capacity(video_subject(tmp_path))
+    if isinstance(error, InterruptedError):
+        assert caught.value is error
     assert not p._audit_gaps
     p.qwen.analyze_image.assert_not_called()
 
