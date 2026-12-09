@@ -12,6 +12,7 @@ class FailureKind(StrEnum):
     BUSY = 'busy'
     AUTH_INVALID = 'auth_invalid'
     BROWSER_START = 'browser_start'
+    STARTUP_REJECTED = 'startup_rejected'
     SEARCH_TIMEOUT = 'search_timeout'
     NETWORK = 'network'
     EMPTY = 'empty'
@@ -242,6 +243,10 @@ def decide_recovery(failure: FailureEvidence, context: RecoveryContext) -> Decis
     if not c.account_authorized:
         return switch_or_wait('account_authorization_changed')
     retry_limit = c.plan.short_retry_limit if c.local_retry_limit is None else c.local_retry_limit
+    if f.kind == FailureKind.STARTUP_REJECTED:
+        if c.local_retries < retry_limit:
+            return Decision(Action.RETRY_CURRENT, 'bounded_startup_rejection_retry', 'fresh_authority_check')
+        return wait('startup_rejection_retry_exhausted', 'valid_startup_resources')
     if f.kind == FailureKind.EMPTY_OUTPUT:
         if c.local_retries < retry_limit:
             return Decision(Action.RETRY_CURRENT, 'bounded_empty_retry', 'fresh_authority_check')

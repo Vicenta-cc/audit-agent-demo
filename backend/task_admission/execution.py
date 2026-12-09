@@ -176,13 +176,23 @@ def launch_crawler(command, **kwargs):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (OSError, ValueError) as exc:
             raise AdmissionError("采集账号锁失效。", code="EXECUTION_FENCED") from exc
-        first = store.collection_launch(task_id, token, account_id=identity.account_id,
-                                        operation_identity=intent, account_db=database)
+        from .store import CollectionLaunchUncommitted
+        try:
+            first = store.collection_launch(task_id, token, account_id=identity.account_id,
+                                            operation_identity=intent, account_db=database)
+        except CollectionLaunchUncommitted as error:
+            from backend.audit_agent.crawler_route import get_current_route_context
+            route = get_current_route_context()
+            if route is not None and error.operation_identity == intent:
+                read_operation.register_uncommitted_launch(error, route=route, health=health)
+            raise
         health.check()
     elif execution:
         store, task_id, token = execution
         first = store.collection_launch(task_id, token)
     try:
+        if read_operation is not None:
+            read_operation._popen_entered = True
         return subprocess.Popen(command, **kwargs)
     except OSError:
         if execution:

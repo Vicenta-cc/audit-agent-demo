@@ -216,7 +216,7 @@ class RouteOperationStore:
                 conn.execute("UPDATE route_operations SET state='ended',updated_at=? WHERE operation_id=?",
                              (time.time(), operation.operation_id))
 
-    def ack(self, operation_id, *, owner_id, lease_version, snapshot_digest='', context_id=''):
+    def ack(self, operation_id, *, owner_id, lease_version, snapshot_digest='', context_id='', startup=False):
         import sqlite3
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -230,6 +230,8 @@ class RouteOperationStore:
             if not expected or expected != snapshot_digest or current['request'].get('context_id') != context_id:
                 raise ValueError('ROUTE_SNAPSHOT_MISMATCH')
             if current['expires_at'] <= time.time():
+                if startup and current['state'] == 'issued' and current['ack'] is None:
+                    raise RouteStartupRejected('route_ack')
                 raise ValueError('ROUTE_LEASE_EXPIRED')
             if current['state'] == 'acked':
                 return current
@@ -254,7 +256,7 @@ class RouteOperationStore:
                 raise ValueError('ROUTE_LEASE_REJECTED')
             conn.execute('UPDATE route_operations SET child_pgid=? WHERE operation_id=?',(child_pgid,operation_id))
 
-    def ticket(self, operation_id, *, owner_id, snapshot_digest, context_id, authority_retry=False):
+    def ticket(self, operation_id, *, owner_id, snapshot_digest, context_id, authority_retry=False, startup_snapshot=None):
         import sqlite3
         from contextlib import closing
         try:
@@ -265,8 +267,15 @@ class RouteOperationStore:
                 exc.reservation_step = 'ticket_read'
                 exc.reservation_rolled_back = True
             raise
-        if (not row or row['owner_id'] != owner_id or row['state'] != 'acked' or row['expires_at'] <= time.time()
+        if (not row or row['owner_id'] != owner_id or row['state'] != 'acked'
                 or row['request']['snapshot_digest'] != snapshot_digest or row['request']['context_id'] != context_id):
+            raise ValueError('ROUTE_LEASE_REJECTED')
+        if startup_snapshot is not None and any(row[key] != getattr(startup_snapshot, key)
+                for key in ('operation_id', 'owner_id', 'account_id', 'lease_id', 'lease_version')):
+            raise ValueError('ROUTE_LEASE_REJECTED')
+        if row['expires_at'] <= time.time():
+            if startup_snapshot is not None:
+                raise RouteStartupRejected('authority_initialize')
             raise ValueError('ROUTE_LEASE_REJECTED')
         return row['ack']
 
@@ -1326,11 +1335,20 @@ def record_login_challenge(bundle):
         bundle.account_risk_recorded=True
 
 
+class RouteStartupRejected(ValueError):
+    """Exact Route store refusal, before granting the requested startup phase."""
+    def __init__(self, stage):
+        self.stage = stage
+        super().__init__('ROUTE_START_EXPIRED')
+
+
 class RouteReceiptPipe:
     """Public child-browser receipts, invalidated on EOF or process death."""
     def __init__(self, bundle):
         self.bundle = bundle
         self.snapshot = bundle.snapshot
+        from .crawler_read_operation import current_read_operation
+        self.read_operation = current_read_operation()
         self.read_fd, self.write_fd = os.pipe()
         self.ack_read_fd, self.ack_write_fd = os.pipe()
         self.thread = None
@@ -1434,12 +1452,23 @@ class RouteReceiptPipe:
                             continue
                         if isinstance(value, dict) and value.get('type') == 'route_ack':
                             expected = {'type', 'operation_id', 'owner_id', 'lease_version', 'snapshot_digest', 'context_id'}
-                            if set(value) != expected or not snapshot.managed:
+                            if (set(value) != expected or not snapshot.managed
+                                    or any(value[key] != getattr(snapshot, key) for key in (
+                                        'operation_id', 'owner_id', 'lease_version', 'snapshot_digest', 'context_id'))):
                                 return
-                            result = self.bundle.route_operation_store.ack(value['operation_id'],
-                                owner_id=value['owner_id'], lease_version=value['lease_version'],
-                                snapshot_digest=value['snapshot_digest'], context_id=value['context_id'])
-                            os.write(self.ack_write_fd, (json.dumps(result['ack'], allow_nan=False) + '\n').encode())
+                            try:
+                                result = self.bundle.route_operation_store.ack(value['operation_id'],
+                                    owner_id=value['owner_id'], lease_version=value['lease_version'],
+                                    snapshot_digest=value['snapshot_digest'], context_id=value['context_id'], startup=True)
+                                reply = result['ack']
+                            except RouteStartupRejected as error:
+                                if self.read_operation is None or error.stage != 'route_ack':
+                                    raise
+                                proof = self.read_operation.register_startup_rejection(stage=error.stage,
+                                    snapshot=snapshot, health=self.bundle.execution_health,
+                                    pid=process.pid, request=value)
+                                reply = {'startup_rejection': proof}
+                            os.write(self.ack_write_fd, (json.dumps(reply, allow_nan=False) + '\n').encode())
                             continue
                         if getattr(snapshot, 'local_direct_pinned', False):
                             return  # A pinned child's readiness never establishes an observation.

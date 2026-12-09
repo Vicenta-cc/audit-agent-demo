@@ -29,6 +29,14 @@ def fingerprint(payload: dict) -> str:
     ).hexdigest()
 
 
+class CollectionLaunchUncommitted(sqlite3.OperationalError):
+    """This exact launch transaction hit native BUSY before COMMIT and closed."""
+    def __init__(self, task_id, token, operation_identity):
+        super().__init__('collection launch not committed')
+        self.task_id, self.token = task_id, token
+        self.operation_identity = dict(operation_identity or {})
+
+
 class AdmissionStore:
     """One control DB transaction owns quota, user slot and dispatch intent.
 
@@ -149,7 +157,7 @@ class AdmissionStore:
                            ("operation_token", "begin_nonce", "account_id", "job_id", "owner_id"))
                     or operation_identity.get("account_id") != account_id):
                 raise AdmissionError("采集操作身份不匹配。", code="EXECUTION_FENCED")
-        with self.connect(timeout=.2 if typed else 30) as db:
+        with self._collection_launch_transaction(task_id, token, operation_identity, typed=typed) as db:
             account_schema = None
             if typed:
                 account_schema = next((str(row[1]) for row in db.execute("PRAGMA database_list")
@@ -196,6 +204,30 @@ class AdmissionStore:
                 (account_id if typed else row["resource_account_id"], self.now(), row["id"]),
             )
             return first
+
+    @contextmanager
+    def _collection_launch_transaction(self, task_id, token, operation_identity, *, typed):
+        # Only this startup write exposes a no-commit capability. In particular,
+        # an exception from COMMIT is never converted, even after rollback.
+        db = self.connect(timeout=.2 if typed else 30)
+        committing = False
+        try:
+            yield db
+            committing = True
+            db.commit()
+        except BaseException as error:
+            safe = False
+            try:
+                db.rollback()
+                safe = True
+            finally:
+                db.close()
+            if (safe and not committing and isinstance(error, sqlite3.OperationalError)
+                    and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_BUSY):
+                raise CollectionLaunchUncommitted(task_id, token, operation_identity) from error
+            raise
+        else:
+            db.close()
 
     def system_fault(self, task_id, token, reason, *, launch_rejected=False):
         with self.connect() as db:

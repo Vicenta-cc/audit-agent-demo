@@ -14,7 +14,7 @@
 | 包 | 实施 | 验收 | 独立 code review | 架构审查 |
 |---|---|---|---|---|
 | A 资源准备/Route签发/WAIT | 已完成 | 332 项去重通过 | APPROVE | CLEAR |
-| B 启动证明 | 未开始 | 未开始 | 未开始 | 未开始 |
+| B 启动证明 | 已完成 | App336/Crawler92 去重；最终增量156通过 | APPROVE | CLEAR |
 | C SQL事务边界 | 未开始 | 未开始 | 未开始 | 未开始 |
 | D 模型与持久化分离 | 未开始 | 未开始 | 未开始 | 未开始 |
 | 最终三用户全链路 | 未开始 | 未开始 | 未开始 | 未开始 |
@@ -37,3 +37,15 @@
 ## 包 A 验收结论
 
 332 个唯一用例通过；原中断综合组的 105 项均由最终绿色组覆盖。完整 nodeid、命令和收据映射见验收根 `a-verification-index.json`，独立双轨审查见 [包 A 审查记录](comment-media-v2-package-a-review.md)。最初失败、中断收据保留，不计通过。未削弱过期出口拒绝、资源结束确认、续期 CAS 或 UNKNOWN 边界。
+
+包 A 提交：`0562928`。包 B 在其上继续，Crawler 从固定 `a8cc731` 开始成对修改。参考补丁已选择性冻结在验收根 `donor-snapshot/`，逐文件摘要见其 `manifest.json`；冻结源用于审查/挑选，不代表批准整包移植。
+
+## 基线契约差异：主动生成新报告版本
+
+只读 `git show/git grep f1780da` 核实：`/api/tasks/{task_id}/retry-report` 仅接受 `report_generation_failed`，恢复原 generation/version；新调查轮次创建新 Run/Job；`R31ReportAdapter.generate` 对已有 generation 保留屏障。报告 GET API 没有“已发布同任务生成新版本”入口。底层 graph 多版本、归档输出库重建和专项角色修订不能冒充应用用户入口。
+
+已向用户报告并给出可选澄清。既定改造继续，默认保留上述真实已有契约；不在本轮新增该产品入口，不取消 fence，不把不存在的入口记为验收通过。V2 原正文保留以便追溯，此处记录发现的前提差异。
+
+## 包 B 验收结论
+
+独立审查先后阻断并修复两处“原账号重试”退化为隐式换号的竞争窗口。最终双轨 APPROVE / CLEAR；最新增量 156 项通过，阶段化完整证据及失败反例见 [包 B 审查记录](comment-media-v2-package-b-review.md)。Crawler 固定为 `a36f5f56084ed8a2eb71857f6bc8c8384932f22b`，没有部署。

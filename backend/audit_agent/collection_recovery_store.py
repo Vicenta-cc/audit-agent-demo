@@ -551,6 +551,8 @@ class CollectionRecoveryStore:
         record = json.loads(_json(receipt))
         fields = {'version', 'identity', 'status', 'kind', 'scope', 'code',
                   'cleanup_complete', 'producer_phase', 'internal_startup_retries', 'effect'}
+        if record.get('kind') == 'startup_rejected':
+            fields.add('startup_rejection')
         if (set(record) != fields or type(record['version']) is not int or record['version'] != 1
                 or record['cleanup_complete'] is not True
                 or type(record['internal_startup_retries']) is not int
@@ -595,6 +597,19 @@ class CollectionRecoveryStore:
                     or record['identity'] != expected):
                 raise RecoveryConflict('read receipt identity mismatch')
             previous = attempt.get('read_result')
+            if kind == FailureKind.STARTUP_REJECTED:
+                from .crawler_read_operation import ReadIdentity, validate_terminal_receipt, current_read_operation
+                validate_terminal_receipt(_json(record), ReadIdentity(**expected))
+                proof = record['startup_rejection']
+                if (proof['route']['operation_id'] != attempt['route_id']
+                        or proof['execution']['run_id'] != self.run_id):
+                    raise RecoveryConflict('startup rejection binding mismatch')
+                if previous is None:
+                    operation = current_read_operation()
+                    if (proof['execution']['claim_token'] != self.claim_token or operation is None
+                            or operation.receipt != record
+                            or not operation.accepts_startup_rejection(record)):
+                        raise RecoveryConflict('parent startup rejection unconfirmed')
             if previous is not None and previous != result:
                 raise RecoveryConflict('read result is immutable')
             if previous is None and attempt['status'] == 'settled':
