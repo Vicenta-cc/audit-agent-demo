@@ -1,8 +1,8 @@
 # V2 最终隔离验收记录
 
-状态：**BLOCK，未批准交付。** A → B → C → D 已顺序提交并分别双独立审查通过；最终三用户验收遇到真实浏览器清理阻断。最终独立代码审查为 `REQUEST CHANGES`，架构审查为 `BLOCK`，详见 [独立复审](comment-media-v2-final-review.md)。
+状态：**六组隔离验收 PASS；代码最终复审 APPROVE，架构最终复审 CLEAR。** A → B → C → D 已顺序提交并分别双独立审查通过。首轮浏览器清理阻断及后续测试夹具失败均保留，当前通过集合明确为第17轮四组和第18轮两组，不能将第17轮整批写成成功。
 
-生产冻结：App `d49a73bca7b1c6b062c8868a42902ebe67e7a193`，Crawler `a36f5f56084ed8a2eb71857f6bc8c8384932f22b`。验收根：`/Users/ext.wanghongtao6/Documents/Codex/acceptance/comment-media-v2-isolated-20261209`。
+生产修复冻结为 App `d7906a3dc62f3b0cd322b98924eb8798c76c1b93`；四组测试源为 `ab36d2f1b4ed9ff8a6b7843582850c1b3ec78cbb`，两组测试源为 `8531e04aa82b0d03664e2af1826dc9ce5b840477`，两者仅API导入时序不同；Crawler 均为 `a36f5f56084ed8a2eb71857f6bc8c8384932f22b`。验收根：`/Users/ext.wanghongtao6/Documents/Codex/acceptance/comment-media-v2-isolated-20261209`。
 
 ## 授权与边界
 
@@ -46,35 +46,46 @@
 | checkpoint | `test_report_checkpoint_boundary.py` | 真 SqliteSaver 两个窗口各三种故障；未发布 STARTED 不自动重放，已发布只认原版本。 |
 | 上传快照身份 | `test_report_upload_transaction_boundary.py` | 沿原调用链借用当前 writer、非空真实上传投影；不得隐藏另开连接。 |
 
-## 三用户门槛：首轮通过，第二轮阻断
+## 三用户六组最终结果
 
-正常30秒周期心跳的三轮完整成功、合法换号、一用户UNKNOWN另外两用户继续，以及新账号实际限速分别记录。每次自动执行唯一已发布版本须与原Run/generation/version/owner/snapshot及Admission、报告会话一致。正文图片、有音轨视频ASR/OCR、评论文字/PNG/GIF须逐项从持久化结果重读核对，失败附件组不得代替成功媒体组。
+每组均为3个真实Worker进程、3个合成用户及私有账号，实际30秒后台心跳。第17轮只选JUnit明确通过的正常三轮及合法换号；第18轮 `-k 'unknown or slow' -x` 为2 passed、5 deselected、退出0。两个固定来源间生产代码未变，AST证明测试只移动真实API导入时机；两个独立lane批准该影响隔离。第17轮失败UNKNOWN及其两份发布结果不计入最终集合。
 
-最终命令为隔离 runner 执行 `tests/test_transaction_business_continuity.py -k 'not smoke' -x`，收据目录 `final-six-groups-15`。该命令计划六组：正常三轮、合法换号、UNKNOWN 隔离、新账号慢速；实际退出2，仅第一轮是完整通过节点。
+| 组 | 收据来源 | 发布结果 | 各Worker周期心跳数 | 实际HTTP全局最短间隔 | 实际账号最短间隔 | scope token释放 |
+|---|---|---|---|---|---|---|
+| 正常第一轮 | `final-six-groups-17` | 3/3 | 2/3/2 | 2.014秒 | 3.012秒 | 96/96 |
+| 正常第二轮 | 同上 | 3/3 | 2/3/2 | 2.008秒 | 3.013秒 | 96/96 |
+| 正常第三轮 | 同上 | 3/3 | 2/2/3 | 2.008秒 | 3.021秒 | 96/96 |
+| 合法换号 | 同上 | 3/3 | 2/3/2 | 2.014秒 | 3.029秒 | 100/100 |
+| UNKNOWN隔离 | `final-six-groups-18` | 2/3；1个正式停止 | 2/4/2 | 2.009秒 | 3.026秒 | 84/84 |
+| 新账号慢速 | 同上 | 3/3 | 5/3/3 | 2.019秒 | 9.009秒 | 96/96 |
 
-| 正式组 | 实际结果 |
-|---|---|
-| 正常第一轮 | 3/3 PUBLISHED，三路实际周期心跳2/3/2次；每路20次真实初筛调用、每词精选一帖；正文图像、带音轨视频、ASR/OCR、6条评论及4个评论附件的持久化绑定断言完成。 |
-| 正常第二轮 | 2/3 PUBLISHED；第三路首次 detail 后 browser drain 失败，保留原工作等待，无第三次 READ；整组人工精确中断，不计通过。 |
-| 正常第三轮、合法换号、UNKNOWN、新账号慢速 | 未在最终冻结运行中执行，不计通过。早期 smoke/调试收据不得替代。 |
+合计18次执行，17个已发布结果及1次UNKNOWN安全等待后的明确用户停止。每组出口占用峰值均为2、HTTP并发不超过1，568/568个scope token释放，结束时Route/请求lease断言通过。六组物理出口等待次数均为0，因此不将它们当成容量争用后继续的证明；该契约由既有专项容量等待测试覆盖。
 
-首轮实际出口占用峰值2、HTTP并发检查通过；全局最小请求间隔约2.011秒，各账号最小间隔均超过3秒；96个 scope token 全部释放。首轮记录的物理出口等待次数为0，因此它不能单独证明容量争用后继续；该契约仍需专门容量等待测试。新账号策略应为账号基础3秒乘慢速因子3，即9秒，最终慢速组尚未验证。
+17个已发布结果全部从持久化数据重读：34帖、102条评论、68个评论媒体附件（34 PNG、34 GIF）、17个正文图像、17个带音轨视频及完整ASR、34帧/17拼图。每次执行20次真实TriageEngine调用、每词精选一帖；每GIF按原规则取9帧。50次实际OCR transport与原内容缓存/并发首读规则单列，未虚报全局恰好一次。统计仅计这17个已发布结果，UNKNOWN的部分已做工作单列。
 
-主审另外用 `verify_final_report_bindings.py` 以 SQLite `mode=ro`、`query_only=ON` 重读两轮数据库：已有5个发布结果各有且只有一个已发布版本，generation、Run、Admission、owner/task、会话锚点、snapshot ID/hash全部一致；失败一路明确排除。收据 `final-session-binding-verification.json`。这证明已发布子集绑定正确，不能补足三轮连续成功。
+合法换号目标为5次READ、1次认证失败、同owner的两个原授权账号；其他发布任务各4次READ，原预算和已完成结果保留。UNKNOWN在原3次READ、2 settled/1 pending下观察60.0966秒及等待期间2次真实心跳，另外两路已发布后，合成owner调用真实 `control_job(stop_all)`。调度器取得新的执行锁后，数据库为Run `FAILED/cancelled`、Job三态 `stopped`、Admission `RELEASED/CANCELLED/DONE`；Worker返回对象仍为先前的 `INTERRUPTED/pipeline_result_unknown`，两者分别记录。原UNKNOWN attempt、账号pending、READ次数与一小时预算保持不变，没有自动恢复或重放。
 
-第二轮失败在 `crawler_route.py:2534` 的 `os.killpg(SIGTERM)`，完整异常链为 browser close → receipt drain → PermissionError → AccountOperationPending → original_operation_pending。已保存 `final-browser-drain-blocker.json` 和 `final-acceptance-blocker.md`；没有吞异常、跳过 drain、降预算、换号或重放。测试的 pytest/runner及失败 worker/helper PID在退出后只读核对均已不存在；私有数据库仍保留未结算现场，没有清 pending。
+主审 `verify_six_group_bindings.py final-six-groups-17 final-six-groups-18` 使用case白名单、JUnit passed门槛及SQLite `mode=ro/query_only=ON`，统一核验17个唯一已发布版本的Run/generation/version/owner/snapshot/hash/Admission/报告会话锚点，并直接核验UNKNOWN的Run/Job/Admission终态及原账本不变。结果 `final-six-groups-combined-bindings.json` 为PASS。两个独立复审lane另行核对原始证据。
 
-基线比较和后续范围见 [最终独立复审](comment-media-v2-final-review.md)。A—D通过不覆盖此阻断，停止追加生产补丁与交付推进。
+35个必需真实浏览器helper及34次必需媒体ffmpeg均退出0；17次可选scene提取退出8，由原cv2回退生成实际可解码帧及拼图。原平台协议的认证拒绝退出1与换号注入相符。原始聚合见 `final-six-group-combined-metrics.json`，不把可选失败伪写成所有子进程退出0。报告走实际adapter/graph和本地渲染路径，本组外部报告provider调用为0，不冒称真实外部模型报告验收。
+
+## 保留的失败、定位与最小修正
+
+- 第15轮退出2：正常第二轮真实browser drain出现PermissionError。清理函数与基线相同；确定性原生反例证明f178和修复前候选都会对仅Z成员组误发信号并报EPERM。真实浏览器有界对照未复现原事件，故原事件唯一成因仍不确定。生产仅原地修正 `_stop_probe_process_group`，有活成员/权限拒绝或观测失败仍拒绝结束；见[清理修复记录](comment-media-v2-browser-drain.md)。
+- 第16轮退出2、4组通过：预设UNKNOWN被正式账号保护包装为 `original_operation_pending`，测试观察器漏识别。按精确第三attempt、消费身份、无结果/已drained诊断、已结束Route及原始异常链修正观察器；不宽泛接受同名清理失败。双审还纠正了对取消终态的错误假设，按真实调度器收尾契约核验。
+- 第17轮退出1、4组通过：UNKNOWN前态已过，但首次晚导入API混用默认资源库与测试账号库，被M3同库保护正确拒绝，未调用stop_all。仅移动真实API导入到fixture覆写前，隔离collect-only通过；保护未替换。双审确认四个已过业务组不依赖该控制入口，允许明确的4+2验收来源。
+- 所有旧收据、私有数据库和未确认操作保留，没有清pending、降预算或替换生产安全规则。精确结束的仅是所属私有pytest/worker，未操作现有服务或真实任务。
 
 ## 证据限制与可重现性
 
-- 最终冻结清单 `final-frozen-python-sha256.json` 包含App53/Crawler4个修改过的Python文件；结束时57/57摘要仍匹配，见 `final-freeze-reverification.json`。D提交后没有生产文件修改。
-- `final-root-regression-receipts.json` 记录各组原命令、退出码、JUnit与收据摘要。各组可能重叠，不把数字直接相加作为架构正确性的证据。最终失败收据退出2，不能因包含一个passed节点而标绿。
+- 最终冻结清单 `final-six17-frozen-python.json`、`final-six18-frozen-python.json` 各含App54/Crawler4文件；最后58/58摘要及AST核对通过、两树clean，见 `final-combined-freeze-verification.json`。D后生产仅增加已独立审查的drain局部修复，其余为测试及文档。
+- `final-root-regression-receipts.json` 记录各组原命令、退出码、JUnit与收据摘要。各组可能重叠，不把数字直接相加作为架构正确性的证据。第15/16/17轮失败或中断状态原样保留；组合验收逐case选择，不能把混合收据整批标绿。
 - 初次全媒体夹具的详情输出目录、ffmpeg白名单、鉴权配置时机和共享私有Store绑定曾不符合正式调用契约，均只修正测试 helper；早期失败/中断仍留存，不作最终通过证据。
 - 最终使用真实 TriageEngine、模型响应解析、媒体处理、权限和SQL流程，但平台 search/detail 行及正文媒体来自离线协议子进程；出口维护探测固定文档IP；模型HTTP、讯飞PCM传输及评论媒体HTTP字节由确定性响应替代。因此不是实际平台或模型准确性验收。
 - ffmpeg场景候选提取在当前依赖退出8，由原生产cv2回退产生真实帧及拼图；未修改生产抽帧规则。音频提取及必需浏览器/helper仍要求成功。视频静态帧的OCR可命中原文件哈希缓存，实际transport计数单列，不冒称全局恰好一次。
+- 本轮在macOS运行真实浏览器及原生进程组反例；未执行Linux真实浏览器验收，不新增Windows兼容承诺。
 - 三Worker共享通过正式应用流程建成的私有数据库，不验证空库首次并发迁移。用户仅授权隔离真实浏览器，未触及真实账号、外部平台任务或现有服务。
-- UNKNOWN测试设计为保留原一小时预算，观察至少60秒、两次周期心跳、原三attempt及另外两路发布后，再由合成owner正式 `stop_all` 收尾；这只能证明不重放和隔离影响。最终UNKNOWN组尚未执行，不能声称其收尾分支已获最终验收。
+- UNKNOWN测试设计为保留原一小时预算，观察至少60秒、两次周期心跳、原三attempt及另外两路发布后，再由合成owner正式 `stop_all` 收尾；这只能证明不重放和隔离影响。最终第18轮已实际通过该分支，原未确认操作仍pending，不宣称UNKNOWN可自动恢复。
 
 ## 地域测试契约纠正（双独立复审已核验）
 
@@ -86,4 +97,4 @@
 
 `final-geo-contract-projections-01` 36 passed、`final-geo-contract-bridge-02` 7 passed、`final-geo-contract-runner-01` 16 passed，共59个唯一节点。旧失败是被证据说明的过时断言，不能冒称原断言原样通过；前后摘要、红绿收据见 `final-geo-contract-index.json`。
 
-另外纠正运行观察：原202秒主要消耗在已完成测试，`copy.py`的中断位置不能证明挂死。原组共83节点，剩余4个已另行补跑通过；原阶段记录是81通过、2旧失败，保留原貌。两条独立复审均核验本次测试契约修正及正式路径反例，没有发现生产安全判断被削弱；这不改变浏览器drain导致的最终BLOCK。
+另外纠正运行观察：原202秒主要消耗在已完成测试，`copy.py`的中断位置不能证明挂死。原组共83节点，剩余4个已另行补跑通过；原阶段记录是81通过、2旧失败，保留原貌。两条独立复审均核验本次测试契约修正及正式路径反例，没有发现生产安全判断被削弱；地域旧测试修正与本轮浏览器drain闭环分别保留证据，不以测试数量替代架构或完整链路结论。
