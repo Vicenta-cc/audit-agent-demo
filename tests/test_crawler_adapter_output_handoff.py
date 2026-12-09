@@ -120,15 +120,14 @@ def handoff(tmp_path, monkeypatch):
         events.append("create")
         return spool
 
-    def bound(spool, pid):
-        result = bind(spool, pid)
+    def bound(spool, process):
+        result = bind(spool, process)
         events.append("bind")
         return result
 
     def finalized(spool):
-        # Real killpg(0), not a mocked poll result, proves the exact group exited.
-        with pytest.raises(ProcessLookupError):
-            os.killpg(spool._process_group, 0)
+        # The same fresh group observation gates the production final handoff.
+        assert crawler_route._probe_process_group_stopped(spool._process)
         events.append("final")
         return final(spool)
 
@@ -274,8 +273,8 @@ def test_adapter_bind_failure_drains_started_group_and_reclaims_spool(
     item = handoff
     original = ChildOutputSpool.bind_process_group
 
-    def failed(spool, pid):
-        original(spool, pid)
+    def failed(spool, process):
+        original(spool, process)
         raise RuntimeError("fixture post-bind failure")
 
     monkeypatch.setattr(ChildOutputSpool, "bind_process_group", failed)
@@ -284,6 +283,25 @@ def test_adapter_bind_failure_drains_started_group_and_reclaims_spool(
     assert "bind" in item.events and "drain" in item.events
     assert all(p.poll() is not None for p in item.processes)
     assert_private_payload_reclaimed(item)
+
+
+def test_failed_cleanup_preserves_spool_while_detached_profile_owner_is_live(handoff):
+    from backend.task_admission.resources import digest
+
+    item = handoff
+    profile = settings.crawler_camoufox_state_root / 'profiles' / digest('dy:' + item.bundle.account_id)
+    profile.mkdir(parents=True)
+    lock = profile / 'lock'
+    # A live PID outside the crawler group models the detached browser fence.
+    lock.symlink_to(f'127.0.0.1:+{os.getpid()}')
+    try:
+        with pytest.raises(crawler_route.CollectionRouteError, match='PROXY_BUSY'):
+            item.run()
+        assert 'final' not in item.events
+        assert (item.spools[0].child_root / 'douyin/videos/final.mp4').read_bytes() == b'final'
+        assert not item.spools[0]._cleaned
+    finally:
+        lock.unlink()
 
 
 def test_adapter_authority_bind_failure_drains_started_group_and_reclaims_spool(
@@ -345,7 +363,9 @@ def test_adapter_prelaunch_preparation_failure_reclaims_spool(
 def test_adapter_accepts_mac_system_var_alias_for_the_same_save_root(handoff):
     item = handoff
     # Exercise the actual system alias rather than a new application symlink.
-    with tempfile.TemporaryDirectory(prefix="adapter-var-alias-") as directory:
+    # The isolated runner deliberately overrides TMPDIR outside /var. Select
+    # the real system alias explicitly while keeping this fixture private.
+    with tempfile.TemporaryDirectory(prefix="adapter-var-alias-", dir='/var/tmp' if sys.platform == 'darwin' else None) as directory:
         alias = Path(directory) / "published"
         if sys.platform == "darwin":
             assert str(alias).startswith("/var/"), (

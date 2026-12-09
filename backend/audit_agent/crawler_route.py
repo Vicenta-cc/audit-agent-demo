@@ -2507,26 +2507,48 @@ def _retire_verified_probe_uncertainty(bundle,receipt):
             db.execute("DELETE FROM probe_health.collection_route_health WHERE proxy_id=? AND config_revision=? AND stop_code='PROXY_UNAVAILABLE'",(snapshot.proxy_id,snapshot.config_revision))
 
 
+def _probe_process_group_stopped(process):
+    """Observe the original group only; detached browsers still need Profile/FD fences."""
+    import subprocess
+    pgid = process.pid
+    if type(pgid) is not int or pgid <= 1:
+        raise CollectionRouteError('PROXY_BUSY')
+    leader_exited = process.poll() is not None
+    listing = subprocess.run(['ps', '-axo', 'pgid=,stat='], capture_output=True,
+        text=True, timeout=2, check=True).stdout
+    if not listing.strip():
+        raise CollectionRouteError('PROXY_BUSY')
+    live = False
+    for line in listing.splitlines():
+        fields = line.split()
+        # A successful but incomplete/unparseable observation is not stop proof.
+        if len(fields) != 2 or not fields[0].isdigit():
+            raise CollectionRouteError('PROXY_BUSY')
+        if int(fields[0]) == pgid:
+            if fields[1][0] not in 'RSDTtZXIWU':
+                raise CollectionRouteError('PROXY_BUSY')
+            if not fields[1].startswith('Z'):
+                live = True
+    # Zombies cannot execute or retain lease FDs, even if killpg(0) says EPERM.
+    return leader_exited and not live
+
+
 def _stop_probe_process_group(process):
-    """Close the exact session created for this child, even after leader exit."""
+    """Stop the child's original group; a prior stop never authorizes new signals."""
     import signal
     import subprocess
     from backend.task_admission.resources import stopped_recovery_only
-    if getattr(process, '_audit_group_drained', False):
-        return
-    pgid = process.pid  # Popen(start_new_session=True) guarantees this identity.
-    def alive():
-        # Zombies cannot retain lease FDs. Do not confuse an exited group leader
-        # with a live browser descendant, or PID existence with open resources.
-        listing = subprocess.run(['ps','-axo','pgid=,stat='], capture_output=True,
-            text=True, timeout=2, check=True).stdout
-        for line in listing.splitlines():
-            fields = line.split()
-            if len(fields) == 2 and fields[0] == str(pgid) and not fields[1].startswith('Z'):
-                return True
+    pgid = process.pid  # Caller launched this child with start_new_session=True.
+    # This latch only removes signal authority. It never proves current drain:
+    # a live group seen after completion may be an unrelated, recycled PGID.
+    def stopped():
+        if _probe_process_group_stopped(process):
+            process._audit_group_drained = True
+            return True
+        if getattr(process, '_audit_group_drained', False):
+            raise CollectionRouteError('PROXY_BUSY')
         return False
-    if process.poll() is not None and not alive():
-        process._audit_group_drained = True
+    if stopped():
         return
     if stopped_recovery_only.get():
         raise CollectionRouteError('PROXY_BUSY')
@@ -2538,24 +2560,23 @@ def _stop_probe_process_group(process):
         except PermissionError:
             # Darwin may return EPERM for a zombie-only group. An exit race
             # is complete only with fresh leader AND group stop evidence.
-            if process.poll() is None or alive():
+            if not stopped():
                 raise
     signal_group(signal.SIGTERM)
     deadline = time.monotonic() + 2
-    while alive() and time.monotonic() < deadline:
+    while not stopped() and time.monotonic() < deadline:
         time.sleep(.02)
-    if alive():
+    if not stopped():
         signal_group(signal.SIGKILL)
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
         raise CollectionRouteError('PROXY_UNAVAILABLE') from None
     deadline = time.monotonic() + 3
-    while alive() and time.monotonic() < deadline:
+    while not stopped() and time.monotonic() < deadline:
         time.sleep(.02)
-    if alive():
+    if not stopped():
         raise CollectionRouteError('PROXY_UNAVAILABLE')
-    process._audit_group_drained = True
 
 
 def download_asset_hop(bundle, url, headers, timeout, verify, on_chunk, *, media_limits=None, media_token=None):

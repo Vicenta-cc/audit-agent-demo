@@ -21,6 +21,7 @@ from typing import Callable
 
 from .config import settings
 from .crawler_browser import account_browser_env, account_profile_owns_auth, scheduler_env, crawler_network_env
+from .crawler_child_outputs import ChildOutputSpool
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
@@ -79,8 +80,16 @@ class _CrawlerAttemptDiagnostics:
                 frames.append({"file": tb.tb_frame.f_code.co_filename,
                                "line": tb.tb_lineno, "function": tb.tb_frame.f_code.co_name})
                 tb = tb.tb_next
-            self.record["exceptions"].append({"role": role, "phase": self.phase,
-                "type": type(error).__name__, "frames": frames})
+            entry = {"role": role, "phase": self.phase,
+                     "type": type(error).__name__, "frames": frames}
+            if type(getattr(error, 'errno', None)) is int:
+                entry['errno'] = error.errno
+            cause = error.__cause__
+            if cause is not None:
+                entry['cause'] = {'type': type(cause).__name__}
+                if type(getattr(cause, 'errno', None)) is int:
+                    entry['cause']['errno'] = cause.errno
+            self.record["exceptions"].append(entry)
         except Exception:
             pass
 
@@ -1018,7 +1027,6 @@ class MediaCrawlerAdapter:
         stop_for_control = None
         try:
             if platform == "dy":
-                from .crawler_child_outputs import ChildOutputSpool
                 # Normalize only the parent-created destination argument. macOS gives
                 # tempfile paths under /var while their canonical root is /private/var.
                 command = list(command)
@@ -1094,7 +1102,7 @@ class MediaCrawlerAdapter:
                     )
                     diagnostic.process = completed
                     if spool:
-                        spool.bind_process_group(completed.pid)
+                        spool.bind_process_group(completed)
                     if authority:
                         authority.bind_child(completed.pid)
                 except BaseException as error:
@@ -1412,8 +1420,9 @@ class MediaCrawlerAdapter:
                         cleanup_failed = True
                     if spool and completed.returncode is not None:
                         try:
-                            from .crawler_route import _stop_probe_process_group
+                            from .crawler_route import _stop_probe_process_group, assert_profile_browser_stopped
                             _stop_probe_process_group(completed)
+                            assert_profile_browser_stopped(account_id)
                             spool.cleanup(failed=True)
                         except (OSError, RuntimeError) as cleanup_exc:
                             diagnostic.error(cleanup_exc, "cleanup")
@@ -1442,8 +1451,9 @@ class MediaCrawlerAdapter:
             # Keep every private run and FD under this outer lifetime as well.
             try:
                 if completed is not None and spool:
-                    from .crawler_route import _stop_probe_process_group
+                    from .crawler_route import _stop_probe_process_group, assert_profile_browser_stopped
                     _stop_probe_process_group(completed)
+                    assert_profile_browser_stopped(account_id)
             finally:
                 if authority:
                     authority.close()

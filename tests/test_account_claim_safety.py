@@ -249,10 +249,11 @@ def test_recovery_never_signals_reused_process_group(monkeypatch):
     try:
         with pytest.raises(routes.CollectionRouteError):
             routes._stop_probe_process_group(process)
-        monkeypatch.setattr(subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=''))
+        monkeypatch.setattr(subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout='42 S\n'))
         routes._stop_probe_process_group(process)
         monkeypatch.setattr(subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout='12345 S\n'))
-        routes._stop_probe_process_group(process)  # Known completed drain stays idempotent.
+        with pytest.raises(routes.CollectionRouteError):
+            routes._stop_probe_process_group(process)  # A recycled PGID cannot reuse old stop proof.
     finally:
         resources.stopped_recovery_only.reset(marker)
 

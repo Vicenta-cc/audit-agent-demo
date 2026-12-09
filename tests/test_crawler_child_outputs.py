@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 from backend.audit_agent.crawler_child_outputs import ChildOutputError, ChildOutputSpool
 
@@ -39,7 +41,7 @@ class ChildOutputSpoolTests(unittest.TestCase):
             lambda: process.poll() is None
             and (process.terminate(), process.wait(timeout=3))
         )
-        self.spool.bind_process_group(process.pid)
+        self.spool.bind_process_group(process)
         return process
 
     def stop_writer(self, process):
@@ -80,6 +82,64 @@ class ChildOutputSpoolTests(unittest.TestCase):
         with self.assertRaisesRegex(ChildOutputError, "STILL_ACTIVE"):
             self.spool.sync_final()
         self.stop_writer(process)
+
+    def test_zombie_only_group_allows_handoff_for_both_killpg_zero_outcomes(self):
+        from backend.audit_agent.crawler_route import _stop_probe_process_group
+        process = self.bind_writer()
+        self.stop_writer(process)
+        self.write('douyin/videos/zombie.mp4', b'final')
+        listing = SimpleNamespace(stdout=f'{process.pid} Z\n')
+        for error in (PermissionError(1, 'zombie group'), None):
+            with self.subTest(error=type(error).__name__), patch('subprocess.run', return_value=listing), \
+                    patch('os.killpg', side_effect=error) as signal:
+                _stop_probe_process_group(process)
+                self.spool.sync_final()
+                signal.assert_not_called()
+        with patch('subprocess.run', return_value=listing):
+            self.spool.cleanup()
+        self.assertEqual((self.destination / 'douyin/videos/zombie.mp4').read_bytes(), b'final')
+
+    def test_spool_does_not_accept_forged_drained_flag_or_empty_group_with_live_leader(self):
+        process = self.bind_writer()
+        process._audit_group_drained = True
+        with patch('subprocess.run', return_value=SimpleNamespace(stdout='42 S\n')), \
+                patch('os.killpg', side_effect=ProcessLookupError):
+            with self.assertRaisesRegex(ChildOutputError, 'STILL_ACTIVE'):
+                self.spool.sync_final()
+        self.stop_writer(process)
+
+    def test_spool_rejects_observation_failure_and_wrong_owner(self):
+        process = self.bind_writer()
+        self.stop_writer(process)
+        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired(['ps'], 2)):
+            with self.assertRaisesRegex(ChildOutputError, 'NOT_PROVEN_DRAINED'):
+                self.spool.sync_final()
+        with patch('os.getpid', return_value=os.getpid() + 1):
+            with self.assertRaisesRegex(ChildOutputError, 'OWNER'):
+                self.spool.cleanup(failed=True)
+
+    def test_spool_accepts_a_real_popen_returned_by_a_launch_factory(self):
+        original = subprocess.Popen
+        with patch('subprocess.Popen', side_effect=lambda *a, **k: original(*a, **k)):
+            process = self.bind_writer()
+            self.stop_writer(process)
+            self.spool.sync_final()
+
+    def test_failed_group_observation_preserves_only_safe_diagnostic_fields(self):
+        from backend.audit_agent.crawler_adapter import _CrawlerAttemptDiagnostics
+        process = self.bind_writer()
+        self.stop_writer(process)
+        denied = PermissionError(1, 'secret-cookie https://credential.invalid')
+        with patch('subprocess.run', side_effect=denied):
+            with self.assertRaises(ChildOutputError) as caught:
+                self.spool.sync_final()
+        self.assertIs(caught.exception.__cause__, denied)
+        diagnostic = _CrawlerAttemptDiagnostics(self.root)
+        diagnostic.error(caught.exception, 'cleanup')
+        self.assertEqual(diagnostic.record['exceptions'][0]['cause'],
+                         {'type': 'PermissionError', 'errno': 1})
+        self.assertNotIn('secret-cookie', json.dumps(diagnostic.record))
+        self.assertNotIn('credential.invalid', json.dumps(diagnostic.record))
 
     def test_group_drain_without_handoff_refuses_success_cleanup(self):
         process = self.bind_writer()

@@ -132,6 +132,82 @@ def test_unknown_receipt_preserves_pending_and_never_replays(setup):
     assert list(s.recovery.snapshot()['attempts'].values())[0]['status']=='pending'
 
 
+@pytest.mark.parametrize('zero_probe', ['eperm', 'exists'])
+@pytest.mark.parametrize('publish_receipt', [True, False])
+def test_zombie_group_spool_receipt_and_ledger_share_the_stop_contract(
+    setup, tmp_path, monkeypatch, zero_probe, publish_receipt,
+):
+    """Real child/output/receipt/account ledger; only the post-exit OS view is synthetic.
+
+    The Route factory remains this module's offline fixture. Actual adapter and
+    Route closure are covered by test_crawler_read_operation's handoff fixture.
+    """
+    import subprocess
+    import sys
+    from backend.audit_agent import crawler_route
+    from backend.audit_agent.crawler_child_outputs import ChildOutputSpool
+
+    s = setup
+    events = []
+
+    def read(claimed, route, directory):
+        account = claimed.account['id']
+        s.calls.append(account)
+        operation = current_read_operation()
+        destination = directory / 'published'
+        destination.mkdir()
+        state = tmp_path / 'private-child-state'
+        state.mkdir(mode=0o700)
+        spool = ChildOutputSpool.create(state, os.geteuid(), os.getegid(), destination, 10000, 10)
+        script = """import sys
+from pathlib import Path
+from tools.read_result import publish
+sys.stdin.read()
+root = Path(sys.argv[1]) / 'douyin/videos'
+root.mkdir(parents=True)
+(root / 'final.mp4').write_bytes(b'final')
+if sys.argv[2] == 'yes': publish(None, cleanup_complete=True)
+"""
+        process = subprocess.Popen([sys.executable, '-c', script, str(spool.child_root),
+            'yes' if publish_receipt else 'no'], stdin=subprocess.PIPE, start_new_session=True,
+            pass_fds=operation.pass_fds, env=dict(os.environ, **operation.environment(account)))
+        try:
+            spool.bind_process_group(process)
+        finally:
+            process.communicate(timeout=5)
+        assert process.returncode == 0
+        with monkeypatch.context() as observations:
+            observations.setattr(subprocess, 'run', lambda *a, **k:
+                SimpleNamespace(stdout=f'{process.pid} Z\n'))
+            def probe(pgid, sig):
+                assert pgid == process.pid and sig == 0, 'a stopped group must not be signaled'
+                if zero_probe == 'eperm':
+                    raise PermissionError(1, 'zombie-only group')
+            observations.setattr(os, 'killpg', probe)
+            crawler_route._stop_probe_process_group(process)
+            crawler_route.assert_profile_browser_stopped(account)
+            spool.sync_final()
+            operation.capture_after_drain()
+            spool.cleanup()
+        events.append('handoff')
+        operation._adapter_returned = True
+        assert (destination / 'douyin/videos/final.mp4').read_bytes() == b'final'
+        return CrawlOutput('dy', [{'id': 'one'}], [], destination)
+
+    if publish_receipt:
+        result = s.runner.read('zombie', 'search', {}, read)
+        assert result.contents == [{'id': 'one'}]
+        assert s.runner.read('zombie', 'search', {}, read).contents == result.contents
+    else:
+        for _ in range(2):
+            with pytest.raises(RecoveryDeferred):
+                s.runner.read('zombie', 'search', {}, read)
+    assert events == ['handoff'] and len(s.calls) == 1
+    attempts = list(s.recovery.snapshot()['attempts'].values())
+    assert len(attempts) == 1
+    assert attempts[0]['status'] == ('settled' if publish_receipt else 'pending')
+
+
 def test_unknown_homepage_bounded_diagnosis_does_not_reach_c(setup):
     s=setup
     read=producer(s,[('search_timeout','unknown','homepage','PAGE_INITIALIZATION_TIMEOUT')])

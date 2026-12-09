@@ -18,7 +18,7 @@ from backend.task_admission.resources import stopped_recovery_only
 @pytest.fixture
 def group(monkeypatch):
     process = SimpleNamespace(pid=987654, returncode=0)
-    state = SimpleNamespace(process=process, members='', signals=[], waits=[], error=None)
+    state = SimpleNamespace(process=process, members='42 S\n', signals=[], waits=[], error=None)
     process.poll = lambda: process.returncode
     def wait(timeout):
         state.waits.append(timeout)
@@ -33,13 +33,13 @@ def group(monkeypatch):
     def send(pgid, sig):
         assert pgid == process.pid
         state.signals.append(sig)
-        state.members = ''
+        state.members = '42 S\n'
     monkeypatch.setattr(subprocess, 'run', listing)
     monkeypatch.setattr(os, 'killpg', send)
     return state
 
 
-@pytest.mark.parametrize('members', ['', '987654 Z\n', '987654 Z+\n42 S\n'])
+@pytest.mark.parametrize('members', ['42 S\n', '987654 Z\n', '987654 Z+\n42 S\n', '42 ?\n987654 Z\n'])
 def test_exited_leader_and_no_live_members_do_not_require_a_signal(group, members):
     group.members = members
     route._stop_probe_process_group(group.process)
@@ -59,7 +59,7 @@ def test_exited_leader_does_not_hide_a_live_descendant(group):
 @pytest.mark.parametrize('leader_running', [False, True])
 def test_permission_denied_with_live_owner_or_member_stays_failed(group, monkeypatch, leader_running):
     group.process.returncode = None if leader_running else 0
-    group.members = '' if leader_running else '987654 S\n'
+    group.members = '42 S\n' if leader_running else '987654 S\n'
     error = PermissionError(errno.EPERM, 'denied')
     def deny(pgid, sig):
         group.signals.append(sig)
@@ -126,12 +126,75 @@ def test_owner_recovery_observes_only_and_never_signals(group, live):
         stopped_recovery_only.reset(marker)
 
 
+@pytest.mark.parametrize('recovery', [False, True])
+def test_previous_drain_does_not_authorize_a_reappearing_group(group, recovery):
+    route._stop_probe_process_group(group.process)
+    group.members = '987654 S\n'
+    marker = stopped_recovery_only.set(recovery)
+    try:
+        with pytest.raises(route.CollectionRouteError, match='PROXY_BUSY'):
+            route._stop_probe_process_group(group.process)
+        assert not group.signals
+    finally:
+        stopped_recovery_only.reset(marker)
+
+
+def test_forged_drained_flag_cannot_hide_a_live_group(group):
+    group.process._audit_group_drained = True
+    group.members = '987654 S\n'
+    with pytest.raises(route.CollectionRouteError, match='PROXY_BUSY'):
+        route._stop_probe_process_group(group.process)
+    assert not group.signals
+
+
+@pytest.mark.parametrize('members', ['987654', '987654 ???\n', 'unparseable row extra\n'])
+def test_malformed_observation_never_certifies_drain(group, members):
+    group.members = members
+    with pytest.raises(route.CollectionRouteError, match='PROXY_BUSY'):
+        route._stop_probe_process_group(group.process)
+    assert not group.signals
+
+
+def test_previous_drain_still_requires_successful_observation(group):
+    route._stop_probe_process_group(group.process)
+    group.error = subprocess.TimeoutExpired(['ps'], 2)
+    with pytest.raises(subprocess.TimeoutExpired):
+        route._stop_probe_process_group(group.process)
+    assert not group.signals
+
+
+def test_group_reappearing_during_the_same_stop_cannot_receive_sigkill(group, monkeypatch):
+    observations = iter(['987654 S\n', '987654 Z\n', '987654 S\n'])
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k:
+        SimpleNamespace(stdout=next(observations, '987654 S\n')))
+    with pytest.raises(route.CollectionRouteError, match='PROXY_BUSY'):
+        route._stop_probe_process_group(group.process)
+    assert group.signals == [signal.SIGTERM]
+
+
+@pytest.mark.parametrize('members', ['', '  \n\t\n'])
+def test_empty_successful_ps_output_is_not_a_group_absence_proof(group, members):
+    group.members = members
+    with pytest.raises(route.CollectionRouteError, match='PROXY_BUSY'):
+        route._stop_probe_process_group(group.process)
+    assert not group.signals
+
+
 def test_real_exited_leader_with_zombie_descendant_is_drained(tmp_path, monkeypatch):
     """Keep a zombie in the original group after reaping its leader, without mocks.
 
     The zombie's parent is our private child in a separate group in the same
     session. A control pipe tells it to reap and exit; no unrelated PID is killed.
     """
+    from backend.audit_agent.crawler_child_outputs import ChildOutputSpool
+    state = tmp_path / 'state'
+    state.mkdir(mode=0o700)
+    destination = tmp_path / 'published'
+    destination.mkdir()
+    spool = ChildOutputSpool.create(state, os.geteuid(), os.getegid(), destination, 10000, 10)
+    media = spool.child_root / 'douyin/videos/final.mp4'
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b'final')
     ready = tmp_path / 'ready.json'
     done = tmp_path / 'done'
     read_fd, write_fd = os.pipe()
@@ -169,6 +232,7 @@ os._exit(0)
         start_new_session=True, pass_fds=(read_fd,), env={'PATH': '/usr/bin:/bin'})
     os.close(read_fd)
     try:
+        spool.bind_process_group(process)
         assert process.wait(timeout=8) == 0
         identity = json.loads(ready.read_text())
         assert identity['leader'] == process.pid
@@ -191,6 +255,10 @@ os._exit(0)
         monkeypatch.setattr(os, 'killpg', observed)
         route._stop_probe_process_group(process)
         assert process._audit_group_drained is True
+        spool.sync_final()
+        spool.cleanup()
+        assert (destination / 'douyin/videos/final.mp4').read_bytes() == b'final'
+        assert not spool.child_root.exists()
         assert signals == []
     finally:
         os.write(write_fd, b'1')
