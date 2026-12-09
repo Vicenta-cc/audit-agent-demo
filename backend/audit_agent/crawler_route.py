@@ -2525,23 +2525,27 @@ def _stop_probe_process_group(process):
             if len(fields) == 2 and fields[0] == str(pgid) and not fields[1].startswith('Z'):
                 return True
         return False
-    if stopped_recovery_only.get():
-        if process.poll() is None or alive():
-            raise CollectionRouteError('PROXY_BUSY')
+    if process.poll() is not None and not alive():
         process._audit_group_drained = True
         return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+    if stopped_recovery_only.get():
+        raise CollectionRouteError('PROXY_BUSY')
+    def signal_group(sig):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin may return EPERM for a zombie-only group. An exit race
+            # is complete only with fresh leader AND group stop evidence.
+            if process.poll() is None or alive():
+                raise
+    signal_group(signal.SIGTERM)
     deadline = time.monotonic() + 2
     while alive() and time.monotonic() < deadline:
         time.sleep(.02)
     if alive():
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_group(signal.SIGKILL)
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
