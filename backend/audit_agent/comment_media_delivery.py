@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,7 +22,8 @@ def resources(comments, post_id):
             try:
                 pictures=json.loads(pictures)
             except ValueError:
-                pictures=[p.strip() for p in pictures.split(',') if p.strip()]
+                # Match the crawler/preview delimiter without cutting URL parameters.
+                pictures=[p.strip() for p in re.split(r',\s*(?=https?://)', pictures, flags=re.I) if p.strip()]
         if not isinstance(pictures,list):
             pictures=[pictures]
         for number,picture in enumerate(pictures):

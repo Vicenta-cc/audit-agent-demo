@@ -643,14 +643,18 @@ class DemoFrameExtractor:
         if total_frames <= 0:
             return []
 
+        extraction = dict(extractor="ffmpeg_scene_or_floor", ffmpeg_returncode=None,
+                          fallback_reason=None, stderr_summary=None)
         candidates = self._extract_ffmpeg_candidates(
             video_path=video_path,
             output_dir=output_dir / "candidates",
             fps=fps,
             scene_threshold=settings.video_scene_threshold,
             fps_floor_seconds=settings.video_fps_floor_seconds,
+            diagnostic=extraction,
         )
         if not candidates:
+            extraction["extractor"] = "opencv_scene_or_floor"
             candidates = self._extract_cv2_candidates(
                 video_path=video_path,
                 output_dir=output_dir / "candidates",
@@ -697,6 +701,7 @@ class DemoFrameExtractor:
                     "candidate_count": len(candidates),
                     "deduped_count": len(deduped),
                     "selected_count": len(frames),
+                    "extraction": extraction,
                     "frames": frames,
                 },
                 ensure_ascii=False,
@@ -771,9 +776,12 @@ class DemoFrameExtractor:
         fps: float,
         scene_threshold: float,
         fps_floor_seconds: float,
+        diagnostic: dict | None = None,
     ) -> list[dict]:
+        diagnostic = diagnostic if diagnostic is not None else {}
         ffmpeg_path = self._resolve_ffmpeg()
         if not ffmpeg_path:
+            diagnostic["fallback_reason"] = "ffmpeg_unavailable"
             return []
         output_dir.mkdir(parents=True, exist_ok=True)
         pattern = output_dir / "candidate_%05d.png"
@@ -791,7 +799,7 @@ class DemoFrameExtractor:
                     str(video_path),
                     "-vf",
                     expr,
-                    "-vsync",
+                    "-fps_mode",
                     "vfr",
                     "-y",
                     str(pattern),
@@ -802,8 +810,21 @@ class DemoFrameExtractor:
                 errors="replace",
             )
         except FileNotFoundError:
+            diagnostic["fallback_reason"] = "ffmpeg_unavailable"
             return []
+        diagnostic["ffmpeg_returncode"] = completed.returncode
         if completed.returncode != 0:
+            diagnostic["fallback_reason"] = "ffmpeg_nonzero_exit"
+            # Keep only known error categories; stderr can contain private media metadata.
+            stderr = (completed.stderr or "").lower()
+            diagnostic["stderr_summary"] = next((label for phrase, label in (
+                ("unrecognized option", "unsupported_option"),
+                ("option not found", "unsupported_option"),
+                ("permission denied", "permission_denied"),
+                ("no space left on device", "no_space"),
+                ("invalid data found", "invalid_media"),
+                ("unknown encoder", "encoder_unavailable"),
+            ) if phrase in stderr), "unclassified_ffmpeg_error")
             return []
 
         timestamps = [
@@ -811,6 +832,8 @@ class DemoFrameExtractor:
             for match in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", completed.stderr or "")
         ]
         files = sorted(output_dir.glob("candidate_*.png"))
+        if not files:
+            diagnostic["fallback_reason"] = "ffmpeg_no_candidates"
         candidates: list[dict] = []
         for idx, path in enumerate(files):
             timestamp = timestamps[idx] if idx < len(timestamps) else idx * max(0.1, fps_floor_seconds)
