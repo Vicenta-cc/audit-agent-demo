@@ -26,6 +26,8 @@ from websockets.exceptions import ConnectionClosed
 from .auth_state_cipher import auth_state_cipher
 from .asr_chunks import ASROutOfMemoryError, is_asr_oom
 from .asset_utils import download_url_with_error, safe_filename_from_url, split_csv_urls
+from backend.investigation_creation.errors import InvestigationCreationError
+from .collection_wait import RecoveryWaitExhausted
 from .collection_recovery_runner import RecoveryDeferred
 from .crawler_route import CollectionRouteError, get_current_route_context, acquire_route_execution, route_execution_context
 from .config import settings
@@ -891,30 +893,32 @@ class AuditPipeline:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=request.platform,
-                                content_key=subject_key,
-                                result=result,
-                                result_path=result_path,
-                                content_id=ref.get("content_id"),
-                            )
-                            self.ingestion.mark_content_status(
-                                request.platform,
-                                subject_key,
-                                "completed",
-                                str(result_path),
-                                task_id=self.job_id,
-                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                            )
-                            results.append(persisted or result)
                         except CollectionRouteError as exc:
                             defer_stream_subject(subject, subject_key, exc)
                             continue
+                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                            raise
                         except Exception as exc:
                             self._record_subject_failure(request.platform, subject_key, subject, exc)
                             analyzed_ids.add(subject.note_id)
                             continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=request.platform,
+                            content_key=subject_key,
+                            result=result,
+                            result_path=result_path,
+                            content_id=ref.get("content_id"),
+                        )
+                        self.ingestion.mark_content_status(
+                            request.platform,
+                            subject_key,
+                            "completed",
+                            str(result_path),
+                            task_id=self.job_id,
+                            audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
+                        )
+                        results.append(persisted or result)
                         job_store.update(self.job_id, items=results)
                         job_store.log(self.job_id, f"边抓边分析完成：{subject.note_id}")
 
@@ -960,28 +964,30 @@ class AuditPipeline:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=request.platform,
-                                content_key=subject_key,
-                                result=result,
-                                result_path=result_path,
-                            )
-                            self.ingestion.mark_content_status(
-                                request.platform,
-                                subject_key,
-                                "completed",
-                                str(result_path),
-                                task_id=self.job_id,
-                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                            )
                         except CollectionRouteError as exc:
                             defer_stream_subject(subject, subject_key, exc)
                             continue
+                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                            raise
                         except Exception as exc:
                             self._record_subject_failure(request.platform, subject_key, subject, exc)
                             analyzed_ids.add(subject.note_id)
                             continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=request.platform,
+                            content_key=subject_key,
+                            result=result,
+                            result_path=result_path,
+                        )
+                        self.ingestion.mark_content_status(
+                            request.platform,
+                            subject_key,
+                            "completed",
+                            str(result_path),
+                            task_id=self.job_id,
+                            audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
+                        )
                         results.append(persisted or result)
                         job_store.update(self.job_id, items=results)
                         job_store.log(self.job_id, f"边抓边分析完成：{subject.note_id}")
@@ -1037,6 +1043,9 @@ class AuditPipeline:
                     except RecoveryDeferred as exc:
                         # Preserve the recovery reason for the owning thread;
                         # a bounded authority wait is not a permanent user stop.
+                        analysis_errors.append(exc)
+                    except (InvestigationCreationError, RecoveryWaitExhausted) as exc:
+                        # Hand the same control failure to the owner after thread cleanup.
                         analysis_errors.append(exc)
                     except CrawlerVerificationError as exc:
                         analysis_errors.append(exc)
@@ -1662,6 +1671,9 @@ class AuditPipeline:
                         stream_queue.put(None)
                         stream_analyzer.join()
                 for analysis_error in analysis_errors:
+                    if isinstance(analysis_error, (InvestigationCreationError, RecoveryWaitExhausted)):
+                        raise analysis_error
+                for analysis_error in analysis_errors:
                     if isinstance(analysis_error, (CrawlerVerificationError, CollectionRouteError)):
                         raise analysis_error
                 if analysis_errors:
@@ -1848,43 +1860,45 @@ class AuditPipeline:
                     subject_key = self._subject_content_key(subject, ingested_refs_by_key)
                     subject_ref = ingested_refs_by_key.get(subject_key, {})
                     job_store.log(self.job_id, f"分析第 {idx}/{total} 条：{subject.note_id}")
-                    try:
-                        if subject_key:
-                            claim = self.ingestion.claim_content_for_analysis(
-                                self.job_id,
-                                output.platform,
-                                subject_key,
-                                analyze_limit=analyze_limit,
-                                retry_check=wait_if_analysis_paused,
-                            )
-                            if claim is False:
-                                analyzed_ids.add(subject.note_id)
-                                continue
-                        with _analysis_lock_for(self.job_id):
+                    if subject_key:
+                        claim = self.ingestion.claim_content_for_analysis(
+                            self.job_id,
+                            output.platform,
+                            subject_key,
+                            analyze_limit=analyze_limit,
+                            retry_check=wait_if_analysis_paused,
+                        )
+                        if claim is False:
+                            analyzed_ids.add(subject.note_id)
+                            continue
+                    with _analysis_lock_for(self.job_id):
+                        try:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=output.platform,
-                                content_key=subject_key or subject.note_id,
-                                result=result,
-                                result_path=result_path,
-                                content_id=subject_ref.get("content_id"),
+                        except (InvestigationCreationError, RecoveryWaitExhausted):
+                            raise
+                        except Exception as exc:
+                            self._record_subject_failure(output.platform, subject_key, subject, exc)
+                            analyzed_ids.add(subject.note_id)
+                            continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=output.platform,
+                            content_key=subject_key or subject.note_id,
+                            result=result,
+                            result_path=result_path,
+                            content_id=subject_ref.get("content_id"),
+                        )
+                        if subject_key:
+                            self.ingestion.mark_content_status(
+                                output.platform,
+                                subject_key,
+                                "completed",
+                                str(result_path),
+                                task_id=self.job_id,
+                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
                             )
-                            if subject_key:
-                                self.ingestion.mark_content_status(
-                                    output.platform,
-                                    subject_key,
-                                    "completed",
-                                    str(result_path),
-                                    task_id=self.job_id,
-                                    audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                                )
-                    except Exception as exc:
-                        self._record_subject_failure(output.platform, subject_key, subject, exc)
-                        analyzed_ids.add(subject.note_id)
-                        continue
                     results.append(persisted or result)
                     analyzed_ids.add(subject.note_id)
                     job_store.update(self.job_id, items=results)
@@ -2024,6 +2038,8 @@ class AuditPipeline:
             first_error = getattr(self, "_stream_route_error", None) or exc
             self._record_route_block(first_error, caught_error=exc)
             raise first_error from None
+        except (InvestigationCreationError, RecoveryWaitExhausted):
+            raise
         except Exception as exc:
             self._assert_geographic_lease()
             stream_route_error = getattr(self, "_stream_route_error", None)
@@ -2112,8 +2128,7 @@ class AuditPipeline:
                     # after acquiring the target writer, including this projection.
                     job_store.update(self.job_id, collection_recovery=summary)
                 except Exception:
-                    from backend.investigation_creation.errors import LeaseLostError
-                    if not isinstance(original_error, (RecoveryDeferred, LeaseLostError)):
+                    if not isinstance(original_error, (RecoveryDeferred, InvestigationCreationError, RecoveryWaitExhausted)):
                         raise
                     # Original unknown/lease-loss remains the recovery boundary;
                     # the next invocation recomputes this deterministic projection.
@@ -2691,43 +2706,45 @@ class AuditPipeline:
                             continue
                         analyzed_ids.add(subject.note_id)
                         job_store.log(self.job_id, f"继续分析：{subject.note_id}")
+                        claim = self.ingestion.claim_content_for_analysis(
+                            self.job_id,
+                            platform,
+                            subject_key,
+                            analyze_limit=max(0, analyze_limit),
+                            retry_check=analysis_can_continue,
+                        )
+                        if claim is False:
+                            continue
                         try:
-                            claim = self.ingestion.claim_content_for_analysis(
-                                self.job_id,
-                                platform,
-                                subject_key,
-                                analyze_limit=max(0, analyze_limit),
-                                retry_check=analysis_can_continue,
-                            )
-                            if claim is False:
-                                continue
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=platform,
-                                content_key=subject_key,
-                                result=result,
-                                result_path=result_path,
-                                content_id=ref.get("content_id"),
-                            )
-                            self.ingestion.mark_content_status(
-                                platform,
-                                subject_key,
-                                "completed",
-                                str(result_path),
-                                task_id=self.job_id,
-                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                            )
-                            results.append(persisted or result)
-                            job_store.update(self.job_id, items=results)
                         except CollectionRouteError:
+                            raise
+                        except (InvestigationCreationError, RecoveryWaitExhausted):
                             raise
                         except Exception as exc:
                             self._record_subject_failure(platform, subject_key, subject, exc)
                             analyzed_ids.add(subject.note_id)
                             continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=platform,
+                            content_key=subject_key,
+                            result=result,
+                            result_path=result_path,
+                            content_id=ref.get("content_id"),
+                        )
+                        self.ingestion.mark_content_status(
+                            platform,
+                            subject_key,
+                            "completed",
+                            str(result_path),
+                            task_id=self.job_id,
+                            audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
+                        )
+                        results.append(persisted or result)
+                        job_store.update(self.job_id, items=results)
             final_control = job_store.control(self.job_id)
             if final_control.get("stop_all_requested"):
                 job_store.update(self.job_id, status="stopped", analysis_status="stopped", items=results)
@@ -2775,6 +2792,8 @@ class AuditPipeline:
             raise
         except CollectionRouteError as exc:
             self._record_route_block(exc)
+            raise
+        except (InvestigationCreationError, RecoveryWaitExhausted):
             raise
         except Exception as exc:
             job_store.update(self.job_id, status="failed", analysis_status="failed", error=str(exc))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any, Callable, TypeVar
 
 import requests
@@ -8,7 +9,7 @@ from pydantic import BaseModel, ValidationError
 
 from backend.audit_agent.config import settings
 from backend.reporting.contracts import ModelStepResult
-from backend.reporting.errors import ReportModelError
+from backend.reporting.errors import ReportModelError, ReportPersistenceError
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -226,7 +227,10 @@ class QwenReportClient:
         if self.exchange_recorder is None:
             return
         combined = {**metadata, **self.exchange_context}
-        self.exchange_recorder(request, response, status, combined)
+        try:
+            self.exchange_recorder(request, response, status, combined)
+        except (sqlite3.Error, OSError) as exc:
+            raise ReportPersistenceError("provider exchange could not be persisted") from exc
 
     @staticmethod
     def _parse_json_object(raw: str) -> dict[str, Any]:
