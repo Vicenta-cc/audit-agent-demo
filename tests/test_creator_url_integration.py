@@ -118,6 +118,39 @@ def test_full_profile_is_preserved(m3_stack):
     assert draft.configuration.investigation.creator_url == value
 
 
+@pytest.mark.parametrize('triage_mode', ['off', 'select', 'compare'])
+def test_creator_confirmation_marks_recovery_without_changing_frozen_config(m3_stack, monkeypatch, triage_mode):
+    from backend.audit_agent.config import settings
+    from backend.investigation_creation.contracts import ConfirmAndQueueCommand
+    from backend.task_admission.execution import collection_recovery_protocol
+    service = m3_stack['service']
+    monkeypatch.setattr(settings, 'triage_mode', triage_mode)
+    draft = _create_draft(m3_stack, creator_configuration(m3_stack, FULL))
+    seen = []
+    monkeypatch.setattr(service.store.admission, 'enabled', True)
+    monkeypatch.setattr(service.store.admission, 'reserve', lambda db, **kwargs: seen.append(kwargs))
+    run = service.confirm_and_queue(ConfirmAndQueueCommand(draft_id=draft.id,
+        expected_revision=1, confirmed=True, idempotency_key='creator-recovery'),
+        principal=_principal(m3_stack))
+    assert collection_recovery_protocol(seen[0]['payload']) == 1
+    assert 'collection_recovery_protocol' not in run.confirmed_configuration['execution']
+
+
+@pytest.mark.parametrize('changes', [
+    {'collection_recovery_protocol': None}, {'collection_recovery_protocol': True},
+    {'collection_recovery_protocol': 2}, {'platform': 'xhs'}, {'geographic_plan': {}},
+    {'creator_url': SHORT}, {'creator_id': 'different-author'}, {'keyword': 'search'},
+    {'post_url': 'https://www.douyin.com/video/123'}, {'max_total_notes': True},
+    {'analyze_limit': -1}, {'max_notes': 0}, {'library_ids': ['unrelated']},
+])
+def test_creator_recovery_protocol_rejects_ambiguous_targets(changes):
+    from backend.task_admission.execution import collection_recovery_protocol
+    payload = dict(platform='dy', crawl_mode='creator', collection_recovery_protocol=1,
+        creator_url=FULL, creator_id=FULL, max_notes=1, max_total_notes=10, analyze_limit=10)
+    assert collection_recovery_protocol(payload) == 1
+    assert collection_recovery_protocol(dict(payload, **changes)) is None
+
+
 def test_real_resolver_api_preview_freeze_and_crawler_command(m3_stack, monkeypatch, tmp_path):
     """Only the upstream HTTP hop is fake; all application contracts are real."""
     from fastapi import FastAPI

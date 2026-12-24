@@ -16,10 +16,18 @@ from backend.audit_agent.crawler_read_operation import current_read_operation, C
 
 
 @pytest.fixture
-def setup(pool_setup, tmp_path):
+def setup(pool_setup, tmp_path, monkeypatch):
     s = pool_setup
     s.health.deadline = time.monotonic() + 300
     s.calls, s.closed = [], []
+    s.issued = []
+    def issue(route):
+        operation = current_read_operation()
+        attempt = s.recovery.snapshot()['attempts'][operation.identity.attempt_id]
+        assert attempt['route_id'] == route.snapshot.operation_id
+        assert attempt['status'] == 'pending'
+        s.issued.append(route.snapshot.operation_id)
+    monkeypatch.setattr('backend.audit_agent.crawler_route.issue_route_execution', issue)
     @contextmanager
     def route(account_id):
         yield SimpleNamespace(snapshot=SimpleNamespace(operation_id='route-'+account_id,
@@ -83,6 +91,31 @@ def test_success_hook_failure_is_not_replayed(setup):
     assert list(s.recovery.snapshot()['attempts'].values())[0]['status']=='pending'
 
 
+def test_parent_media_evidence_survives_until_hook_but_is_not_serialized(setup):
+    from backend.audit_agent.ordinary_comment_media import OrdinaryMediaItem
+    s = setup
+    read = producer(s, [SUCCESS])
+    evidence = {'run_id': 'current-child', 'hashes': {'media': 'verified'}, 'final': True}
+    hooks = []
+    def wrapped_read(*args):
+        output = read(*args)
+        output.contents = [OrdinaryMediaItem(output.contents[0], evidence)]
+        return output
+    def prepare(output, route, directory):
+        assert output.contents[0].media_handoff is evidence
+        provisional = json.loads((directory / 'provisional.json').read_text())
+        assert provisional['output']['contents'] == [{'id': 'one'}]
+        assert 'media_handoff' not in json.dumps(provisional)
+        hooks.append(True)
+    result = s.runner.read('detail-media', 'detail', {'id': 'one'}, wrapped_read, prepare)
+    assert result.contents == [{'id': 'one'}]
+    assert hooks == [True] and len(s.calls) == 1
+    assert all(a['status'] == 'settled' for a in s.recovery.snapshot()['attempts'].values())
+    replay = s.runner.read('detail-media', 'detail', {'id': 'one'}, wrapped_read, prepare)
+    assert replay.contents == result.contents
+    assert hooks == [True] and len(s.calls) == 1
+
+
 def test_unknown_receipt_preserves_pending_and_never_replays(setup):
     s=setup
     def read(claimed,route,directory):
@@ -97,6 +130,82 @@ def test_unknown_receipt_preserves_pending_and_never_replays(setup):
             s.runner.read('w','search',{},read)
     assert len(s.calls)==1
     assert list(s.recovery.snapshot()['attempts'].values())[0]['status']=='pending'
+
+
+@pytest.mark.parametrize('zero_probe', ['eperm', 'exists'])
+@pytest.mark.parametrize('publish_receipt', [True, False])
+def test_zombie_group_spool_receipt_and_ledger_share_the_stop_contract(
+    setup, tmp_path, monkeypatch, zero_probe, publish_receipt,
+):
+    """Real child/output/receipt/account ledger; only the post-exit OS view is synthetic.
+
+    The Route factory remains this module's offline fixture. Actual adapter and
+    Route closure are covered by test_crawler_read_operation's handoff fixture.
+    """
+    import subprocess
+    import sys
+    from backend.audit_agent import crawler_route
+    from backend.audit_agent.crawler_child_outputs import ChildOutputSpool
+
+    s = setup
+    events = []
+
+    def read(claimed, route, directory):
+        account = claimed.account['id']
+        s.calls.append(account)
+        operation = current_read_operation()
+        destination = directory / 'published'
+        destination.mkdir()
+        state = tmp_path / 'private-child-state'
+        state.mkdir(mode=0o700)
+        spool = ChildOutputSpool.create(state, os.geteuid(), os.getegid(), destination, 10000, 10)
+        script = """import sys
+from pathlib import Path
+from tools.read_result import publish
+sys.stdin.read()
+root = Path(sys.argv[1]) / 'douyin/videos'
+root.mkdir(parents=True)
+(root / 'final.mp4').write_bytes(b'final')
+if sys.argv[2] == 'yes': publish(None, cleanup_complete=True)
+"""
+        process = subprocess.Popen([sys.executable, '-c', script, str(spool.child_root),
+            'yes' if publish_receipt else 'no'], stdin=subprocess.PIPE, start_new_session=True,
+            pass_fds=operation.pass_fds, env=dict(os.environ, **operation.environment(account)))
+        try:
+            spool.bind_process_group(process)
+        finally:
+            process.communicate(timeout=5)
+        assert process.returncode == 0
+        with monkeypatch.context() as observations:
+            observations.setattr(subprocess, 'run', lambda *a, **k:
+                SimpleNamespace(stdout=f'{process.pid} Z\n'))
+            def probe(pgid, sig):
+                assert pgid == process.pid and sig == 0, 'a stopped group must not be signaled'
+                if zero_probe == 'eperm':
+                    raise PermissionError(1, 'zombie-only group')
+            observations.setattr(os, 'killpg', probe)
+            crawler_route._stop_probe_process_group(process)
+            crawler_route.assert_profile_browser_stopped(account)
+            spool.sync_final()
+            operation.capture_after_drain()
+            spool.cleanup()
+        events.append('handoff')
+        operation._adapter_returned = True
+        assert (destination / 'douyin/videos/final.mp4').read_bytes() == b'final'
+        return CrawlOutput('dy', [{'id': 'one'}], [], destination)
+
+    if publish_receipt:
+        result = s.runner.read('zombie', 'search', {}, read)
+        assert result.contents == [{'id': 'one'}]
+        assert s.runner.read('zombie', 'search', {}, read).contents == result.contents
+    else:
+        for _ in range(2):
+            with pytest.raises(RecoveryDeferred):
+                s.runner.read('zombie', 'search', {}, read)
+    assert events == ['handoff'] and len(s.calls) == 1
+    attempts = list(s.recovery.snapshot()['attempts'].values())
+    assert len(attempts) == 1
+    assert attempts[0]['status'] == ('settled' if publish_receipt else 'pending')
 
 
 def test_unknown_homepage_bounded_diagnosis_does_not_reach_c(setup):
@@ -626,3 +735,15 @@ def test_verification_isolation_proof_rejects_corruption(setup, field):
     broken = deepcopy(state)
     broken['progress_ids'][_key('verification-notify', ident, 'complete')][field] = 'corrupt'
     assert not verification_recorded(broken, ident)
+
+
+def test_issue_only_after_current_prepare_grant(setup, monkeypatch):
+    s = setup
+    prepare = s.recovery.prepare
+    def denied(*args, **kwargs):
+        assert not s.issued
+        return dict(prepare(*args, **kwargs), launch_allowed=False)
+    monkeypatch.setattr(s.recovery, 'prepare', denied)
+    with pytest.raises(RecoveryDeferred):
+        s.runner.read('term', 'search', {}, producer(s, [SUCCESS]))
+    assert s.issued == [] and s.calls == []

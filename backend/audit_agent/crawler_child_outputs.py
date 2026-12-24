@@ -11,6 +11,7 @@ import stat
 import tempfile
 import uuid
 from pathlib import Path
+from subprocess import Popen
 
 
 class ChildOutputError(RuntimeError):
@@ -129,6 +130,8 @@ class ChildOutputSpool:
             finally:
                 os.close(directory)
         result._process_group = None
+        result._process = None
+        result._owner_pid = os.getpid()
         result._final_handoff_verified = False
         result._cleaned = False
         result._published = {}
@@ -496,27 +499,34 @@ class ChildOutputSpool:
             os.close(target_fd)
         return totals
 
-    def bind_process_group(self, pid):
+    def bind_process_group(self, process):
         """Bind the actual newly launched session leader, before it can exit."""
+        _require(os.getpid() == self._owner_pid, "OUTPUT_PROCESS_OWNER_CHANGED")
         _require(
-            type(pid) is int and pid > 1 and self._process_group is None,
+            isinstance(process, Popen) and self._process_group is None,
             "OUTPUT_PROCESS_BINDING_INVALID",
         )
+        pid = process.pid
+        _require(type(pid) is int and pid > 1, "OUTPUT_PROCESS_BINDING_INVALID")
         _require(os.getpgid(pid) == pid, "OUTPUT_CHILD_GROUP_REQUIRED")
         self._process_group = pid
+        self._process = process
 
     def _require_drained(self):
+        import subprocess
+        from .crawler_route import _probe_process_group_stopped, CollectionRouteError
+        _require(os.getpid() == self._owner_pid, "OUTPUT_PROCESS_OWNER_CHANGED")
         _require(self._process_group is not None, "OUTPUT_PROCESS_GROUP_NOT_BOUND")
+        _require(self._process is not None and self._process.pid == self._process_group,
+                 "OUTPUT_PROCESS_BINDING_INVALID")
         try:
-            os.killpg(self._process_group, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            raise ChildOutputError("OUTPUT_PROCESS_GROUP_NOT_PROVEN_DRAINED") from None
-        raise ChildOutputError("OUTPUT_PROCESS_GROUP_STILL_ACTIVE")
+            stopped = _probe_process_group_stopped(self._process)
+        except (OSError, subprocess.SubprocessError, CollectionRouteError) as error:
+            raise ChildOutputError("OUTPUT_PROCESS_GROUP_NOT_PROVEN_DRAINED") from error
+        _require(stopped, "OUTPUT_PROCESS_GROUP_STILL_ACTIVE")
 
     def sync_final(self):
-        """Final transfer is allowed only after the bound entire process group exits."""
+        """Transfer after the bound group's executable members stop (Profile checked by caller)."""
         self._require_drained()
         result = self.sync(final=True)
         self._final_handoff_verified = True
@@ -597,6 +607,7 @@ class ChildOutputSpool:
         The parent may use this only before launch; a bound process always needs
         the ordinary process-group drain proof, including on failed runs.
         """
+        _require(os.getpid() == self._owner_pid, "OUTPUT_PROCESS_OWNER_CHANGED")
         if self._cleaned:
             return {"cleaned": True, "already_cleaned": True}
         _require(self._process_group is None, "OUTPUT_PROCESS_ALREADY_BOUND")

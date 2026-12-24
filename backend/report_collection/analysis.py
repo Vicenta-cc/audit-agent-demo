@@ -58,7 +58,27 @@ def compare_samples(rows, sources):
         if len(a)==len(b)==1 and a[0]['audit_status']==b[0]['audit_status']=='completed':
             transition = {'first_risk':a[0]['risk_level'], 'second_risk':b[0]['risk_level']}
             transitions[(transition['first_risk'],transition['second_risk'])] += 1
+        scopes = [r.get('audit_scope') for r in a+b]
+        reasons = []
+        if not a or not b:
+            reasons.append('observation_missing_in_one_report')
+        required_scope = ('strategy', 'rules_revision', 'policy_revision', 'attachment_revision', 'source_revision')
+        if not scopes or any(not isinstance(scope, dict) or any(not scope.get(key) for key in required_scope) for scope in scopes):
+            reasons.append('historical_metadata_missing')
+        else:
+            for key, reason in [('strategy', 'audit_scope_changed'), ('rules_revision', 'rules_changed'),
+                                ('policy_revision', 'media_policy_changed'), ('attachment_revision', 'attachments_changed'),
+                                ('source_revision', 'source_context_changed')]:
+                if any(scope.get(key) != scopes[0].get(key) for scope in scopes):
+                    reasons.append(reason)
+            if any(scope.get('attachments_verified') is not True for scope in scopes):
+                reasons.append('attachment_source_unknown')
+        comparable = not reasons
+        item['assessment_comparability'] = {'comparable': comparable,
+            'reason': 'same_frozen_scope' if comparable else reasons[0], 'reasons': reasons}
         item['risk_transition'] = transition
+        if transition is not None:
+            transition['meaning'] = 'frozen_assessment_difference_not_behavior_change'
     return items, {'comparison_order':{'first':first,'second':second}, 'report_statistics':per_report,
         'sample_membership_counts':{k:totals[k] for k in ('both','only_first','only_second')},
         'risk_transition_counts':[{'first_risk':a,'second_risk':b,'original_comment_count':n}

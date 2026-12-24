@@ -90,3 +90,42 @@ def test_redirect_response_closed_without_body_read(legacy, monkeypatch, tmp_pat
     assert [call.args[0] for call in session.get.call_args_list] == [
         "https://fixture.invalid/media", "https://cdn.invalid/media"
     ]
+
+
+def test_comment_byte_budget_counts_received_and_cleans(legacy, monkeypatch, tmp_path):
+    response=Response()
+    install_session(monkeypatch,[response])
+    consumed=[]
+    result=asset_utils.download_url_with_error('https://fixture.invalid/media',tmp_path/'media',max_bytes=65537,on_bytes=consumed.append)
+    assert result.path is None
+    assert result.error=='media byte budget exceeded'
+    assert sum(consumed)==65540
+    assert not list(tmp_path.iterdir())
+    assert response.closed
+
+
+def test_comment_deadline_stops_before_request(legacy, monkeypatch, tmp_path):
+    session=install_session(monkeypatch,[])
+    result=asset_utils.download_url_with_error('https://fixture.invalid/media',tmp_path/'media',deadline=0)
+    assert result.path is None
+    assert result.error=='media deadline exceeded'
+    session.get.assert_not_called()
+
+
+def test_comment_control_error_propagates(legacy, monkeypatch, tmp_path):
+    from backend.audit_agent.crawler_route import CollectionRouteError
+    install_session(monkeypatch,[])
+    def fence():
+        raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+    with pytest.raises(CollectionRouteError):
+        asset_utils.download_url_with_error('https://fixture.invalid/media',tmp_path/'media',check_active=fence)
+
+
+def test_retry_after_numeric_date_and_cap(monkeypatch):
+    from email.utils import formatdate
+    monkeypatch.setattr(asset_utils,'time',lambda:1000)
+    assert asset_utils._retry_after('20')==2
+    assert asset_utils._retry_after('0.5')==0.5
+    assert asset_utils._retry_after(formatdate(1001,usegmt=True))==1
+    assert asset_utils._retry_after('nan') is None
+    assert asset_utils._retry_after('invalid') is None

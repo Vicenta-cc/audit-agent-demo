@@ -1,9 +1,13 @@
+import type { PendingUpload } from "./useUploadComposer";
+import { investigationAttachmentUrl } from "../../services/investigationCreation";
+import "./uploadComposer.css";
 import { RegionSelectionHistoryCard } from "./RegionSelectionHistoryCard";
 import { mapInvestigationRunState } from "./investigationRunState";
 import { InvestigationAccountTools } from "./InvestigationAccountTools";
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Send,
+  Paperclip,
   Sparkles,
   Bot,
   PanelLeft,
@@ -41,6 +45,10 @@ import { platformOptionsList } from "../../mocks/investigationMocks";
 
 interface InvestigationCenterAreaProps {
   initialInputText?: string;
+  pendingUploads?: PendingUpload[];
+  onAddFiles?: (files: File[]) => void;
+  onRetryUpload?: (key: string) => void;
+  onRemoveUpload?: (key: string) => void;
   onInputTextChange?: (text: string) => void;
   session: InvestigationSession;
   isSendingMessage: boolean;
@@ -59,7 +67,7 @@ interface InvestigationCenterAreaProps {
   onStartAgentExecution: () => void;
   isConfirmingCreation?: boolean;
   onPhaseChange: (phase: AgentExecutionPhase) => void;
-  onSendMessage: (text: string) => boolean;
+  onSendMessage: (text: string) => boolean | Promise<boolean>;
   onOpenDrawer: (type: "task_config" | "keyword_editor" | "report" | "evidence" | "key_users" | "agent_logs" | "ruleset") => void;
   onOpenReportSupport: (target: ReportSupportTarget) => void;
   onExamplePromptSelect: (prompt: string) => void;
@@ -131,6 +139,10 @@ function getEthnicRelationsFollowUpPlaceholder(session: InvestigationSession) {
 
 export function InvestigationCenterArea({
   session,
+  pendingUploads = [],
+  onAddFiles,
+  onRetryUpload,
+  onRemoveUpload,
   initialInputText = "",
   onInputTextChange,
   isSendingMessage,
@@ -156,6 +168,18 @@ export function InvestigationCenterArea({
 }: InvestigationCenterAreaProps) {
   const [inputText, setText] = useState(initialInputText);
   const inputEdited = useRef(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const fileDragDepth = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const attachmentsDisabled = isSendingMessage || isSavingRelevanceScope || session.status === "读取异常";
+  useEffect(() => {
+    fileDragDepth.current = 0;
+    setIsDraggingFiles(false);
+  }, [session.id, attachmentsDisabled, Boolean(onAddFiles)]);
+  const sendInFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const uploadsBlocked = pendingUploads.some(item => item.status !== "ready");
   const setInputText = (text: string) => {
     inputEdited.current = true;
     setText(text);
@@ -164,6 +188,7 @@ export function InvestigationCenterArea({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     const input = inputRef.current;
+    if (!initialInputText) setText("");
     if (input && initialInputText && !inputEdited.current) {
       setText(initialInputText);
       input.focus();
@@ -263,9 +288,12 @@ export function InvestigationCenterArea({
     showHistoricalPending
   ]);
 
-  const handleSend = () => {
-    if (!inputText.trim() || sendBlockedReason || isSendingMessage || isSavingRelevanceScope) return;
-    if (onSendMessage(inputText.trim())) setInputText("");
+  const handleSend = async () => {
+    if ((!inputText.trim() && !pendingUploads.length) || uploadsBlocked || sendBlockedReason || isSendingMessage || isSavingRelevanceScope || sendInFlight.current) return;
+    sendInFlight.current = true;
+    try {
+      if (await onSendMessage(inputText.trim()) && mounted.current) setInputText("");
+    } finally { sendInFlight.current = false; }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -313,7 +341,33 @@ export function InvestigationCenterArea({
   };
 
   return (
-    <main className="inv-center-area">
+    <main
+      className={`inv-center-area${isDraggingFiles && !attachmentsDisabled ? " is-dragging-files" : ""}`}
+      onDragEnter={event => {
+        if (!onAddFiles || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        fileDragDepth.current += 1;
+        if (!attachmentsDisabled) setIsDraggingFiles(true);
+      }}
+      onDragOver={event => {
+        if (!onAddFiles || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = attachmentsDisabled ? "none" : "copy";
+      }}
+      onDragLeave={event => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        fileDragDepth.current = Math.max(0, fileDragDepth.current - 1);
+        if (fileDragDepth.current === 0) setIsDraggingFiles(false);
+      }}
+      onDrop={event => {
+        if (!onAddFiles || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        fileDragDepth.current = 0;
+        setIsDraggingFiles(false);
+        if (!attachmentsDisabled) onAddFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
+      {isDraggingFiles && !attachmentsDisabled && <div className="inv-upload-drop-hint" role="status"><span>松开即可添加图片或视频</span></div>}
       {/* Header */}
       <header className="inv-center-header">
         <div className="inv-header-left">
@@ -391,7 +445,18 @@ export function InvestigationCenterArea({
               if (msg.sender === "user") {
                 return (
                   <div key={msg.id} className="inv-msg-user">
-                    <div className="inv-msg-user-bubble">{msg.content}</div>
+                    <div className="inv-msg-user-bubble">{msg.content}
+                      {msg.attachments?.length ? <div className="inv-upload-list">
+                        {msg.attachments.map(attachment => {
+                          const url = investigationAttachmentUrl(session.creationBinding?.workspaceSessionId || session.id, attachment.id);
+                          return <div className="inv-message-attachment" key={attachment.id}>
+                            {attachment.media_type === "video" ? <video controls preload="none" src={url} aria-label={attachment.filename} /> : <img loading="lazy" src={url} alt={attachment.filename} />}
+                            <a href={url} target="_blank" rel="noreferrer">{attachment.filename}</a>
+                            <small>{attachment.media_type === "video" ? "视频" : "图片"} · {attachment.content_type}</small>
+                          </div>;
+                        })}
+                      </div> : null}
+                    </div>
                   </div>
                 );
               }
@@ -414,11 +479,21 @@ export function InvestigationCenterArea({
                   {card}
                 </Fragment>
               ) : card;
-              const messageDraft = msg.draftData || session.draft;
+              const snapshotDraft = msg.draftData || session.draft;
+              const confirmedUpload = snapshotDraft.mode === "upload" && msg.draftArtifact && [
+                session.creationBinding?.run, ...(session.creationBinding?.rounds || []).map(round => round.run)
+              ].some(run => run?.draft_id === msg.draftArtifact?.draft_id && run?.draft_revision === msg.draftArtifact?.draft_revision);
+              const messageDraft = confirmedUpload ? { ...snapshotDraft, confirmed: true } : snapshotDraft;
               const messagePreview = msg.confirmationPreview || session.creationBinding?.confirmationPreview;
-              const historicalDraft = Boolean(msg.draftData);
+              const hasDraftSnapshot = Boolean(msg.draftData);
               const draftCards = session.messages.filter(message => message.type === "task_proposal" || message.type === "task_confirmation");
               const latestCard = draftCards[draftCards.length - 1];
+              const currentDraft = session.creationBinding?.draft;
+              const staleUploadSnapshot = Boolean(messageDraft.mode === "upload" && msg.draftArtifact && (
+                confirmedUpload || latestCard?.id !== msg.id || msg.draftArtifact.draft_id !== currentDraft?.id
+                || msg.draftArtifact.draft_revision !== currentDraft?.current_revision || currentDraft?.status !== "DRAFT"
+              ));
+              const historicalDraft = hasDraftSnapshot && (messageDraft.mode !== "upload" || staleUploadSnapshot);
               const geoEditable = Boolean(onSaveRelevanceScope && !historicalDraft && latestCard?.id === msg.id
                 && !messageDraft.confirmed && session.creationBinding?.draft?.status === "DRAFT"
                 && !session.creationBinding?.run);
@@ -444,17 +519,17 @@ export function InvestigationCenterArea({
                       onStreamingComplete={() => handleStreamingComplete(msg.id)}
                       draft={messageDraft}
                       preview={messagePreview}
-                      platformOptions={session.creationBinding?.suggestion?.platform_options.map((platform) => ({
+                      platformOptions={session.creationBinding?.suggestion?.platform_options.flatMap((platform) => platform.id === "local" ? [] : [{
                         code: platform.id,
                         label: platform.name,
                         available: platform.available
-                      }))}
-                      isReadOnly={msg.proposalData.platformsConfirmed}
+                      }])}
+                      isReadOnly={msg.proposalData.platformsConfirmed || staleUploadSnapshot}
                       onUpdatePlatforms={onUpdateDraftPlatforms}
                       onOpenKeywordEditor={session.creationBinding
                         ? () => onOpenDrawer("keyword_editor")
                         : undefined}
-                      onGenerateConfig={() => onGenerateTaskConfig(msg.id)}
+                      onGenerateConfig={() => { if (!staleUploadSnapshot) onGenerateTaskConfig(msg.id); }}
                       onOpenAnalysisPlan={historicalDraft && onOpenDraftSnapshot ? () => onOpenDraftSnapshot(msg, "ruleset") : () => onOpenDrawer("ruleset")}
                       onSaveRelevanceScope={geoEditable ? onSaveRelevanceScope : undefined}
                       relevanceScopeDisabled={geoDisabled}
@@ -469,7 +544,8 @@ export function InvestigationCenterArea({
                     draft={messageDraft}
                     onUpdateKeywords={onUpdateDraftKeywords}
                     onUpdatePlatforms={onUpdateDraftPlatforms}
-                    onStartExecution={onStartAgentExecution}
+                    onStartExecution={() => { if (!staleUploadSnapshot) onStartAgentExecution(); }}
+                    isReadOnly={staleUploadSnapshot}
                     onOpenRulesetDrawer={historicalDraft && onOpenDraftSnapshot ? () => onOpenDraftSnapshot(msg, "ruleset") : () => onOpenDrawer("ruleset")}
                     onOpenConfigDrawer={historicalDraft && onOpenDraftSnapshot ? () => onOpenDraftSnapshot(msg, "task_config") : () => onOpenDrawer("task_config")}
                   />
@@ -484,7 +560,8 @@ export function InvestigationCenterArea({
                       draft={messageDraft}
                       onUpdateKeywords={onUpdateDraftKeywords}
                       onUpdatePlatforms={onUpdateDraftPlatforms}
-                      onStartExecution={onStartAgentExecution}
+                      onStartExecution={() => { if (!staleUploadSnapshot) onStartAgentExecution(); }}
+                    isReadOnly={staleUploadSnapshot}
                       onOpenRulesetDrawer={historicalDraft && onOpenDraftSnapshot ? () => onOpenDraftSnapshot(msg, "ruleset") : () => onOpenDrawer("ruleset")}
                       onOpenConfigDrawer={historicalDraft && onOpenDraftSnapshot ? () => onOpenDraftSnapshot(msg, "task_config") : () => onOpenDrawer("task_config")}
                     />
@@ -495,8 +572,9 @@ export function InvestigationCenterArea({
                   <TaskConfirmationCard
                     key={msg.id}
                     draft={messageDraft}
-                    onOpenConfig={() => onOpenDrawer("task_config")}
-                    onStartExecution={onStartAgentExecution}
+                    onOpenConfig={historicalDraft && onOpenDraftSnapshot ? () => onOpenDraftSnapshot(msg, "task_config") : () => onOpenDrawer("task_config")}
+                    onStartExecution={() => { if (!staleUploadSnapshot) onStartAgentExecution(); }}
+                    isReadOnly={staleUploadSnapshot}
                     preview={messagePreview}
                     onOpenKeywordEditor={session.creationBinding ? () => onOpenDrawer("keyword_editor") : undefined}
                     isConfirming={isConfirmingCreation}
@@ -862,7 +940,21 @@ export function InvestigationCenterArea({
 
       {/* Input Bar */}
       <div className="inv-input-bar-wrap">
+        <div className="inv-composer-content">
+        {pendingUploads.length > 0 && <div className="inv-upload-list" aria-label="待发送附件">
+          {pendingUploads.map(item => <div className={`inv-upload-item is-${item.status}`} key={item.key}>
+            <span>{item.file.name}<small>{item.error || ({ queued: "等待上传", uploading: "正在上传", ready: "上传完成", failed: "上传失败" })[item.status]}</small></span>
+            {item.status === "failed" && item.retryable && <button type="button" disabled={isSendingMessage} onClick={() => onRetryUpload?.(item.key)}>重试</button>}
+            <button type="button" aria-label={`移除 ${item.file.name}`} disabled={isSendingMessage} onClick={() => onRemoveUpload?.(item.key)}>移除</button>
+          </div>)}
+        </div>}
+        {onAddFiles && <p className="inv-upload-hint">可将图片或视频拖到聊天区域，或点击回形针选择文件。图片限 50 MiB，视频限 1 GiB；发送后保存到会话，确认任务后开始研判。未发送附件在刷新或离开页面后需重新选择。</p>}
+        {uploadsBlocked && <p className="inv-upload-hint" role="status">请等待附件上传完成；失败的附件请重试或移除。</p>}
         <div className="inv-input-box-container">
+          {onAddFiles && <>
+            <input ref={fileInput} type="file" hidden multiple disabled={attachmentsDisabled} accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,image/jpeg,image/png,image/webp,video/mp4,video/quicktime" aria-label="选择图片或视频" onChange={event => { if (!attachmentsDisabled) onAddFiles(Array.from(event.target.files || [])); event.target.value = ""; }} />
+            <button type="button" className="inv-attach-btn" title="添加图片或视频" disabled={attachmentsDisabled} onClick={() => fileInput.current?.click()}><Paperclip size={18} /></button>
+          </>}
           <textarea
             ref={inputRef}
             rows={1}
@@ -879,13 +971,14 @@ export function InvestigationCenterArea({
             type="button"
             className="inv-send-btn"
             onClick={handleSend}
-            disabled={!inputText.trim() || Boolean(sendBlockedReason) || isSendingMessage || isSavingRelevanceScope || session.status === "读取异常"}
+            disabled={(!inputText.trim() && !pendingUploads.length) || uploadsBlocked || Boolean(sendBlockedReason) || isSendingMessage || isSavingRelevanceScope || session.status === "读取异常"}
             title="发送消息"
           >
             <Send size={15} />
           </button>
         </div>
         {sendBlockedReason && <p role="status">{sendBlockedReason}</p>}
+        </div>
       </div>
     </main>
   );

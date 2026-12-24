@@ -1,5 +1,5 @@
 import type { TaskDraft } from "../../types/investigation";
-import type { ConfirmationPreview, RelevanceScope, RelevanceScopeState } from "../../types/investigationCreation";
+import type { ConfirmationPreview, RelevanceScope, RelevanceScopeState, UploadManifest } from "../../types/investigationCreation";
 import { MENTION_STRATEGY, mentionPolicyDescription } from './geographicPresentation';
 
 const platformLabels = {
@@ -8,7 +8,8 @@ const platformLabels = {
   ks: "快手",
   wb: "微博",
   xy: "闲鱼",
-  multi: "多平台"
+  multi: "多平台",
+  local: "上传文件"
 } as const;
 
 export function buildRelevanceScopeView(source?: {
@@ -46,21 +47,35 @@ export function buildRelevanceScopeView(source?: {
   };
 }
 
+export function buildUploadManifestView(manifest?: UploadManifest) {
+  return {
+    count: manifest?.assets.length ?? 0,
+    files: (manifest?.assets || []).map(asset => ({
+      id: asset.id,
+      filename: asset.filename,
+      mediaType: asset.media_type === "video" ? "视频" : "图片"
+    }))
+  };
+}
+
 export function buildConfirmationCardView(
   draft: TaskDraft,
   preview?: ConfirmationPreview
 ) {
+  const mode = preview?.mode || draft.mode || "search";
+  const upload = mode === "upload" ? buildUploadManifestView(preview?.upload_manifest || draft.uploadManifest) : null;
   const rulesManagementUrl = preview?.blockers.find(
     (blocker) => blocker.code === "NO_PUBLISHED_RULESET"
   )?.management_url;
   return {
-    mode: preview?.mode || draft.mode || "search",
-    relevanceScope: buildRelevanceScopeView(preview),
+    mode,
+    upload,
+    relevanceScope: mode === "upload" ? null : buildRelevanceScopeView(preview),
     title: preview?.title || draft.taskName,
     platform: preview
       ? platformLabels[preview.platform]
       : draft.platforms.map((platform) => platformLabels[platform]).join("、"),
-    objective: preview?.objective || "",
+    objective: preview?.objective || draft.subject,
     termsOrCreator: (preview?.mode || draft.mode) === "detail"
       ? preview?.post_url || draft.postUrl || "目标作品未加载"
       : preview?.mode === "creator"

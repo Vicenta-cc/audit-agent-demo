@@ -119,9 +119,9 @@ export type ReportAccountSort =
   | "latest_activity";
 
 export interface ReportAccountPresentationGroup {
-  status: "available" | "unavailable";
+  status: "available" | "unavailable" | "not_applicable";
   entries: ReportAccountEntry[];
-  total_count: number;
+  total_count: number | null;
   action_label: string;
   drawer_title: string;
   basis_label?: string;
@@ -138,6 +138,9 @@ export interface ReportPostPresentation {
   risk_level: string;
   pending_manual_review?: boolean;
   audit_gap_stages?: string[];
+  audit_completion_status?: "partial";
+  manual_review_required?: boolean;
+  audit_gap_details?: { stage: string; reason: string; comment_id?: string; resource_id?: string }[];
   audit_summary: string;
   published_at?: string;
   source_url?: string;
@@ -207,6 +210,8 @@ export interface ReportPresentationProjection {
     scope: ReportScopeProjection;
   };
   statistics: {
+    accounts_applicability?: "not_applicable";
+    comments_applicability?: "not_applicable";
     geographic_coverage?: GeographicCoverage[];
     selection_basis?: GeographicSelectionBasis[];
     canonical_posts: number;
@@ -241,7 +246,7 @@ export interface ReportPresentationProjection {
     };
   };
   accounts: {
-    status: "available" | "unavailable";
+    status: "available" | "unavailable" | "not_applicable";
     coverage?: {
       target_account_count: number;
       post_author_account_count: number;
@@ -259,7 +264,7 @@ export interface ReportPresentationProjection {
     risk_commenters?: ReportAccountPresentationGroup;
     index?: {
       available: boolean;
-      total_count: number;
+      total_count: number | null;
       default_page_size: number;
       maximum_page_size: number;
     };

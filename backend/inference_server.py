@@ -107,6 +107,8 @@ def require_key(x_inference_key: str | None = Header(default=None)) -> None:
 def health():
     return {
         "ok": True,
+        "capabilities": ["comment_media_single_attempt_v1"],
+        "vision_provider_base_url": get_qwen_client().base_url,
         "asr_engine": settings.asr_engine,
         "asr_language": settings.asr_language,
         "asr_device": settings.asr_device,
@@ -180,9 +182,15 @@ async def analyze_image(
     image_quality: int | None = Form(default=None),
     max_tokens: int | None = Form(default=None),
     enable_thinking: bool | None = Form(default=None),
+    max_attempts: int = Form(default=2),
+    request_timeout: float | None = Form(default=None),
     x_inference_key: str | None = Header(default=None),
 ):
     require_key(x_inference_key)
+    if max_attempts not in (1, 2):
+        raise HTTPException(status_code=422, detail="invalid max_attempts")
+    if max_attempts == 1 and not get_qwen_client().enabled:
+        raise HTTPException(status_code=503, detail="authoritative provider unavailable")
     suffix = Path(image.filename or "image.jpg").suffix or ".jpg"
     with tempfile.TemporaryDirectory() as tmp:
         image_path = Path(tmp) / f"input{suffix}"
@@ -197,8 +205,20 @@ async def analyze_image(
                 image_quality=image_quality,
                 max_tokens=max_tokens,
                 enable_thinking=enable_thinking,
+                **({"max_attempts": 1, "request_timeout": request_timeout} if max_attempts == 1 else {}),
             )
         except Exception as exc:
+            if max_attempts == 1:
+                from backend.audit_agent.qwen_client import is_content_blocked
+                if is_content_blocked(exc):
+                    raise HTTPException(status_code=400, detail="data_inspection_failed") from exc
+                cause, seen = exc, set()
+                while cause is not None and id(cause) not in seen:
+                    seen.add(id(cause))
+                    reply = getattr(cause, "response", None)
+                    if reply is not None and reply.status_code in (401, 403):
+                        raise HTTPException(status_code=reply.status_code, detail="provider authorization failed") from exc
+                    cause = cause.__cause__ or cause.__context__
             logger.exception("remote VLM failed")
             raise HTTPException(status_code=500, detail=f"remote VLM failed: {exc}") from exc
 

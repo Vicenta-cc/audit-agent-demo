@@ -21,6 +21,10 @@ from .asr_chunks import transcribe_in_chunks
 from .config import settings
 
 
+_SEND_TIMEOUT_SECONDS = 90
+_FINAL_RESULT_TIMEOUT_SECONDS = 45
+
+
 class XfyunAPIError(RuntimeError):
     """A terminal response from XFYUN rather than a transport failure."""
 
@@ -107,7 +111,9 @@ class XfyunASRClient:
             async def receive() -> None:
                 nonlocal sid
                 while True:
-                    raw = await asyncio.wait_for(socket.recv(), timeout=30)
+                    # A valid stream may produce no intermediate results while
+                    # audio is being sent. The caller bounds each phase instead.
+                    raw = await socket.recv()
                     message = json.loads(raw)
                     header = message.get("header") or {}
                     sid = str(header.get("sid") or sid)
@@ -128,8 +134,7 @@ class XfyunASRClient:
                     if int(header.get("status", 0)) == 2:
                         return
 
-            receiver = asyncio.create_task(receive())
-            try:
+            async def send() -> None:
                 frame_size = 1280
                 frames = [
                     pcm[position : position + frame_size]
@@ -140,6 +145,7 @@ class XfyunASRClient:
                 for sequence, frame in enumerate(frames, start=1):
                     if receiver.done():
                         await receiver
+                        return
                     status = (
                         0
                         if sequence == 1
@@ -153,11 +159,31 @@ class XfyunASRClient:
                     )
                     if status != 2:
                         await asyncio.sleep(0.04)
-                await asyncio.wait_for(receiver, timeout=45)
+
+            receiver = asyncio.create_task(receive())
+            sender = asyncio.create_task(send())
+            try:
+                done, _ = await asyncio.wait(
+                    {sender, receiver}, timeout=_SEND_TIMEOUT_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if receiver in done:
+                    # A terminal response or provider error ends sending too,
+                    # including when the sender is blocked in socket.send().
+                    await receiver
+                elif sender in done:
+                    await sender
+                    try:
+                        await asyncio.wait_for(receiver, timeout=_FINAL_RESULT_TIMEOUT_SECONDS)
+                    except TimeoutError as exc:
+                        raise TimeoutError("XFYUN ASR final result timed out after audio send") from exc
+                else:
+                    raise TimeoutError("XFYUN ASR audio send timed out")
             finally:
-                if not receiver.done():
-                    receiver.cancel()
-                    await asyncio.gather(receiver, return_exceptions=True)
+                for task in (sender, receiver):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(sender, receiver, return_exceptions=True)
         return payloads, sid
 
     def _signed_url(self) -> str:

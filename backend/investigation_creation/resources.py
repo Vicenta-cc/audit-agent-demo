@@ -342,6 +342,8 @@ class InvestigationResourceService:
             for value in _CREATION_PLATFORM_ORDER
             if query.platform is None or value == query.platform.value
         ]
+        if query.mode == "upload":
+            platforms = [PlatformOption(id=Platform.LOCAL, name="本地上传", available=True)]
         return InvestigationOptions(
             platforms=platforms,
             ruleset_revisions=[item for _, item in ruleset_page],
@@ -381,12 +383,12 @@ class InvestigationResourceService:
         mode = effective_configuration.investigation.mode
         if resolution is not None:
             blockers.extend(resolution.editable_blockers)
-        available_accounts = self._available_crawler_accounts(
+        available_accounts = (self._available_crawler_accounts(
             effective_configuration.platform.value,
             principal=principal,
             connection=resource_connection,
-        )
-        if not available_accounts:
+        ) if mode != "upload" else [])
+        if mode != "upload" and not available_accounts:
             blockers.append(
                 self._blocker(
                     "collection_service_unavailable",
@@ -455,8 +457,11 @@ class InvestigationResourceService:
         if mode == "detail":
             parameters = parameters.model_copy(update={"max_notes": 1, "max_total_notes": 1, "analyze_limit": 1})
         from .scope_intent import scope_blockers, project_state
-        blockers.extend(InvestigationBlocker(**item) for item in scope_blockers(effective_configuration, capability=getattr(self, 'geographic_capability', None)))
-        planned_content_count = planned_contents(parameters, mode, resolved_terms)
+        if mode != "upload":
+            blockers.extend(InvestigationBlocker(**item) for item in scope_blockers(effective_configuration, capability=getattr(self, 'geographic_capability', None)))
+        upload_manifest = effective_configuration.investigation.upload_manifest if mode == "upload" else None
+        planned_content_count = (len(upload_manifest.assets) if upload_manifest is not None
+                                 else planned_contents(parameters, mode, resolved_terms))
         blockers = self._dedupe_blockers(blockers)
         from backend.audit_agent.geographic_mentions import VERSION
         has_geography = effective_configuration.relevance_scope is not None
@@ -465,10 +470,11 @@ class InvestigationResourceService:
             geographic_max_rounds=settings.geographic_max_rounds if has_geography else None,
             relevance_scope=effective_configuration.relevance_scope,
             relevance_scope_state=project_state(effective_configuration.relevance_scope_state),
-            max_post_limit=settings.investigation_max_posts,
+            max_post_limit=None if mode == "upload" else settings.investigation_max_posts,
+            upload_manifest=upload_manifest,
             task_settings_revision=settings_revision,
             requested_parameters=effective_configuration.task_parameters,
-            effective_parameters=parameters,
+            effective_parameters=None if mode == "upload" else parameters,
             estimated_max_contents=planned_content_count,
             draft_id=draft.id,
             draft_revision=draft.current_revision,
@@ -486,8 +492,8 @@ class InvestigationResourceService:
             max_posts_per_keyword=(
                 parameters.max_notes if mode == "search" else planned_content_count
             ),
-            max_comments_per_post=parameters.max_comments,
-            get_sub_comment=parameters.get_sub_comment,
+            max_comments_per_post=0 if mode == "upload" else parameters.max_comments,
+            get_sub_comment=False if mode == "upload" else parameters.get_sub_comment,
             ruleset_revision=(
                 resolution.ruleset_revision if resolution is not None else None
             ),
@@ -534,7 +540,7 @@ class InvestigationResourceService:
             configuration.model_dump(mode="json")
         )
         platform = configuration.platform.value
-        if platform not in SUPPORTED_PLATFORMS:
+        if configuration.investigation.mode != "upload" and platform not in SUPPORTED_PLATFORMS:
             raise ConfigurationValidationError(
                 "The selected platform is not supported for new Draft revisions.",
                 code="PLATFORM_MISMATCH",
@@ -663,7 +669,7 @@ class InvestigationResourceService:
                         "platform": platform,
                     },
                 )
-        else:
+        elif configuration.investigation.mode == "search":
             plan = configuration.investigation.recall_plan
             if plan.strategy == "existing_lexicon":
                 try:
@@ -806,12 +812,13 @@ class InvestigationResourceService:
                 },
             )
         configuration = resolution.normalized_configuration
-        available_accounts = self._available_crawler_accounts(
+        mode = configuration.investigation.mode
+        available_accounts = (self._available_crawler_accounts(
             configuration.platform.value,
             principal=principal,
             connection=resource_connection,
-        )
-        if not available_accounts:
+        ) if mode != "upload" else [])
+        if mode != "upload" and not available_accounts:
             raise ConfigurationValidationError(
                 self._collection_unavailable_message(configuration.platform.value),
                 code="collection_service_unavailable",
@@ -824,10 +831,23 @@ class InvestigationResourceService:
                 account["id"] != parameters.crawler_account_id,
             )
         )
-        selected_account = available_accounts[0]
-        mode = configuration.investigation.mode
+        selected_account = available_accounts[0] if available_accounts else None
         collection: dict[str, Any]
-        if mode == "search":
+        if mode == "upload":
+            manifest = configuration.investigation.upload_manifest
+            planned_content_count = len(manifest.assets)
+            collection = {
+                "crawl_mode": "upload",
+                "upload_manifest": manifest.model_dump(mode="json"),
+                "keyword_source": "keyword",
+                "keywords": [],
+                "max_notes": planned_content_count,
+                "max_total_notes": planned_content_count,
+                "crawler_account_id": None,
+                "run_crawler": False,
+                "source_output_id": None,
+            }
+        elif mode == "search":
             collection_keywords = self.execution_search_terms(
                 configuration, resource_connection=resource_connection
             )
@@ -860,6 +880,9 @@ class InvestigationResourceService:
             "search_sort", "start_page", "max_comments", "max_concurrency", "get_sub_comment",
             "max_items_per_minute", "collect_comments", "collect_media",
         )})
+        if mode == "upload":
+            collection.update(collect_comments=False, max_comments=0,
+                              get_sub_comment=False, collect_media=True)
         collection["display_name"] = draft.title
         execution_input = {
             "platform": configuration.platform.value,
@@ -899,6 +922,10 @@ class InvestigationResourceService:
                 "max_notes": collection["max_notes"],
                 "max_total_notes": planned_content_count,
                 "analyze_limit": planned_content_count,
+            }
+        )
+        if selected_account is not None:
+            resolved.update({
                 "crawler_account_id": selected_account["id"],
                 "crawler_account_display_name": selected_account["display_name"],
                 "crawler_account_confirmed_state": CrawlerAccountConfirmedState(
@@ -911,14 +938,13 @@ class InvestigationResourceService:
                         selected_account.get("last_validated_at") or ""
                     ),
                 ).model_dump(mode="json"),
-            }
-        )
+            })
 
         if configuration.task_parameters is not None:
             resolved.update(
                 auto_analyze=True,
-                collect_comments=parameters.collect_comments,
-                collect_media=parameters.collect_media,
+                collect_comments=collection["collect_comments"],
+                collect_media=collection["collect_media"],
             )
         recall_snapshot: ConfirmedRecallPlanSnapshot | None = None
         if mode == "search":

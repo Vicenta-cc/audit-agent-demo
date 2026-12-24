@@ -13,10 +13,12 @@ import {
 } from "lucide-react";
 import { PlatformIcon } from "../../components/common/PlatformIcon";
 import type { TaskDraft, PlatformCode } from "../../types/investigation";
+import { buildUploadManifestView } from "./confirmationView";
 import { platformOptionsList } from "../../mocks/investigationMocks";
 
 interface TaskConfigCardProps {
   draft: TaskDraft;
+  isReadOnly?: boolean;
   onUpdateKeywords: (keywords: string[]) => void;
   onUpdatePlatforms: (platforms: PlatformCode[]) => void;
   onStartExecution: () => void;
@@ -27,6 +29,7 @@ interface TaskConfigCardProps {
 
 export function TaskConfigCard({
   draft,
+  isReadOnly = false,
   onUpdateKeywords,
   onUpdatePlatforms,
   onStartExecution,
@@ -62,6 +65,7 @@ export function TaskConfigCard({
     }
   };
 
+  const upload = draft.mode === "upload" ? buildUploadManifestView(draft.uploadManifest) : null;
   const singlePost = draft.mode === "detail";
   const postTarget = draft.postUrl && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(draft.postUrl)
     ? <a href={draft.postUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{draft.postUrl}</a>
@@ -82,9 +86,9 @@ export function TaskConfigCard({
             <span className="task-summary-badge">任务配置已确认</span>
           </div>
           <div className="task-summary-detail-row">
-            <span>{platformNames || "全平台"}</span>
+            <span>{upload ? "上传文件" : platformNames || "全平台"}</span>
             <span className="dot-sep">·</span>
-            <span>{singlePost ? "指定作品 1 条" : `${draft.keywords.length} 个召回词`}</span>
+            <span>{upload ? `${upload.count} 个文件` : singlePost ? "指定作品 1 条" : `${draft.keywords.length} 个召回词`}</span>
             <span className="dot-sep">·</span>
             <span>{draft.matchedRuleSet}</span>
           </div>
@@ -124,13 +128,16 @@ export function TaskConfigCard({
         </div>
 
         {/* Recall Words */}
-        <div className="task-confirm-row">
+        {upload ? <div className="task-confirm-row">
+          <span className="task-confirm-label">上传文件（{upload.count} 个）</span>
+          <ol>{upload.files.map(file => <li key={file.id}>{file.filename} · {file.mediaType}</li>)}</ol>
+        </div> : <div className="task-confirm-row">
           <span className="task-confirm-label">{singlePost ? "目标作品 URL" : "临时召回词"}</span>
           <div className="task-confirm-tags">
             {singlePost ? <span style={{ overflowWrap: "anywhere" }}>{postTarget}</span> : draft.keywords.map((word) => (
               <span key={word} className="inv-recall-tag">
                 <span>{word}</span>
-                {!singlePost && !isCreated && isEditing ? (
+                {!singlePost && !isCreated && !isReadOnly && isEditing ? (
                   <button
                     type="button"
                     className="inv-recall-del"
@@ -142,7 +149,7 @@ export function TaskConfigCard({
                 ) : null}
               </span>
             ))}
-            {!singlePost && !isCreated && isEditing ? (
+            {!singlePost && !isCreated && !isReadOnly && isEditing ? (
               isAddingKeyword ? (
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
                   <input
@@ -181,10 +188,10 @@ export function TaskConfigCard({
               )
             ) : null}
           </div>
-        </div>
+        </div>}
 
         {/* Platforms */}
-        <div className="task-confirm-row">
+        {!upload ? <div className="task-confirm-row">
           <span className="task-confirm-label">采集平台</span>
           <div className="task-confirm-platforms">
             {platformOptionsList.map((p) => {
@@ -196,7 +203,7 @@ export function TaskConfigCard({
                   type="button"
                   className={`inv-platform-chip ${selected ? "is-selected" : ""}`}
                   onClick={() => isEditing && !isCreated && handleTogglePlatform(p.code)}
-                  disabled={!isEditing || isCreated}
+                  disabled={isReadOnly || !isEditing || isCreated}
                   style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
                 >
                   <PlatformIcon platform={p.code} size={15} />
@@ -206,7 +213,7 @@ export function TaskConfigCard({
               );
             })}
           </div>
-        </div>
+        </div> : null}
 
         {/* Rule Set Row */}
         <div className="task-confirm-ruleset-line">
@@ -228,7 +235,7 @@ export function TaskConfigCard({
 
         {/* Bottom Actions */}
         <div className="task-confirm-actions">
-          {!isCreated ? (
+          {!isCreated && !isReadOnly ? (
             <>
               <button
                 type="button"

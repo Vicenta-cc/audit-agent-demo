@@ -41,6 +41,73 @@ _COMMENT_REQUIRED_FIELDS = {
 }
 
 
+UPLOAD_NOT_APPLICABLE = "上传文件不包含平台账号或评论，账号与评论信息不适用。"
+
+
+def is_uploaded_snapshot(snapshot: ImmutableReportSnapshot) -> bool:
+    """Trust only frozen upload identities whose Posts match their manifest."""
+    identity = snapshot.statistics.get("source_task_identity") or {}
+    if identity.get("media_source") != "upload":
+        return False
+    from backend.investigation_creation.contracts import UploadManifest
+    from pydantic import ValidationError
+
+    try:
+        manifest = UploadManifest.model_validate(identity.get("upload_manifest"))
+    except ValidationError as exc:
+        raise ReportValidationError("validate_upload_snapshot", ["invalid frozen upload manifest"]) from exc
+    assets = [asset.model_dump(mode="json") for asset in manifest.assets]
+    orders = []
+    for post in snapshot.posts:
+        payload = post.payload
+        order = payload.get("upload_order")
+        raw = payload.get("raw_content_payload") or {}
+        author = raw.get("author") if isinstance(raw, dict) else None
+        if (
+            not isinstance(raw, dict)
+            or (author is not None and (not isinstance(author, dict) or any(author.values())))
+            or type(order) is not int or not 0 <= order < len(assets)
+            or payload.get("upload_attachment") != assets[order]
+            or payload.get("platform") != "local"
+            or payload.get("author")
+            or payload.get("comments") or raw.get("comments")
+        ):
+            raise ReportValidationError("validate_upload_snapshot", ["frozen upload Post does not match its source identity"])
+        orders.append(order)
+    if orders != sorted(set(orders)):
+        raise ReportValidationError("validate_upload_snapshot", ["frozen upload order is duplicated or inconsistent"])
+    return True
+
+
+def uploaded_account_projection(snapshot: ImmutableReportSnapshot) -> dict[str, Any]:
+    if not is_uploaded_snapshot(snapshot):
+        raise ReportValidationError("build_report_account_overview", ["upload source identity is required"])
+    statistics = {
+        "target_account_count": 0,
+        "post_author_account_count": 0,
+        "comment_author_account_count": 0,
+        "distinct_account_count": 0,
+        "default_active_comment_account_count": 0,
+        "full_account_index_available": False,
+        "accounts_applicability": "not_applicable",
+        "comments_applicability": "not_applicable",
+    }
+    identity = {
+        "schema_version": REPORT_ACCOUNT_OVERVIEW_SCHEMA_VERSION,
+        "report_snapshot_hash": snapshot.snapshot_hash,
+        "account_corpus_schema_version": "uploaded-materials/v1",
+        "account_corpus_revision": snapshot.snapshot_hash,
+        "account_fixture_sha256": snapshot.snapshot_hash,
+        "account_task_snapshot_ref": snapshot.snapshot_hash,
+        "account_task_source_hash": stable_hash(snapshot.statistics["source_task_identity"]),
+        "occurrence_set_hash": stable_hash([]),
+        "default_active_comment_limit": DEFAULT_ACTIVE_COMMENT_ACCOUNT_LIMIT,
+        "statistics": statistics,
+        "entries": [],
+    }
+    return {**identity, "projection_hash": stable_hash(identity)}
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -161,7 +228,7 @@ def public_account_overview_projection(
             for item in active_comments
         ],
         "full_account_index": {
-            "available": True,
+            "available": projection["statistics"]["full_account_index_available"],
             "total_count": len(entries),
             "comment_author_count": projection["statistics"][
                 "comment_author_account_count"
@@ -176,7 +243,7 @@ def public_account_overview_projection(
             ),
             "cursor_semantics": "last_displayed_entry_ref",
         },
-        "scope_boundary": (
+        "scope_boundary": UPLOAD_NOT_APPLICABLE if projection["statistics"].get("accounts_applicability") == "not_applicable" else (
             "报告账号统计仅覆盖当前调查；进入 Account Overview 后，"
             "默认查询当前用户已授权的全部调查数据。"
         ),
@@ -545,7 +612,8 @@ class ReportAccountOverviewProjector:
                         "build_report_account_overview",
                         ["a frozen Comment lacks required review fields"],
                     )
-                if str(comment["audit_status"] or "") != "completed":
+                from backend.domain.comment_audit import confirmed_comment_findings
+                if str(comment["audit_status"] or "") != "completed" and not confirmed_comment_findings(comment):
                     continue
                 if (
                     allow_unresolved_comment_accounts

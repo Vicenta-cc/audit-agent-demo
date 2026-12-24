@@ -2628,7 +2628,7 @@ class PipelineContractAndGoldenTests(unittest.TestCase):
         pipeline.audio = FakeAudio()
         pipeline.frames = FakeFrames()
         pipeline.qwen = FakeFrameProvider()
-        pipeline._scan_timeline_ocr_batch = lambda *_args: {}
+        pipeline._scan_timeline_ocr_batch = lambda *_args, **_kwargs: {}
         pipeline._translate_transcript_if_needed = lambda transcript, *_args, **_kwargs: transcript
 
         with (

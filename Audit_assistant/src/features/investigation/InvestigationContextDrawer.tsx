@@ -6,7 +6,7 @@ import type {
   InvestigationDraftSuggestion,
   PublicInvestigationDraft
 } from "../../types/investigationCreation";
-import { buildRelevanceScopeView } from "./confirmationView";
+import { buildRelevanceScopeView, buildUploadManifestView } from "./confirmationView";
 import { MENTION_STRATEGY } from "./geographicPresentation";
 import { InvestigationKeywordEditor } from "./InvestigationKeywordEditor";
 import { DraftResourceSave } from "./DraftResourceSave";
@@ -93,7 +93,11 @@ export function InvestigationContextDrawer({
   const unconfirmedDraft = creationDraft?.status === "DRAFT"
     && creationDraft.confirmed_revision == null && !draft?.confirmed
     && !draft?.historicalConfiguration?.length && !geographicRunId;
-  const relevanceScope = buildRelevanceScopeView(confirmationPreview || (unconfirmedDraft
+  const isUpload = (draft?.mode || confirmationPreview?.mode || draftSuggestion?.mode) === "upload";
+  const upload = isUpload ? buildUploadManifestView(draft?.uploadManifest || confirmationPreview?.upload_manifest || (
+    creationDraft?.configuration.investigation.mode === "upload" ? creationDraft.configuration.investigation.upload_manifest : undefined
+  )) : null;
+  const relevanceScope = isUpload ? null : buildRelevanceScopeView(confirmationPreview || (unconfirmedDraft
     ? { ...creationDraft.configuration, geographic_strategy: MENTION_STRATEGY }
     : undefined));
   if (!confirmationPreview && relevanceScope) {
@@ -155,17 +159,21 @@ export function InvestigationContextDrawer({
             <div style={{ background: "#f8fafc", padding: "14px", borderRadius: "8px", border: "1px solid #e2e8f0" }}>
               <div style={{ fontSize: "11px", color: "#64748b" }}>任务名称</div>
               <div style={{ fontSize: "15px", fontWeight: "800", color: "#0f172a" }}>{draft.taskName}</div>
-              <div style={{ fontSize: "12px", color: "#334155", marginTop: "4px" }}>采集主题：{draft.subject}</div>
+              <div style={{ fontSize: "12px", color: "#334155", marginTop: "4px" }}>{isUpload ? "调查目标" : "采集主题"}：{draft.subject}</div>
               <div style={{ fontSize: "12px", color: "#334155" }}>任务类型：{draft.taskType}</div>
             </div>
 
-            <div>
+            {upload ? <section aria-label="上传文件清单">
+              <strong>上传文件（{upload.count} 个）</strong>
+              <ol>{upload.files.map(file => <li key={file.id}>{file.filename} · {file.mediaType}</li>)}</ol>
+              <p>全部文件逐一审核；账号、评论和地域筛选不适用。</p>
+            </section> : <div>
               <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>{(confirmationPreview?.mode || draft.mode) === "detail" ? "目标作品 URL" : draft.historicalConfiguration?.length ? "实际返回内容的来源词" : "本次搜索词"}</div>
               <div style={{ color: "#334155", fontSize: "13px", lineHeight: "1.65", overflowWrap: "anywhere" }}>{(confirmationPreview?.mode || draft.mode) === "detail" ? confirmationPreview?.post_url || draft.postUrl || "目标作品未加载" : draft.keywords.join("、")}</div>
               {confirmationPreview?.search_terms_notice ? (
                 <p style={{ fontSize: "12px", lineHeight: "1.7", color: "#64748b", marginTop: "6px" }}>{confirmationPreview.search_terms_notice}</p>
               ) : null}
-            </div>
+            </div>}
 
             {relevanceScope ? <section aria-label="调查地域配置" style={{ fontSize: "13px", lineHeight: "1.75", color: "#334155" }}>
               <div><strong>{relevanceScope.pending ? "最新地域要求（待澄清）" : "调查地域"}：</strong>{relevanceScope.target}</div>
@@ -193,12 +201,12 @@ export function InvestigationContextDrawer({
               <div style={{ color: "#64748b", fontSize: "12px", lineHeight: "1.55", marginTop: "4px" }}>{draft.ruleSetDescription}</div>
             </div>
 
-            <div style={{ paddingTop: "12px", borderTop: "1px solid #e2e8f0" }}>
+            {!isUpload ? <div style={{ paddingTop: "12px", borderTop: "1px solid #e2e8f0" }}>
               <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "4px" }}>采集范围</div>
               <div style={{ color: "#64748b", fontSize: "12px", lineHeight: "1.55" }}>
                 {draft.scopeDescription || "采集范围使用系统默认值，可在此调整时间范围与采集数量。"}
               </div>
-            </div>
+            </div> : null}
           </div>
         ) : null}
 
@@ -393,7 +401,7 @@ export function InvestigationContextDrawer({
               </div>
             </div>
 
-            {draftSuggestionPlan.mode !== "detail" ? <div>
+            {draftSuggestionPlan.mode !== "detail" && draftSuggestionPlan.mode !== "upload" ? <div>
               <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>推荐黑话库 ({draftSuggestionPlan.recallLexicons.length} 个)</div>
               {draftSuggestionPlan.recallLexicons.map((lexicon) => (
                 <div key={lexicon.id} style={{ background: "#f8fafc", border: "1px solid #e2e8f0", padding: "8px 10px", borderRadius: "6px", marginBottom: "6px", fontSize: "12px" }}>
@@ -403,12 +411,12 @@ export function InvestigationContextDrawer({
               ))}
             </div> : null}
 
-            <div>
+            {draftSuggestionPlan.mode !== "upload" ? <div>
               <div style={{ fontSize: "12.5px", fontWeight: "750", marginBottom: "6px" }}>{draftSuggestionPlan.mode === "detail" ? "目标作品 URL" : "本次临时搜索词"}</div>
               <div style={{ color: "#334155", fontSize: "13px", lineHeight: "1.65", overflowWrap: "anywhere" }}>
                 {draftSuggestionPlan.mode === "detail" ? draftSuggestionPlan.postUrl : draftSuggestionPlan.searchTerms.join("、")}
               </div>
-            </div>
+            </div> : null}
           </div>
         ) : null}
 

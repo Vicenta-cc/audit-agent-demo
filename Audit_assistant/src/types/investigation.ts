@@ -63,7 +63,8 @@ export interface AgentPacket {
 }
 
 export interface TaskDraft {
-  mode?: "search" | "creator" | "detail";
+  mode?: "search" | "creator" | "detail" | "upload";
+  uploadManifest?: import("./investigationCreation").UploadManifest;
   postUrl?: string;
   taskName: string;
   taskType: string;
@@ -158,6 +159,7 @@ export interface ReportSupportTarget {
 }
 
 export interface ChatMessage {
+  attachments?: import("./investigationCreation").UploadedAttachment[];
   occurredAt?: string;
   draftData?: TaskDraft;
   draftArtifact?: import("./investigationCreation").InvestigationDraftArtifact;

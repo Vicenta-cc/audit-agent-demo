@@ -173,3 +173,12 @@ def test_successful_read_then_persistent_commit_lock_retains_original_evidence(l
     with pytest.raises(RecoveryDeferred):
         s.runner.read('term', 'search', {}, producer(s, [SUCCESS]))
     assert len(s.calls) == 1
+
+
+def test_background_wait_scope_does_not_veto_prepared_read(local):
+    s = local
+    with s.runner.local_wait.scope('background_claim_check'):
+        result = s.runner.read('term', 'search', {}, producer(s, [SUCCESS]))
+    assert result.contents == [{'id': 'one'}]
+    assert len(s.issued) == 1 and len(s.calls) == 1
+    assert s.runner.local_wait.used_ms >= 0

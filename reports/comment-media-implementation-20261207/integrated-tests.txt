@@ -1,0 +1,1452 @@
+....................F................................................... [ 18%]
+.........................................F........F..................... [ 36%]
+........................................................................ [ 55%]
+...................................FFFFF..FFF........................... [ 73%]
+.....s....................................................F.......FF.F.. [ 91%]
+................................                                         [100%]
+=================================== FAILURES ===================================
+_________ test_partial_media_survives_normal_frozen_report_and_hermes __________
+
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_partial_media_survives_no0')
+
+    def test_partial_media_survives_normal_frozen_report_and_hermes(tmp_path):
+        from hashlib import sha256
+        from report_collection_fixtures import publish
+        from hermes_m0.real_report_repository import PublishedReportRepository
+        raw = {'comment_id':'c','content':'risk','sec_uid':'commenter','nickname':'sample','create_time':1788825600}
+        comment = merge_comment_media(raw, {'audit_status':'completed','risk_level':'high','rule_id':'r1','risk_basis':'confirmed text'},
+            [{'audit_status':'failed','resource_id':'m'}], rule_ids={'r1'})
+>       published = publish(tmp_path/'report','media',[comment],[], '1', [])
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_comment_media_consumers.py:45: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/report_collection_fixtures.py:51: in publish
+    result = R31ReportRuntime(store).generate(task, source=FixtureSource(db, path / "outputs"),
+backend/reporting/runtime.py:87: in generate
+    return graph.generate(task_id)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+backend/reporting/graph.py:92: in wrapped
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/reporting/graph.py:165: in generate
+    final_state = self.app.invoke(initial, config=config)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/main.py:3913: in invoke
+    for chunk in self.stream(
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/main.py:2967: in stream
+    for _ in runner.tick(
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/_runner.py:207: in tick
+    run_with_retry(
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/_retry.py:617: in run_with_retry
+    return task.proc.invoke(task.input, config)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/_internal/_runnable.py:684: in invoke
+    input = context.run(step.invoke, input, config, **kwargs)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/_internal/_runnable.py:426: in invoke
+    ret = self.func(*args, **kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/reporting/graph.py:231: in wrapped
+    output = function(state)
+             ^^^^^^^^^^^^^^^
+backend/reporting/unified_graph.py:104: in _build_unified_account_overview
+    projection = uploaded_account_projection(snapshot) if is_uploaded_snapshot(snapshot) else ReportAccountOverviewProjector.from_snapshot(
+backend/reporting/account_overview.py:263: in from_snapshot
+    return cls(SnapshotAccountData.from_snapshot(snapshot), fixture_path=None)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+hermes_m0/pass_support.py:151: in from_snapshot
+    data = cls((repo,), completed_only=True)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <hermes_m0.pass_support.SnapshotAccountData object at 0x10e1f28d0>
+repositories = (namespace(fixture=namespace(provenance=namespace(source_task_id='task-media')), report=namespace(title='media'), temp...13b8f68c94bd0da929d874a29c2f2596ca', content_hash='ffe4aee75792b90e7359df687a37c213b8f68c94bd0da929d874a29c2f2596ca'),)
+legacy_corpus = None, completed_only = True
+
+    def __init__(self, repositories, *, legacy_corpus=None, completed_only=False):
+        repositories = tuple(repositories)
+        self._accounts, self._aliases, self._tasks = {}, defaultdict(list), {}
+        occurrences = []
+        for repo in repositories:
+            task = repo.fixture.provenance.source_task_id
+            if task in self._tasks:
+                raise ValueError("duplicate authorized task")
+            self._tasks[task] = {"task_display_name": repo.report.title}
+            if getattr(repo, "comment_audit_coverage", {}).get("applicability") == "not_applicable":
+                continue
+            if getattr(repo, "account_source", "") != "report_snapshot" and repo.template_kind not in {"all_pass", "single_risk_post", "unified_audit", "selected_existing_audits"}:
+                if (
+                    legacy_corpus is None
+                    or task not in legacy_corpus.authorized_task_ids
+                ):
+                    raise ValueError(
+                        "Authorized legacy report requires its existing account corpus"
+                    )
+                self._tasks[task] = legacy_corpus.snapshot_for_task(task)
+                for item in legacy_corpus.occurrences:
+                    if item["task_id"] != task:
+                        continue
+                    occurrences.append(item)
+                    ident = item.get("account_ref")
+                    if ident and ident not in self._accounts:
+                        self._accounts[ident] = legacy_corpus.account(ident)
+                        self._aliases[ident].extend(legacy_corpus.aliases_for(ident))
+                continue
+            for post_id, payload in repo.snapshot_payloads.items():
+                raw = payload.get("raw_content_payload") or {}
+                platform = (
+                    "douyin"
+                    if payload.get("platform") in {"dy", "douyin"}
+                    else str(payload.get("platform") or "")
+                )
+    
+                def identify(author):
+                    key = str(author.get("sec_uid") or "").strip()
+                    if not key or platform != "douyin":
+                        return None
+                    ref = account_ref(
+                        platform=platform,
+                        source_namespace="douyin.sec_uid",
+                        source_account_key=key,
+                    )
+                    self._accounts[ref] = {"account_ref": ref}
+                    self._aliases[ref].append(
+                        {"nickname": str(author.get("nickname") or "")}
+                    )
+                    return ref
+    
+                author = identify(raw.get("author") or {})
+                finding = repo.finding_for_post(post_id)
+                post = {
+                    "content_key": post_id.split(":", 1)[-1],
+                    "platform": platform,
+                    "display_title": payload.get("display_title")
+                    or payload.get("title"),
+                    "display_title_source": payload.get("display_title_source")
+                    or "source",
+                    "published_at": payload.get("published_at") or None,
+                }
+    
+                def occurrence(
+                    kind, ident, key, timestamp, status, decision, risk, comment=None
+                ):
+                    item = {
+                        "kind": kind,
+                        "account_ref": ident,
+                        "task_id": task,
+                        "post": post,
+                        "occurred_at": timestamp or None,
+                        "audit_status": status,
+                        "decision": decision,
+                        "risk_level": risk,
+                        "parent_post_author_account_ref": author,
+                        "comment": comment,
+                        "source_locator": {
+                            "task_id": task,
+                            "content_key": post["content_key"],
+                            **({"comment_id": key} if kind == "comment_author" else {}),
+                        },
+                    }
+                    item["occurrence_ref"] = (
+                        "snapshot-activity:"
+                        + hashlib.sha256(
+                            f"{task}:{post_id}:{kind}:{key}".encode()
+                        ).hexdigest()
+                    )
+                    occurrences.append(freeze(item))
+    
+                occurrence(
+                    "post_author",
+                    author,
+                    post_id,
+                    post["published_at"],
+                    "completed",
+                    finding.decision,
+                    finding.risk_level,
+                )
+                for c in repo._report_comments_by_post.get(post_id, ()):
+>                   if completed_only and c.audit_status != "completed" and not c.confirmed_findings:
+                                                                                ^^^^^^^^^^^^^^^^^^^^
+E                   AttributeError: 'types.SimpleNamespace' object has no attribute 'confirmed_findings'
+E                   During task with name 'build_unified_account_overview' and id 'a098916f-194a-fd5f-8e22-3c4c7406bcc9'
+
+hermes_m0/pass_support.py:261: AttributeError
+________ test_new_report_keeps_partial_scope_in_overview_and_conclusion ________
+
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_new_report_keeps_partial_0')
+
+    def test_new_report_keeps_partial_scope_in_overview_and_conclusion(tmp_path):
+        from test_pass_report import seed_audit
+        from backend.reporting.runtime import R31ReportRuntime
+        source, store = seed_audit(tmp_path, comments=[
+            {'comment_id': 'ok', 'audit_status': 'completed', 'risk_level': 'none'},
+            {'comment_id': 'blocked', 'audit_status': 'failed', 'audit_error': 'audit_content_blocked'}])
+>       result = R31ReportRuntime(store).generate('new-search-task', source=source,
+                                                checkpoint_path=tmp_path/'checkpoints.sqlite3')
+
+tests/test_comment_batch_provider_isolation.py:121: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/reporting/runtime.py:87: in generate
+    return graph.generate(task_id)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+backend/reporting/graph.py:92: in wrapped
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/reporting/graph.py:165: in generate
+    final_state = self.app.invoke(initial, config=config)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/main.py:3913: in invoke
+    for chunk in self.stream(
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/main.py:2967: in stream
+    for _ in runner.tick(
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/_runner.py:207: in tick
+    run_with_retry(
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/pregel/_retry.py:617: in run_with_retry
+    return task.proc.invoke(task.input, config)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/_internal/_runnable.py:684: in invoke
+    input = context.run(step.invoke, input, config, **kwargs)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/langgraph/_internal/_runnable.py:426: in invoke
+    ret = self.func(*args, **kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/reporting/graph.py:231: in wrapped
+    output = function(state)
+             ^^^^^^^^^^^^^^^
+backend/reporting/unified_graph.py:104: in _build_unified_account_overview
+    projection = uploaded_account_projection(snapshot) if is_uploaded_snapshot(snapshot) else ReportAccountOverviewProjector.from_snapshot(
+backend/reporting/account_overview.py:263: in from_snapshot
+    return cls(SnapshotAccountData.from_snapshot(snapshot), fixture_path=None)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+hermes_m0/pass_support.py:151: in from_snapshot
+    data = cls((repo,), completed_only=True)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <hermes_m0.pass_support.SnapshotAccountData object at 0x10f552b70>
+repositories = (namespace(fixture=namespace(provenance=namespace(source_task_id='new-search-task')), report=namespace(title='单条帖子审核演示...75559daff955834cb6c7ee323b3002f630', content_hash='df85500e341680b5adcd5e84bdae6275559daff955834cb6c7ee323b3002f630'),)
+legacy_corpus = None, completed_only = True
+
+    def __init__(self, repositories, *, legacy_corpus=None, completed_only=False):
+        repositories = tuple(repositories)
+        self._accounts, self._aliases, self._tasks = {}, defaultdict(list), {}
+        occurrences = []
+        for repo in repositories:
+            task = repo.fixture.provenance.source_task_id
+            if task in self._tasks:
+                raise ValueError("duplicate authorized task")
+            self._tasks[task] = {"task_display_name": repo.report.title}
+            if getattr(repo, "comment_audit_coverage", {}).get("applicability") == "not_applicable":
+                continue
+            if getattr(repo, "account_source", "") != "report_snapshot" and repo.template_kind not in {"all_pass", "single_risk_post", "unified_audit", "selected_existing_audits"}:
+                if (
+                    legacy_corpus is None
+                    or task not in legacy_corpus.authorized_task_ids
+                ):
+                    raise ValueError(
+                        "Authorized legacy report requires its existing account corpus"
+                    )
+                self._tasks[task] = legacy_corpus.snapshot_for_task(task)
+                for item in legacy_corpus.occurrences:
+                    if item["task_id"] != task:
+                        continue
+                    occurrences.append(item)
+                    ident = item.get("account_ref")
+                    if ident and ident not in self._accounts:
+                        self._accounts[ident] = legacy_corpus.account(ident)
+                        self._aliases[ident].extend(legacy_corpus.aliases_for(ident))
+                continue
+            for post_id, payload in repo.snapshot_payloads.items():
+                raw = payload.get("raw_content_payload") or {}
+                platform = (
+                    "douyin"
+                    if payload.get("platform") in {"dy", "douyin"}
+                    else str(payload.get("platform") or "")
+                )
+    
+                def identify(author):
+                    key = str(author.get("sec_uid") or "").strip()
+                    if not key or platform != "douyin":
+                        return None
+                    ref = account_ref(
+                        platform=platform,
+                        source_namespace="douyin.sec_uid",
+                        source_account_key=key,
+                    )
+                    self._accounts[ref] = {"account_ref": ref}
+                    self._aliases[ref].append(
+                        {"nickname": str(author.get("nickname") or "")}
+                    )
+                    return ref
+    
+                author = identify(raw.get("author") or {})
+                finding = repo.finding_for_post(post_id)
+                post = {
+                    "content_key": post_id.split(":", 1)[-1],
+                    "platform": platform,
+                    "display_title": payload.get("display_title")
+                    or payload.get("title"),
+                    "display_title_source": payload.get("display_title_source")
+                    or "source",
+                    "published_at": payload.get("published_at") or None,
+                }
+    
+                def occurrence(
+                    kind, ident, key, timestamp, status, decision, risk, comment=None
+                ):
+                    item = {
+                        "kind": kind,
+                        "account_ref": ident,
+                        "task_id": task,
+                        "post": post,
+                        "occurred_at": timestamp or None,
+                        "audit_status": status,
+                        "decision": decision,
+                        "risk_level": risk,
+                        "parent_post_author_account_ref": author,
+                        "comment": comment,
+                        "source_locator": {
+                            "task_id": task,
+                            "content_key": post["content_key"],
+                            **({"comment_id": key} if kind == "comment_author" else {}),
+                        },
+                    }
+                    item["occurrence_ref"] = (
+                        "snapshot-activity:"
+                        + hashlib.sha256(
+                            f"{task}:{post_id}:{kind}:{key}".encode()
+                        ).hexdigest()
+                    )
+                    occurrences.append(freeze(item))
+    
+                occurrence(
+                    "post_author",
+                    author,
+                    post_id,
+                    post["published_at"],
+                    "completed",
+                    finding.decision,
+                    finding.risk_level,
+                )
+                for c in repo._report_comments_by_post.get(post_id, ()):
+>                   if completed_only and c.audit_status != "completed" and not c.confirmed_findings:
+                                                                                ^^^^^^^^^^^^^^^^^^^^
+E                   AttributeError: 'types.SimpleNamespace' object has no attribute 'confirmed_findings'
+E                   During task with name 'build_unified_account_overview' and id '5236b605-6aad-4ef9-45d6-547bba5e3014'
+
+hermes_m0/pass_support.py:261: AttributeError
+__ OcrThinkingTests.test_qwen_image_payload_disables_thinking_when_requested ___
+
+self = <test_review_pipeline.OcrThinkingTests testMethod=test_qwen_image_payload_disables_thinking_when_requested>
+
+    def test_qwen_image_payload_disables_thinking_when_requested(self) -> None:
+        client = QwenClient.__new__(QwenClient)
+        client.api_key = "test-key"
+        client._to_image_url = lambda *args, **kwargs: "data:image/jpeg;base64,dGVzdA=="
+        payloads = []
+        client._post_chat = lambda payload: payloads.append(payload) or "{}"
+    
+        with patch.object(settings, "use_remote_vlm", False):
+>           client.analyze_image("unused.png", "OCR", enable_thinking=False)
+
+tests/test_review_pipeline.py:445: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.audit_agent.qwen_client.QwenClient object at 0x10e807170>
+image_path = 'unused.png', prompt = 'OCR', max_tokens = None, model = None
+compress_image = True, image_max_side = None, image_quality = None
+enable_thinking = False, request_timeout = None, max_attempts = 2
+
+    def analyze_image(
+        self,
+        image_path: Path | str,
+        prompt: str,
+        *,
+        max_tokens: int | None = None,
+        model: str | None = None,
+        compress_image: bool = True,
+        image_max_side: int | None = None,
+        image_quality: int | None = None,
+        enable_thinking: bool | None = False,
+        request_timeout: float | None = None,
+        max_attempts: int = 2,
+    ) -> dict:
+        if str(image_path).startswith(("http://", "https://")) and getattr(settings, "crawler_proxy_enabled", False):
+            from .crawler_route import CollectionRouteError
+            raise CollectionRouteError("SUPPLEMENT_DEFERRED")
+        if not hasattr(self, "_response_capture"):
+            self._response_capture = threading.local()
+        self._response_capture.value = None
+        if settings.use_remote_vlm:
+            if not self.remote.enabled:
+                raise RuntimeError("USE_REMOTE_VLM=true but REMOTE_INFERENCE_BASE_URL is empty")
+            path = Path(str(image_path))
+            if path.exists():
+                image_bytes = self._image_bytes(
+                    path,
+                    compress_image=compress_image,
+                    image_max_side=image_max_side,
+                    image_quality=image_quality,
+                )
+                mime_type = self._image_mime_type(path, compress_image=compress_image)
+                remote_compress_image = False
+            else:
+                self._check_execution_health()
+                image_bytes = requests.get(str(image_path), timeout=settings.request_timeout).content
+                mime_type = "image/jpeg"
+                remote_compress_image = compress_image
+            self._check_execution_health()
+            try:
+                result = self.remote.analyze_image(
+                    image_bytes,
+                    prompt,
+                    filename=path.name or "image.jpg",
+                    mime_type=mime_type,
+                    compress_image=remote_compress_image,
+                    image_max_side=image_max_side,
+                    image_quality=image_quality,
+                    max_tokens=max_tokens,
+                    model=model,
+                    enable_thinking=enable_thinking,
+                    request_timeout=request_timeout,
+                    max_attempts=max_attempts,
+                )
+                self._response_capture.value = result
+                return result
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                if response is not None:
+                    self._capture_http_response(response)
+                raise self._provider_error("vision Provider request failed", exc) from exc
+    
+        if not self.enabled:
+            return self._mock_image_result(str(image_path))
+    
+        image_url = self._to_image_url(
+            image_path,
+            compress_image=compress_image,
+            image_max_side=image_max_side,
+            image_quality=image_quality,
+        )
+        payload = {
+            "model": model or settings.qwen_vl_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": max_tokens or settings.qwen_max_tokens,
+        }
+        if enable_thinking is not None:
+            payload["enable_thinking"] = enable_thinking
+>       text = self._post_chat(payload, request_timeout=request_timeout, max_attempts=max_attempts)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       TypeError: OcrThinkingTests.test_qwen_image_payload_disables_thinking_when_requested.<locals>.<lambda>() got an unexpected keyword argument 'request_timeout'
+
+backend/audit_agent/qwen_client.py:200: TypeError
+_ test_settled_media_recovery_is_local_and_delivery_remains_idempotent[after_download] _
+
+confirmed = (<backend.investigation_creation.adapters.AuditPipelineExecutionAdapter object at 0x119a60b00>, {'geographic_plan': {'...:30daba2df6474ec9aab6938b2c891fa9'}, ...}, 'auto_analyze': True, 'collect_comments': True, 'collect_media': True, ...})
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_settled_media_recovery_is0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11878f890>
+crash_at = 'after_download'
+
+    @pytest.mark.parametrize('crash_at', ['after_download', 'before_manifest', 'after_delivery'])
+    def test_settled_media_recovery_is_local_and_delivery_remains_idempotent(
+            confirmed, tmp_path, monkeypatch, crash_at):
+        from backend.audit_agent import geographic_media, pipeline
+    
+        adapter, config = confirmed
+        events, downloads, queued, prepared_bindings = [], [], [], []
+        media_root = tmp_path / 'output'
+        job_id = config['_verified_geographic_binding']['job_id']
+        monkeypatch.setattr(pipeline, 'job_store', adapter.job_store)
+        monkeypatch.setattr(socket.socket, 'connect',
+                            lambda *_: pytest.fail('recovery attempted network'))
+    
+        class ImageCrawler(Crawler):
+            def run_detail(self, **kwargs):
+                output = super().run_detail(**kwargs)
+                output.contents[0].update(aweme_type='68',
+                    note_download_url='https://offline.invalid/source-image.jpeg')
+                return output
+    
+        lost, downloaded, recovering = [False], [False], [False]
+        def download(url, target, **kwargs):
+            assert not recovering[0], 'replay must never reacquire a route or redownload'
+            assert kwargs['required_route'] is True and kwargs['route_context'] is not None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_suffix('.partial')
+            Image.new('RGB', (8, 8), 'red').save(temporary, format='JPEG')
+            os.replace(temporary, target)  # Existing strict transport's final-file contract.
+            downloads.append((url, str(target)))
+            downloaded[0] = True
+            return SimpleNamespace(path=target)
+        monkeypatch.setattr(pipeline, 'download_url_with_error', download)
+    
+        original_link = geographic_media.os.link
+        def publish(source, destination, *args, **kwargs):
+            if (crash_at == 'before_manifest' and not lost[0]
+                    and Path(destination).parent == media_root / 'crawler/geographic/media_ready'):
+                lost[0] = True
+                raise ProcessLost('before final manifest publication')
+            return original_link(source, destination, *args, **kwargs)
+        monkeypatch.setattr(geographic_media.os, 'link', publish)
+    
+        def make_runner():
+            runner, _, _ = runtime(confirmed, tmp_path, events=events,
+                                   crawler=ImageCrawler(events))
+            runner.root = media_root / 'crawler/geographic'
+            runner.sink.raw_root = runner.root / 'delivered'
+            def route(account):
+                assert not recovering[0], 'settled receipt replay must not reacquire collection'
+                return nullcontext(object())
+            runner.route_operation = route
+            audit = pipeline.AuditPipeline.__new__(pipeline.AuditPipeline)
+            audit.job_id = job_id
+            audit.ingestion = adapter.ingestion_store
+            audit._geographic_collect_media = True
+            audit._analysis_media_scope = lambda: 'all'
+            audit._assert_geographic_lease = runner.fence
+            audit.audio = SimpleNamespace(_resolve_ffmpeg=lambda: '')
+            def prepare(item, *, binding, root, route, fence):
+                prepared_bindings.append(deepcopy(binding))
+                def check():
+                    fence()
+                    if crash_at == 'after_download' and downloaded[0] and not lost[0]:
+                        lost[0] = True
+                        raise ProcessLost('after final media download, before completion receipt')
+                return audit._prepare_geographic_delivery(item, binding=binding, root=root,
+                                                           route=route, fence=check)
+            runner.prepare_delivery = prepare
+            runner.on_delivery = lambda refs: queued.extend(refs)
+            checkpoint = runner.execution.checkpoint
+            def observe(stage, payload):
+                checkpoint(stage, payload)
+                if stage == 'after_delivery' and crash_at == stage and not lost[0]:
+                    lost[0] = True
+                    raise ProcessLost('after durable sink commit, before executor receipt')
+            runner.execution.checkpoint = observe
+            return runner, audit
+    
+        first, _ = make_runner()
+        with pytest.raises(ProcessLost):
+            first.run()
+        assert len(downloads) == 1
+        before = first.execution.snapshot()
+        assert len(before['attempts']) == 1
+        attempt = next(iter(before['attempts'].values()))
+        assert attempt['status'] == 'settled'
+        assert before['deliveries'] == {}
+        memberships, _ = adapter.ingestion_store.validated_selection_for_task(job_id)
+        assert len(memberships) == (1 if crash_at == 'after_delivery' else 0)
+        calls_before = [(kind, kwargs.get('content_id')) for kind, kwargs in events]
+    
+        recovering[0] = True
+        second, audit = make_runner()  # New in-memory objects; persistent SQLite/files only.
+        report, output = second.run()
+        assert report['handed_off'] == 1 and len(output.contents) == 1
+        assert [(kind, kwargs.get('content_id')) for kind, kwargs in events] == calls_before
+        assert len(downloads) == 1
+        after = second.execution.snapshot()
+        assert after['attempts'] == before['attempts']
+        assert after['reservations'] == before['reservations']
+        assert after['state'] == before['state']
+        assert len(after['deliveries']) == 1
+        memberships, refs = adapter.ingestion_store.validated_selection_for_task(job_id)
+        assert len(memberships) == len(refs) == 1
+        assert all(binding == prepared_bindings[0] for binding in prepared_bindings)
+        ready = audit._geographic_ready_media('dy', 'same', media_root, True)
+>       assert ready == {'images': [downloads[0][1]], 'videos': []}
+E       AssertionError: assert {'images': ['..._media': None} == {'images': ['... 'videos': []}
+E         
+E         Omitting 2 identical items, use -vv to show
+E         Left contains 1 more item:
+E         {'comment_media': None}
+E         Use -v to get more diff
+
+tests/test_geographic_media_crash_recovery.py:127: AssertionError
+_ test_settled_media_recovery_is_local_and_delivery_remains_idempotent[before_manifest] _
+
+confirmed = (<backend.investigation_creation.adapters.AuditPipelineExecutionAdapter object at 0x11d783d10>, {'geographic_plan': {'...:1d1eb9fc69124299bc89d36c02081dca'}, ...}, 'auto_analyze': True, 'collect_comments': True, 'collect_media': True, ...})
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_settled_media_recovery_is1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11837c9b0>
+crash_at = 'before_manifest'
+
+    @pytest.mark.parametrize('crash_at', ['after_download', 'before_manifest', 'after_delivery'])
+    def test_settled_media_recovery_is_local_and_delivery_remains_idempotent(
+            confirmed, tmp_path, monkeypatch, crash_at):
+        from backend.audit_agent import geographic_media, pipeline
+    
+        adapter, config = confirmed
+        events, downloads, queued, prepared_bindings = [], [], [], []
+        media_root = tmp_path / 'output'
+        job_id = config['_verified_geographic_binding']['job_id']
+        monkeypatch.setattr(pipeline, 'job_store', adapter.job_store)
+        monkeypatch.setattr(socket.socket, 'connect',
+                            lambda *_: pytest.fail('recovery attempted network'))
+    
+        class ImageCrawler(Crawler):
+            def run_detail(self, **kwargs):
+                output = super().run_detail(**kwargs)
+                output.contents[0].update(aweme_type='68',
+                    note_download_url='https://offline.invalid/source-image.jpeg')
+                return output
+    
+        lost, downloaded, recovering = [False], [False], [False]
+        def download(url, target, **kwargs):
+            assert not recovering[0], 'replay must never reacquire a route or redownload'
+            assert kwargs['required_route'] is True and kwargs['route_context'] is not None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_suffix('.partial')
+            Image.new('RGB', (8, 8), 'red').save(temporary, format='JPEG')
+            os.replace(temporary, target)  # Existing strict transport's final-file contract.
+            downloads.append((url, str(target)))
+            downloaded[0] = True
+            return SimpleNamespace(path=target)
+        monkeypatch.setattr(pipeline, 'download_url_with_error', download)
+    
+        original_link = geographic_media.os.link
+        def publish(source, destination, *args, **kwargs):
+            if (crash_at == 'before_manifest' and not lost[0]
+                    and Path(destination).parent == media_root / 'crawler/geographic/media_ready'):
+                lost[0] = True
+                raise ProcessLost('before final manifest publication')
+            return original_link(source, destination, *args, **kwargs)
+        monkeypatch.setattr(geographic_media.os, 'link', publish)
+    
+        def make_runner():
+            runner, _, _ = runtime(confirmed, tmp_path, events=events,
+                                   crawler=ImageCrawler(events))
+            runner.root = media_root / 'crawler/geographic'
+            runner.sink.raw_root = runner.root / 'delivered'
+            def route(account):
+                assert not recovering[0], 'settled receipt replay must not reacquire collection'
+                return nullcontext(object())
+            runner.route_operation = route
+            audit = pipeline.AuditPipeline.__new__(pipeline.AuditPipeline)
+            audit.job_id = job_id
+            audit.ingestion = adapter.ingestion_store
+            audit._geographic_collect_media = True
+            audit._analysis_media_scope = lambda: 'all'
+            audit._assert_geographic_lease = runner.fence
+            audit.audio = SimpleNamespace(_resolve_ffmpeg=lambda: '')
+            def prepare(item, *, binding, root, route, fence):
+                prepared_bindings.append(deepcopy(binding))
+                def check():
+                    fence()
+                    if crash_at == 'after_download' and downloaded[0] and not lost[0]:
+                        lost[0] = True
+                        raise ProcessLost('after final media download, before completion receipt')
+                return audit._prepare_geographic_delivery(item, binding=binding, root=root,
+                                                           route=route, fence=check)
+            runner.prepare_delivery = prepare
+            runner.on_delivery = lambda refs: queued.extend(refs)
+            checkpoint = runner.execution.checkpoint
+            def observe(stage, payload):
+                checkpoint(stage, payload)
+                if stage == 'after_delivery' and crash_at == stage and not lost[0]:
+                    lost[0] = True
+                    raise ProcessLost('after durable sink commit, before executor receipt')
+            runner.execution.checkpoint = observe
+            return runner, audit
+    
+        first, _ = make_runner()
+        with pytest.raises(ProcessLost):
+            first.run()
+        assert len(downloads) == 1
+        before = first.execution.snapshot()
+        assert len(before['attempts']) == 1
+        attempt = next(iter(before['attempts'].values()))
+        assert attempt['status'] == 'settled'
+        assert before['deliveries'] == {}
+        memberships, _ = adapter.ingestion_store.validated_selection_for_task(job_id)
+        assert len(memberships) == (1 if crash_at == 'after_delivery' else 0)
+        calls_before = [(kind, kwargs.get('content_id')) for kind, kwargs in events]
+    
+        recovering[0] = True
+        second, audit = make_runner()  # New in-memory objects; persistent SQLite/files only.
+        report, output = second.run()
+        assert report['handed_off'] == 1 and len(output.contents) == 1
+        assert [(kind, kwargs.get('content_id')) for kind, kwargs in events] == calls_before
+        assert len(downloads) == 1
+        after = second.execution.snapshot()
+        assert after['attempts'] == before['attempts']
+        assert after['reservations'] == before['reservations']
+        assert after['state'] == before['state']
+        assert len(after['deliveries']) == 1
+        memberships, refs = adapter.ingestion_store.validated_selection_for_task(job_id)
+        assert len(memberships) == len(refs) == 1
+        assert all(binding == prepared_bindings[0] for binding in prepared_bindings)
+        ready = audit._geographic_ready_media('dy', 'same', media_root, True)
+>       assert ready == {'images': [downloads[0][1]], 'videos': []}
+E       AssertionError: assert {'images': ['..._media': None} == {'images': ['... 'videos': []}
+E         
+E         Omitting 2 identical items, use -vv to show
+E         Left contains 1 more item:
+E         {'comment_media': None}
+E         Use -v to get more diff
+
+tests/test_geographic_media_crash_recovery.py:127: AssertionError
+_ test_settled_media_recovery_is_local_and_delivery_remains_idempotent[after_delivery] _
+
+confirmed = (<backend.investigation_creation.adapters.AuditPipelineExecutionAdapter object at 0x11d471c10>, {'geographic_plan': {'...:01389182964241aaa9634728d1374e02'}, ...}, 'auto_analyze': True, 'collect_comments': True, 'collect_media': True, ...})
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_settled_media_recovery_is2')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11fd50ad0>
+crash_at = 'after_delivery'
+
+    @pytest.mark.parametrize('crash_at', ['after_download', 'before_manifest', 'after_delivery'])
+    def test_settled_media_recovery_is_local_and_delivery_remains_idempotent(
+            confirmed, tmp_path, monkeypatch, crash_at):
+        from backend.audit_agent import geographic_media, pipeline
+    
+        adapter, config = confirmed
+        events, downloads, queued, prepared_bindings = [], [], [], []
+        media_root = tmp_path / 'output'
+        job_id = config['_verified_geographic_binding']['job_id']
+        monkeypatch.setattr(pipeline, 'job_store', adapter.job_store)
+        monkeypatch.setattr(socket.socket, 'connect',
+                            lambda *_: pytest.fail('recovery attempted network'))
+    
+        class ImageCrawler(Crawler):
+            def run_detail(self, **kwargs):
+                output = super().run_detail(**kwargs)
+                output.contents[0].update(aweme_type='68',
+                    note_download_url='https://offline.invalid/source-image.jpeg')
+                return output
+    
+        lost, downloaded, recovering = [False], [False], [False]
+        def download(url, target, **kwargs):
+            assert not recovering[0], 'replay must never reacquire a route or redownload'
+            assert kwargs['required_route'] is True and kwargs['route_context'] is not None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_suffix('.partial')
+            Image.new('RGB', (8, 8), 'red').save(temporary, format='JPEG')
+            os.replace(temporary, target)  # Existing strict transport's final-file contract.
+            downloads.append((url, str(target)))
+            downloaded[0] = True
+            return SimpleNamespace(path=target)
+        monkeypatch.setattr(pipeline, 'download_url_with_error', download)
+    
+        original_link = geographic_media.os.link
+        def publish(source, destination, *args, **kwargs):
+            if (crash_at == 'before_manifest' and not lost[0]
+                    and Path(destination).parent == media_root / 'crawler/geographic/media_ready'):
+                lost[0] = True
+                raise ProcessLost('before final manifest publication')
+            return original_link(source, destination, *args, **kwargs)
+        monkeypatch.setattr(geographic_media.os, 'link', publish)
+    
+        def make_runner():
+            runner, _, _ = runtime(confirmed, tmp_path, events=events,
+                                   crawler=ImageCrawler(events))
+            runner.root = media_root / 'crawler/geographic'
+            runner.sink.raw_root = runner.root / 'delivered'
+            def route(account):
+                assert not recovering[0], 'settled receipt replay must not reacquire collection'
+                return nullcontext(object())
+            runner.route_operation = route
+            audit = pipeline.AuditPipeline.__new__(pipeline.AuditPipeline)
+            audit.job_id = job_id
+            audit.ingestion = adapter.ingestion_store
+            audit._geographic_collect_media = True
+            audit._analysis_media_scope = lambda: 'all'
+            audit._assert_geographic_lease = runner.fence
+            audit.audio = SimpleNamespace(_resolve_ffmpeg=lambda: '')
+            def prepare(item, *, binding, root, route, fence):
+                prepared_bindings.append(deepcopy(binding))
+                def check():
+                    fence()
+                    if crash_at == 'after_download' and downloaded[0] and not lost[0]:
+                        lost[0] = True
+                        raise ProcessLost('after final media download, before completion receipt')
+                return audit._prepare_geographic_delivery(item, binding=binding, root=root,
+                                                           route=route, fence=check)
+            runner.prepare_delivery = prepare
+            runner.on_delivery = lambda refs: queued.extend(refs)
+            checkpoint = runner.execution.checkpoint
+            def observe(stage, payload):
+                checkpoint(stage, payload)
+                if stage == 'after_delivery' and crash_at == stage and not lost[0]:
+                    lost[0] = True
+                    raise ProcessLost('after durable sink commit, before executor receipt')
+            runner.execution.checkpoint = observe
+            return runner, audit
+    
+        first, _ = make_runner()
+        with pytest.raises(ProcessLost):
+            first.run()
+        assert len(downloads) == 1
+        before = first.execution.snapshot()
+        assert len(before['attempts']) == 1
+        attempt = next(iter(before['attempts'].values()))
+        assert attempt['status'] == 'settled'
+        assert before['deliveries'] == {}
+        memberships, _ = adapter.ingestion_store.validated_selection_for_task(job_id)
+        assert len(memberships) == (1 if crash_at == 'after_delivery' else 0)
+        calls_before = [(kind, kwargs.get('content_id')) for kind, kwargs in events]
+    
+        recovering[0] = True
+        second, audit = make_runner()  # New in-memory objects; persistent SQLite/files only.
+        report, output = second.run()
+        assert report['handed_off'] == 1 and len(output.contents) == 1
+        assert [(kind, kwargs.get('content_id')) for kind, kwargs in events] == calls_before
+        assert len(downloads) == 1
+        after = second.execution.snapshot()
+        assert after['attempts'] == before['attempts']
+        assert after['reservations'] == before['reservations']
+        assert after['state'] == before['state']
+        assert len(after['deliveries']) == 1
+        memberships, refs = adapter.ingestion_store.validated_selection_for_task(job_id)
+        assert len(memberships) == len(refs) == 1
+        assert all(binding == prepared_bindings[0] for binding in prepared_bindings)
+        ready = audit._geographic_ready_media('dy', 'same', media_root, True)
+>       assert ready == {'images': [downloads[0][1]], 'videos': []}
+E       AssertionError: assert {'images': ['..._media': None} == {'images': ['... 'videos': []}
+E         
+E         Omitting 2 identical items, use -vv to show
+E         Left contains 1 more item:
+E         {'comment_media': None}
+E         Use -v to get more diff
+
+tests/test_geographic_media_crash_recovery.py:127: AssertionError
+_ test_producer_prepares_exact_gallery_before_publishing_receipt[supplement-missing-image] _
+
+media_case = namespace(pipeline=<backend.audit_agent.pipeline.AuditPipeline object at 0x11c1ba600>, root=PosixPath('/private/var/fo...27/test_producer_prepares_exact_g0/job-media/crawler/rotation-account/detail_attempts/attempt-1/douyin/images/post-1'))
+existing = 1
+
+    @pytest.mark.parametrize('existing', [1, 2], ids=['supplement-missing-image', 'reuse-complete-gallery'])
+    def test_producer_prepares_exact_gallery_before_publishing_receipt(media_case, existing):
+        c = media_case
+        originals = [write_image(c.images / f'{i:03d}.jpeg') for i in range(existing)]
+        c.prepare()
+        assert len(c.calls) == 2 - existing
+        for url, target, kwargs in c.calls:
+            assert url == 'https://offline.invalid/two'
+            assert kwargs['route_context'] is c.route and kwargs['required_route'] is True
+            assert kwargs['execution_id'] == 'job-media' and kwargs['owner_id'] == 'owner'
+            target.relative_to(c.attempt)
+        payload = json.loads(c.receipt.read_text())
+        assert payload['contents'] == c.output.contents and payload['comments'] == c.output.comments
+        assert payload['attempt_root'] == str(c.attempt)
+        binding = payload['contents'][0]['triage_media_binding']
+        assert binding['source_dir'] == str(c.attempt.relative_to(c.root))
+>       subject, = c.pipeline._build_subjects('dy', payload['contents'], payload['comments'], c.job_root)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_triage_media_pipeline.py:76: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/audit_agent/pipeline.py:4159: in _build_subjects
+    author=self._author_info(item, platform, creators_by_key),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.audit_agent.pipeline.AuditPipeline object at 0x11c1ba600>
+item = {'aweme_id': 'post-1', 'desc': 'local image subject', 'aweme_type': '68', 'source_keyword': 'word', ...}
+platform = 'dy', creators_by_key = {}
+
+    def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
+        creator = {}
+        for key in self._author_keys(item):
+            creator = (creators_by_key or {}).get(key) or {}
+            if creator:
+                break
+    
+        author = {
+            "platform": platform,
+            "user_id": str(item.get("user_id") or item.get("author_id") or ""),
+            "sec_uid": str(item.get("sec_uid") or ""),
+            "short_user_id": str(item.get("short_user_id") or ""),
+            "user_unique_id": str(item.get("user_unique_id") or ""),
+            "nickname": str(item.get("nickname") or item.get("user_nickname") or creator.get("nickname") or ""),
+            "avatar": str(item.get("avatar") or creator.get("avatar") or ""),
+            "signature": str(item.get("user_signature") or creator.get("desc") or ""),
+            "ip_location": str(item.get("ip_location") or creator.get("ip_location") or ""),
+        }
+        if platform == "dy":
+            from .creator_url import account_identity_text, douyin_numeric_user_id, douyin_sec_uid
+            author.update(
+                user_id=douyin_numeric_user_id(item.get("user_id")) or douyin_numeric_user_id(item.get("author_id")),
+                sec_uid=douyin_sec_uid(item.get("sec_uid")),
+                short_user_id=account_identity_text(item.get("short_user_id")),
+                user_unique_id=account_identity_text(item.get("user_unique_id")),
+>               profile_url=job_store.author_profile_url(platform, item),
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            )
+E           AttributeError: 'types.SimpleNamespace' object has no attribute 'author_profile_url'
+
+backend/audit_agent/pipeline.py:4226: AttributeError
+_ test_producer_prepares_exact_gallery_before_publishing_receipt[reuse-complete-gallery] _
+
+media_case = namespace(pipeline=<backend.audit_agent.pipeline.AuditPipeline object at 0x11fc28380>, root=PosixPath('/private/var/fo...27/test_producer_prepares_exact_g1/job-media/crawler/rotation-account/detail_attempts/attempt-1/douyin/images/post-1'))
+existing = 2
+
+    @pytest.mark.parametrize('existing', [1, 2], ids=['supplement-missing-image', 'reuse-complete-gallery'])
+    def test_producer_prepares_exact_gallery_before_publishing_receipt(media_case, existing):
+        c = media_case
+        originals = [write_image(c.images / f'{i:03d}.jpeg') for i in range(existing)]
+        c.prepare()
+        assert len(c.calls) == 2 - existing
+        for url, target, kwargs in c.calls:
+            assert url == 'https://offline.invalid/two'
+            assert kwargs['route_context'] is c.route and kwargs['required_route'] is True
+            assert kwargs['execution_id'] == 'job-media' and kwargs['owner_id'] == 'owner'
+            target.relative_to(c.attempt)
+        payload = json.loads(c.receipt.read_text())
+        assert payload['contents'] == c.output.contents and payload['comments'] == c.output.comments
+        assert payload['attempt_root'] == str(c.attempt)
+        binding = payload['contents'][0]['triage_media_binding']
+        assert binding['source_dir'] == str(c.attempt.relative_to(c.root))
+>       subject, = c.pipeline._build_subjects('dy', payload['contents'], payload['comments'], c.job_root)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_triage_media_pipeline.py:76: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/audit_agent/pipeline.py:4159: in _build_subjects
+    author=self._author_info(item, platform, creators_by_key),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.audit_agent.pipeline.AuditPipeline object at 0x11fc28380>
+item = {'aweme_id': 'post-1', 'desc': 'local image subject', 'aweme_type': '68', 'source_keyword': 'word', ...}
+platform = 'dy', creators_by_key = {}
+
+    def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
+        creator = {}
+        for key in self._author_keys(item):
+            creator = (creators_by_key or {}).get(key) or {}
+            if creator:
+                break
+    
+        author = {
+            "platform": platform,
+            "user_id": str(item.get("user_id") or item.get("author_id") or ""),
+            "sec_uid": str(item.get("sec_uid") or ""),
+            "short_user_id": str(item.get("short_user_id") or ""),
+            "user_unique_id": str(item.get("user_unique_id") or ""),
+            "nickname": str(item.get("nickname") or item.get("user_nickname") or creator.get("nickname") or ""),
+            "avatar": str(item.get("avatar") or creator.get("avatar") or ""),
+            "signature": str(item.get("user_signature") or creator.get("desc") or ""),
+            "ip_location": str(item.get("ip_location") or creator.get("ip_location") or ""),
+        }
+        if platform == "dy":
+            from .creator_url import account_identity_text, douyin_numeric_user_id, douyin_sec_uid
+            author.update(
+                user_id=douyin_numeric_user_id(item.get("user_id")) or douyin_numeric_user_id(item.get("author_id")),
+                sec_uid=douyin_sec_uid(item.get("sec_uid")),
+                short_user_id=account_identity_text(item.get("short_user_id")),
+                user_unique_id=account_identity_text(item.get("user_unique_id")),
+>               profile_url=job_store.author_profile_url(platform, item),
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            )
+E           AttributeError: 'types.SimpleNamespace' object has no attribute 'author_profile_url'
+
+backend/audit_agent/pipeline.py:4226: AttributeError
+__________ test_subject_loading_and_analysis_forbid_platform_download __________
+
+media_case = namespace(pipeline=<backend.audit_agent.pipeline.AuditPipeline object at 0x11adc0800>, root=PosixPath('/private/var/fo...27/test_subject_loading_and_analy0/job-media/crawler/rotation-account/detail_attempts/attempt-1/douyin/images/post-1'))
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11adc08c0>
+
+    def test_subject_loading_and_analysis_forbid_platform_download(media_case, monkeypatch):
+        c = media_case
+        c.prepare()
+        c.calls.clear()
+>       subject, = c.pipeline._build_subjects('dy', c.output.contents, c.output.comments, c.job_root)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_triage_media_pipeline.py:112: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/audit_agent/pipeline.py:4159: in _build_subjects
+    author=self._author_info(item, platform, creators_by_key),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.audit_agent.pipeline.AuditPipeline object at 0x11adc0800>
+item = {'aweme_id': 'post-1', 'desc': 'local image subject', 'aweme_type': '68', 'source_keyword': 'word', ...}
+platform = 'dy', creators_by_key = {}
+
+    def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
+        creator = {}
+        for key in self._author_keys(item):
+            creator = (creators_by_key or {}).get(key) or {}
+            if creator:
+                break
+    
+        author = {
+            "platform": platform,
+            "user_id": str(item.get("user_id") or item.get("author_id") or ""),
+            "sec_uid": str(item.get("sec_uid") or ""),
+            "short_user_id": str(item.get("short_user_id") or ""),
+            "user_unique_id": str(item.get("user_unique_id") or ""),
+            "nickname": str(item.get("nickname") or item.get("user_nickname") or creator.get("nickname") or ""),
+            "avatar": str(item.get("avatar") or creator.get("avatar") or ""),
+            "signature": str(item.get("user_signature") or creator.get("desc") or ""),
+            "ip_location": str(item.get("ip_location") or creator.get("ip_location") or ""),
+        }
+        if platform == "dy":
+            from .creator_url import account_identity_text, douyin_numeric_user_id, douyin_sec_uid
+            author.update(
+                user_id=douyin_numeric_user_id(item.get("user_id")) or douyin_numeric_user_id(item.get("author_id")),
+                sec_uid=douyin_sec_uid(item.get("sec_uid")),
+                short_user_id=account_identity_text(item.get("short_user_id")),
+                user_unique_id=account_identity_text(item.get("user_unique_id")),
+>               profile_url=job_store.author_profile_url(platform, item),
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            )
+E           AttributeError: 'types.SimpleNamespace' object has no attribute 'author_profile_url'
+
+backend/audit_agent/pipeline.py:4226: AttributeError
+______ test_media_changed_after_subject_build_fails_before_model_analysis ______
+
+media_case = namespace(pipeline=<backend.audit_agent.pipeline.AuditPipeline object at 0x11bc5ec90>, root=PosixPath('/private/var/fo...27/test_media_changed_after_subje0/job-media/crawler/rotation-account/detail_attempts/attempt-1/douyin/images/post-1'))
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11bc5f5f0>
+
+    def test_media_changed_after_subject_build_fails_before_model_analysis(media_case, monkeypatch):
+        c = media_case
+        c.prepare()
+>       subject, = c.pipeline._build_subjects('dy', c.output.contents, [], c.job_root)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_triage_media_pipeline.py:124: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/audit_agent/pipeline.py:4159: in _build_subjects
+    author=self._author_info(item, platform, creators_by_key),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.audit_agent.pipeline.AuditPipeline object at 0x11bc5ec90>
+item = {'aweme_id': 'post-1', 'desc': 'local image subject', 'aweme_type': '68', 'source_keyword': 'word', ...}
+platform = 'dy', creators_by_key = {}
+
+    def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
+        creator = {}
+        for key in self._author_keys(item):
+            creator = (creators_by_key or {}).get(key) or {}
+            if creator:
+                break
+    
+        author = {
+            "platform": platform,
+            "user_id": str(item.get("user_id") or item.get("author_id") or ""),
+            "sec_uid": str(item.get("sec_uid") or ""),
+            "short_user_id": str(item.get("short_user_id") or ""),
+            "user_unique_id": str(item.get("user_unique_id") or ""),
+            "nickname": str(item.get("nickname") or item.get("user_nickname") or creator.get("nickname") or ""),
+            "avatar": str(item.get("avatar") or creator.get("avatar") or ""),
+            "signature": str(item.get("user_signature") or creator.get("desc") or ""),
+            "ip_location": str(item.get("ip_location") or creator.get("ip_location") or ""),
+        }
+        if platform == "dy":
+            from .creator_url import account_identity_text, douyin_numeric_user_id, douyin_sec_uid
+            author.update(
+                user_id=douyin_numeric_user_id(item.get("user_id")) or douyin_numeric_user_id(item.get("author_id")),
+                sec_uid=douyin_sec_uid(item.get("sec_uid")),
+                short_user_id=account_identity_text(item.get("short_user_id")),
+                user_unique_id=account_identity_text(item.get("user_unique_id")),
+>               profile_url=job_store.author_profile_url(platform, item),
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            )
+E           AttributeError: 'types.SimpleNamespace' object has no attribute 'author_profile_url'
+
+backend/audit_agent/pipeline.py:4226: AttributeError
+______________ test_media_disabled_publishes_empty_local_contract ______________
+
+media_case = namespace(pipeline=<backend.audit_agent.pipeline.AuditPipeline object at 0x11bc5f770>, root=PosixPath('/private/var/fo...27/test_media_disabled_publishes_0/job-media/crawler/rotation-account/detail_attempts/attempt-1/douyin/images/post-1'))
+
+    def test_media_disabled_publishes_empty_local_contract(media_case):
+        c = media_case
+        c.prepare(collect_media=False)
+>       subject, = c.pipeline._build_subjects('dy', c.output.contents, [], c.job_root, include_media=False)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_triage_media_pipeline.py:136: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+backend/audit_agent/pipeline.py:4159: in _build_subjects
+    author=self._author_info(item, platform, creators_by_key),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <backend.audit_agent.pipeline.AuditPipeline object at 0x11bc5f770>
+item = {'aweme_id': 'post-1', 'desc': 'local image subject', 'aweme_type': '68', 'source_keyword': 'word', ...}
+platform = 'dy', creators_by_key = {}
+
+    def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
+        creator = {}
+        for key in self._author_keys(item):
+            creator = (creators_by_key or {}).get(key) or {}
+            if creator:
+                break
+    
+        author = {
+            "platform": platform,
+            "user_id": str(item.get("user_id") or item.get("author_id") or ""),
+            "sec_uid": str(item.get("sec_uid") or ""),
+            "short_user_id": str(item.get("short_user_id") or ""),
+            "user_unique_id": str(item.get("user_unique_id") or ""),
+            "nickname": str(item.get("nickname") or item.get("user_nickname") or creator.get("nickname") or ""),
+            "avatar": str(item.get("avatar") or creator.get("avatar") or ""),
+            "signature": str(item.get("user_signature") or creator.get("desc") or ""),
+            "ip_location": str(item.get("ip_location") or creator.get("ip_location") or ""),
+        }
+        if platform == "dy":
+            from .creator_url import account_identity_text, douyin_numeric_user_id, douyin_sec_uid
+            author.update(
+                user_id=douyin_numeric_user_id(item.get("user_id")) or douyin_numeric_user_id(item.get("author_id")),
+                sec_uid=douyin_sec_uid(item.get("sec_uid")),
+                short_user_id=account_identity_text(item.get("short_user_id")),
+                user_unique_id=account_identity_text(item.get("user_unique_id")),
+>               profile_url=job_store.author_profile_url(platform, item),
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            )
+E           AttributeError: 'types.SimpleNamespace' object has no attribute 'author_profile_url'
+
+backend/audit_agent/pipeline.py:4226: AttributeError
+______ test_end_api_waits_for_execution_and_disables_resume_before_delete ______
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x1295b9c10>, <backend.application_auth.store.AuthStore object at 0x1295b9b50>, ['13c7089f-9c38-49ef-9c19-ebda1c0fb424', 'd35f671b-2592-41f3-aecf-a494c3441df6'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_end_api_waits_for_executi0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1295ba480>
+
+    def test_end_api_waits_for_execution_and_disables_resume_before_delete(stack, tmp_path, monkeypatch):
+        from backend.application_auth.service import ApplicationAuthService
+        from backend.audit_agent.job_store import JobStore
+        from backend.audit_agent.ingestion import IngestionStore
+        from backend.investigation_creation.principal import Principal
+        from backend.task_admission.recovery import reconcile
+        from fastapi import BackgroundTasks, HTTPException
+    
+        creation, auth, (a, _) = stack
+        jobs = JobStore(tmp_path / "jobs.sqlite3")
+        ingestion = IngestionStore(tmp_path / "jobs.sqlite3")
+        row = enqueue(creation.admission, a)
+        jobs.create(job_id=row["job_id"], owner_user_id=a, platform="dy", status="analysis_paused",
+                    crawl_status="completed", analysis_status="paused")
+        monkeypatch.setattr(main, "job_store", jobs)
+        monkeypatch.setattr(main, "ingestion_store", ingestion)
+        monkeypatch.setattr(main, "investigation_creation_store", creation)
+        monkeypatch.setattr(main, "auth_store", auth)
+        monkeypatch.setattr(main, "auth_service", ApplicationAuthService(auth))
+        monkeypatch.setattr(main, "audit_result_store", SimpleNamespace(delete_for_job=lambda _: 0))
+        principal = Principal(a)
+>       assert main.enrich_job(jobs.get(row["job_id"]))["available_actions"]["end_task"]
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_task_admission.py:933: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+job = {'id': 'job:one', 'owner_user_id': '13c7089f-9c38-49ef-9c19-ebda1c0fb424', 'status': 'analysis_paused', 'crawl_status': 'completed', ...}
+risk_summary = None
+
+    def enrich_job(job: dict, *, risk_summary: dict | None = None) -> dict:
+        from .investigation_creation.adapters import _public_job_logs
+    
+        enriched = dict(job)
+        enriched["logs"] = _public_job_logs(enriched.get("logs") or [])
+        control = enriched.get("control") or {}
+        stats = ingestion_store.stats_for_task(enriched["id"])
+        status = str(enriched.get("status") or "")
+        enriched["display_name"] = JobStore.display_title(enriched)
+    
+        persisted_crawl_status = str(enriched.get("crawl_status") or "")
+        persisted_analysis_status = str(enriched.get("analysis_status") or "")
+        if not enriched.get("run_crawler"):
+            crawl_status = "skipped"
+        elif control.get("stop_all_requested"):
+            crawl_status = "stopping"
+        elif persisted_crawl_status and persisted_crawl_status != "pending":
+            crawl_status = persisted_crawl_status
+        elif status in {"crawl_paused", "stopped", "interrupted"} or control.get("crawl_stop_requested"):
+            crawl_status = "stopped"
+        elif status in {"completed", "analysis_paused", "analysis_stopped"}:
+            crawl_status = "completed"
+        elif status == "failed":
+            crawl_status = "failed"
+        elif status in {"running", "crawl_pausing", "queued", "analysis_stopping"}:
+            crawl_status = "running"
+        else:
+            crawl_status = "unknown"
+    
+        if control.get("stop_all_requested") or status == "stopped":
+            analysis_status = "stopping" if control.get("stop_all_requested") else "stopped"
+        elif persisted_analysis_status and persisted_analysis_status != "pending":
+            analysis_status = persisted_analysis_status
+        elif status == "interrupted":
+            analysis_status = "pending"
+        elif status == "analysis_stopped":
+            analysis_status = "stopped"
+        elif control.get("analysis_stop_requested") or status == "analysis_stopping":
+            analysis_status = "stopping"
+        elif control.get("analysis_paused") or status == "analysis_paused":
+            analysis_status = "paused"
+        elif status in {"running", "analysis_running", "crawl_pausing"}:
+            analysis_status = "running"
+        elif status == "completed" and stats.get("failed_analysis_count", 0) > 0:
+            analysis_status = "partial"
+        elif stats["pending_analysis_count"] > 0:
+            analysis_status = "pending"
+        elif stats["completed_analysis_count"] > 0 or status == "completed":
+            analysis_status = "completed"
+        else:
+            analysis_status = "idle"
+    
+        enriched["task_stats"] = stats
+        enriched["risk_summary"] = (
+            risk_summary if risk_summary is not None
+>           else audit_result_store.risk_summaries_for_jobs((enriched["id"],))[enriched["id"]]
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        )
+E       AttributeError: 'types.SimpleNamespace' object has no attribute 'risk_summaries_for_jobs'
+
+backend/main.py:1352: AttributeError
+_ test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[direct_degraded-public-True] _
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x1295b8650>, <backend.application_auth.store.AuthStore object at 0x1295b8920>, ['e966ca84-91a8-4cbb-8855-ecb8bb5cf976', 'f9dc4be7-9069-4941-8305-4fda096288ca'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_nonadmin_direct_scheduler0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1295bbdd0>
+route_mode = 'direct_degraded', access_scope = 'public', expected = True
+
+    @pytest.mark.parametrize('route_mode,access_scope,expected',[
+        ('direct_degraded','public',True),
+        ('legacy_direct','public',True),
+        ('legacy_direct','private',False),
+    ])
+    def test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl(stack,tmp_path,monkeypatch,route_mode,access_scope,expected):
+        from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+        from backend.task_admission.scheduler import select_account
+        creation,auth,users=stack
+        for name,value in dict(crawler_safety_enabled=True,crawler_proxy_enabled=True,crawler_direct_degrade_enabled=True,
+            task_resource_lock_dir=tmp_path/'locks',request_scheduler_db=tmp_path/'gate.db').items():monkeypatch.setattr(settings,name,value)
+        accounts=CrawlerAccountStore(creation.db_path)
+        account=accounts.create(platform='dy',display_name='direct',access_scope=access_scope)
+        accounts.save_auth_state(account['id'],'fixture-ciphertext')
+        mark_camoufox_login_verified(accounts,account['id'])
+        accounts.observe_shared_exit('198.51.100.8',service_exit=True)
+        accounts.set_route_state(account['id'],state='active',route_mode=route_mode,shared_exit_key='198.51.100.8',generation=1)
+        if route_mode=='direct_degraded':
+            accounts.mark_direct_validated(account['id'],1)
+        assert account['id'] in {item['id'] for item in accounts.available_accounts('dy')}
+        assert not auth.principal_for_user(users[0]).is_admin
+        enqueue(creation.admission,users[0],key='direct',payload={'request':{'platform':'dy','run_crawler':True}})
+        row=creation.admission.for_task('task:direct')
+        worker=SimpleNamespace(store=creation,execution_adapter=SimpleNamespace(crawler_account_store=accounts))
+>       with select_account(worker,row) as selected:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_task_admission.py:1099: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/contextlib.py:137: in __enter__
+    return next(self.gen)
+           ^^^^^^^^^^^^^^
+backend/task_admission/scheduler.py:98: in select_account
+    snapshot = resolve_account_route(account["id"], account_store=account_store)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/audit_agent/crawler_route.py:435: in resolve_account_route
+    contract = route_contract()
+               ^^^^^^^^^^^^^^^^
+backend/audit_agent/crawler_route.py:51: in route_contract
+    return _load_contract(str(settings.media_crawler_dir.resolve() / 'tools' / 'collection_route.py'))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/audit_agent/crawler_route.py:39: in _load_contract
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:995: in exec_module
+    ???
+<frozen importlib._bootstrap_external>:1132: in get_code
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <_frozen_importlib_external.SourceFileLoader object at 0x11bda1820>
+path = '/Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/external/MediaCrawler/tools/collection_route.py'
+
+>   ???
+E   FileNotFoundError: [Errno 2] No such file or directory: '/Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/external/MediaCrawler/tools/collection_route.py'
+
+<frozen importlib._bootstrap_external>:1190: FileNotFoundError
+_ test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[legacy_direct-public-True] _
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x1295b8aa0>, <backend.application_auth.store.AuthStore object at 0x1295bbf80>, ['82a7520f-fe18-49b7-a6cd-2883239ff677', 'b4391ce9-8dc9-4576-82b8-f9b12f645ee9'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_nonadmin_direct_scheduler1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1295bbfe0>
+route_mode = 'legacy_direct', access_scope = 'public', expected = True
+
+    @pytest.mark.parametrize('route_mode,access_scope,expected',[
+        ('direct_degraded','public',True),
+        ('legacy_direct','public',True),
+        ('legacy_direct','private',False),
+    ])
+    def test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl(stack,tmp_path,monkeypatch,route_mode,access_scope,expected):
+        from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+        from backend.task_admission.scheduler import select_account
+        creation,auth,users=stack
+        for name,value in dict(crawler_safety_enabled=True,crawler_proxy_enabled=True,crawler_direct_degrade_enabled=True,
+            task_resource_lock_dir=tmp_path/'locks',request_scheduler_db=tmp_path/'gate.db').items():monkeypatch.setattr(settings,name,value)
+        accounts=CrawlerAccountStore(creation.db_path)
+        account=accounts.create(platform='dy',display_name='direct',access_scope=access_scope)
+        accounts.save_auth_state(account['id'],'fixture-ciphertext')
+        mark_camoufox_login_verified(accounts,account['id'])
+        accounts.observe_shared_exit('198.51.100.8',service_exit=True)
+        accounts.set_route_state(account['id'],state='active',route_mode=route_mode,shared_exit_key='198.51.100.8',generation=1)
+        if route_mode=='direct_degraded':
+            accounts.mark_direct_validated(account['id'],1)
+        assert account['id'] in {item['id'] for item in accounts.available_accounts('dy')}
+        assert not auth.principal_for_user(users[0]).is_admin
+        enqueue(creation.admission,users[0],key='direct',payload={'request':{'platform':'dy','run_crawler':True}})
+        row=creation.admission.for_task('task:direct')
+        worker=SimpleNamespace(store=creation,execution_adapter=SimpleNamespace(crawler_account_store=accounts))
+>       with select_account(worker,row) as selected:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_task_admission.py:1099: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/contextlib.py:137: in __enter__
+    return next(self.gen)
+           ^^^^^^^^^^^^^^
+backend/task_admission/scheduler.py:98: in select_account
+    snapshot = resolve_account_route(account["id"], account_store=account_store)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+account_id = '8d05d8a71a2a'
+account_store = <backend.audit_agent.crawler_account_store.CrawlerAccountStore object at 0x1295b9340>
+expected_binding_revision = None, expected_config_revision = None
+allow_probe = False
+
+    def resolve_account_route(account_id, *, account_store=None, expected_binding_revision=None,
+                              expected_config_revision=None, allow_probe=False):
+        from .crawler_account_store import crawler_account_store
+        accounts = account_store or crawler_account_store
+        getter = getattr(accounts, 'get', None)
+        if not callable(getter):
+            if getattr(settings, 'crawler_proxy_enabled', False):
+                raise CollectionRouteError('PROXY_UNAVAILABLE')
+            accounts = crawler_account_store
+            getter = accounts.get
+        account = getter(account_id)
+        if account and account.get('platform') == 'dy' and not account.get('proxy_required') and not account.get('proxy_id') and account.get('route_mode') != 'direct_degraded':
+            if expected_binding_revision is not None and expected_binding_revision != account.get('binding_revision', 1):
+                raise CollectionRouteError('PROXY_REVISION_MISMATCH')
+            contract = route_contract()
+            direct = accounts.get_direct_route(account_id, allow_stale_recovery=allow_probe)
+            ip = direct['observed_exit_ip'] if direct else None
+            observed_at = direct['observed_exit_at'] if direct else None
+            scopes = (tuple(sorted(['dy', 'dy:account:' + account_id,
+                'dy:service_exit:' + ip, 'dy:exit:' + ip])) if ip else contract.derive_scope_ids('dy', account_id, 'service-direct'))
+>           return contract.BoundRoute('dy', account_id, contract.derive_profile_key(account_id),
+                   ^^^^^^^^^^^^^^^^^^^
+                'service-direct', account.get('binding_revision', 0), 1, 'direct.invalid', 1,
+                '', '', None, ip, observed_at,
+                str(settings.request_scheduler_db.resolve()), scopes, route_mode='legacy_direct',
+                exit_generation=direct['shared_exit_generation'] if direct else 0)
+E           AttributeError: module 'tools.collection_route' has no attribute 'BoundRoute'
+
+backend/audit_agent/crawler_route.py:420: AttributeError
+________ test_nonadmin_scheduler_still_requires_real_supplier_proxy_acl ________
+
+stack = (<backend.investigation_creation.store.InvestigationCreationStore object at 0x11bda3680>, <backend.application_auth.store.AuthStore object at 0x11bda0410>, ['f1697011-0986-4584-a9f1-5b9cd508cf56', 'fce76d68-2828-4655-af18-59237304862d'])
+tmp_path = PosixPath('/private/var/folders/nm/f4xs0fds35x7jw6v7wd_7nf40000gp/T/pytest-of-ext.wanghongtao6/pytest-4927/test_nonadmin_scheduler_still_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11bda2210>
+
+    def test_nonadmin_scheduler_still_requires_real_supplier_proxy_acl(stack,tmp_path,monkeypatch):
+        import time
+        from backend.audit_agent.crawler_account_store import CrawlerAccountStore
+        from backend.audit_agent.crawler_route import get_proxy_store
+        from backend.task_admission.scheduler import select_account
+        creation,auth,users=stack
+        for name,value in dict(crawler_safety_enabled=True,crawler_proxy_enabled=True,
+            task_resource_lock_dir=tmp_path/'locks',request_scheduler_db=tmp_path/'gate.db').items():
+            monkeypatch.setattr(settings,name,value)
+        accounts=CrawlerAccountStore(creation.db_path)
+        account=accounts.create(platform='dy',display_name='supplier-bound',access_scope='public')
+        accounts.save_auth_state(account['id'],'fixture-ciphertext')
+        mark_camoufox_login_verified(accounts,account['id'])
+        proxies=get_proxy_store(accounts)
+        proxy=proxies.create(display_name='supplier',endpoint={'scheme':'http','host':'proxy.invalid','port':8080},
+            expires_at=time.time()+3600)
+        proxies.bind(account['id'],proxy['id'],expected_binding_revision=0,route_mode='proxy_required')
+        proxies.observe_exit(proxy['id'],'198.51.100.19')
+        with accounts._connect() as db:
+            db.execute('UPDATE crawler_accounts SET validated_proxy_binding_revision=binding_revision,validated_proxy_config_revision=? WHERE id=?',
+                (proxy['config_revision'],account['id']))
+        assert [item['id'] for item in accounts.available_accounts('dy')]==[account['id']]
+        assert not auth.principal_for_user(users[0]).is_admin
+        enqueue(creation.admission,users[0],key='supplier',payload={'request':{'platform':'dy','run_crawler':True}})
+        row=creation.admission.for_task('task:supplier')
+        worker=SimpleNamespace(store=creation,execution_adapter=SimpleNamespace(crawler_account_store=accounts))
+        with select_account(worker,row) as selected:
+            assert selected is False
+        auth.grant_resource(user_id=users[0],resource_type='crawler-proxy',resource_id=proxy['id'],permission='use',actor_user_id='fixture-admin')
+        with select_account(worker,row) as selected:
+>           assert selected is True
+E           assert False is True
+
+tests/test_task_admission.py:1135: AssertionError
+=============================== warnings summary ===============================
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/starlette/testclient.py:41: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    [], typing.ContextManager[anyio.abc.BlockingPortal]
+
+backend/main.py:1505
+  /Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/backend/main.py:1505: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495
+../../../../Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495
+  /Users/ext.wanghongtao6/Documents/Codex/runtime/audit-main-local/venv-app/lib/python3.12/site-packages/fastapi/applications.py:4495: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)
+
+backend/main.py:1529
+  /Users/ext.wanghongtao6/.codex/worktrees/comment-media-20261207/xhs-audit-agent-demo/backend/main.py:1529: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("shutdown")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_comment_media_consumers.py::test_partial_media_survives_normal_frozen_report_and_hermes
+FAILED tests/test_comment_batch_provider_isolation.py::test_new_report_keeps_partial_scope_in_overview_and_conclusion
+FAILED tests/test_review_pipeline.py::OcrThinkingTests::test_qwen_image_payload_disables_thinking_when_requested
+FAILED tests/test_geographic_media_crash_recovery.py::test_settled_media_recovery_is_local_and_delivery_remains_idempotent[after_download]
+FAILED tests/test_geographic_media_crash_recovery.py::test_settled_media_recovery_is_local_and_delivery_remains_idempotent[before_manifest]
+FAILED tests/test_geographic_media_crash_recovery.py::test_settled_media_recovery_is_local_and_delivery_remains_idempotent[after_delivery]
+FAILED tests/test_triage_media_pipeline.py::test_producer_prepares_exact_gallery_before_publishing_receipt[supplement-missing-image]
+FAILED tests/test_triage_media_pipeline.py::test_producer_prepares_exact_gallery_before_publishing_receipt[reuse-complete-gallery]
+FAILED tests/test_triage_media_pipeline.py::test_subject_loading_and_analysis_forbid_platform_download
+FAILED tests/test_triage_media_pipeline.py::test_media_changed_after_subject_build_fails_before_model_analysis
+FAILED tests/test_triage_media_pipeline.py::test_media_disabled_publishes_empty_local_contract
+FAILED tests/test_task_admission.py::test_end_api_waits_for_execution_and_disables_resume_before_delete
+FAILED tests/test_task_admission.py::test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[direct_degraded-public-True]
+FAILED tests/test_task_admission.py::test_nonadmin_direct_scheduler_checks_account_permission_without_supplier_acl[legacy_direct-public-True]
+FAILED tests/test_task_admission.py::test_nonadmin_scheduler_still_requires_real_supplier_proxy_acl
+15 failed, 376 passed, 1 skipped, 6 warnings in 117.69s (0:01:57)

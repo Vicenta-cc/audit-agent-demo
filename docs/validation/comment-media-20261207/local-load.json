@@ -1,0 +1,65 @@
+{
+  "scope": "synthetic local delivery plus fixed visual-client responses; prepared static/GIF reused; no real decoding per attachment, platform, accounts, scheduling, tokens or network latency",
+  "scenarios": [
+    {
+      "attachments": 0,
+      "kind": "static",
+      "model_stub_calls": 0,
+      "download_stub_calls": 0,
+      "completed": 0,
+      "deferred": 0,
+      "elapsed_seconds": 5e-06,
+      "cpu_seconds": 4e-06,
+      "process_maxrss_native_units": 60096512,
+      "disk_bytes": 44678
+    },
+    {
+      "attachments": 20,
+      "kind": "static",
+      "model_stub_calls": 20,
+      "download_stub_calls": 20,
+      "completed": 20,
+      "deferred": 0,
+      "elapsed_seconds": 0.076712,
+      "cpu_seconds": 0.065909,
+      "process_maxrss_native_units": 60375040,
+      "disk_bytes": 80109
+    },
+    {
+      "attachments": 20,
+      "kind": "gif",
+      "model_stub_calls": 20,
+      "download_stub_calls": 20,
+      "completed": 20,
+      "deferred": 0,
+      "elapsed_seconds": 0.074329,
+      "cpu_seconds": 0.06429,
+      "process_maxrss_native_units": 64421888,
+      "disk_bytes": 80110
+    },
+    {
+      "attachments": 100,
+      "kind": "mixed",
+      "model_stub_calls": 100,
+      "download_stub_calls": 100,
+      "completed": 100,
+      "deferred": 0,
+      "elapsed_seconds": 0.36579,
+      "cpu_seconds": 0.318953,
+      "process_maxrss_native_units": 68796416,
+      "disk_bytes": 218762
+    },
+    {
+      "attachments": 600,
+      "kind": "mixed",
+      "model_stub_calls": 600,
+      "download_stub_calls": 600,
+      "completed": 600,
+      "deferred": 0,
+      "elapsed_seconds": 2.541015,
+      "cpu_seconds": 2.275886,
+      "process_maxrss_native_units": 71794688,
+      "disk_bytes": 1088984
+    }
+  ]
+}

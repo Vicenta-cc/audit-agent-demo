@@ -20,6 +20,9 @@ export function buildSuggestionBlockerLink(preview?: ConfirmationPreview) {
 }
 
 export function buildSuggestionAssistantCopy(draft: TaskDraft, preview?: ConfirmationPreview) {
+  if ((preview?.mode || draft.mode) === "upload") {
+    return "已整理上传素材与审核规则。请核对全部文件；确认前可在对话中添加、移除或替换附件。";
+  }
   if (preview?.relevance_scope_state?.status === "pending") {
     return "调查地域尚待确认，请先选择或填写省级地域、地级市或直辖市。其他调查配置保持不变。";
   }

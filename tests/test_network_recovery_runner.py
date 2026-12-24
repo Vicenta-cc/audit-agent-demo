@@ -168,3 +168,47 @@ def test_failed_detail_never_called_delivery_is_not_pending(setup):
     resume(s)
     assert s.runner.read('w', 'detail', {}, read, hook).contents
     assert hooks == [True] and len(s.calls) == 2
+
+
+@pytest.mark.parametrize('code', ['PROXY_TRANSPORT_FAILED', 'PROXY_CONNECTION_REFUSED'])
+def test_creator_transport_requires_fresh_probe_and_preserves_cumulative_budget(setup, monkeypatch, code):
+    from backend.audit_agent import crawler_route
+    from backend.audit_agent.crawler_adapter import CrawlOutput
+    s = setup
+    typed_read = producer(s, [('network', 'shared', 'creator', code)] * 4
+                            + [('empty', 'unknown', 'creator', 'READ_COMPLETE')])
+    page = dict(version=1, creator_id='author', cursor='', next_cursor='',
+                exhausted=True, ids=['123'])
+
+    def read(claimed, route, directory):
+        typed_read(claimed, route, directory)
+        return CrawlOutput('dy', [], [], directory, creator_page=page)
+
+    probes = []
+    def probe(*args, **kwargs):
+        probes.append(s.recovery.snapshot()['launches'])
+        return 'offline-fresh-probe-' + str(probes[-1])
+    monkeypatch.setattr(crawler_route, 'recover_collection_transport', probe)
+    for launch in range(1, 5):
+        with pytest.raises(RecoveryDeferred):
+            s.runner.read('creator-page', 'creator', {}, read)
+        state = s.recovery.snapshot()
+        assert state['launches'] == len(s.calls) == launch
+        assert state['shared_cooldowns']
+        # No fresh probe means neither another launch nor account rotation.
+        s.runner.probe_shared = None
+        with pytest.raises(RecoveryDeferred):
+            s.runner.reconcile()
+        assert len(s.calls) == launch
+        s.runner.probe_shared = s.runner.probe_shared_transport
+        s.runner.reconcile()
+        assert probes == list(range(1, launch + 1))
+    output = s.runner.read('creator-page', 'creator', {}, read)
+    assert output.creator_page == page and not output.contents
+    assert s.calls[0] == s.calls[1] and s.calls[2] == s.calls[3]
+    assert len(set(s.calls)) == 3
+    state = s.recovery.snapshot()
+    assert state['launches'] == 5 and state['local_retries'] == 2
+    assert not state['shared_cooldowns']
+    assert s.runner.read('creator-page', 'creator', {}, read).creator_page == page
+    assert s.recovery.snapshot() == state and len(s.calls) == 5

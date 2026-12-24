@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .api.investigation import create_investigation_router
+from .api.attachments import create_attachment_router
 from .api.historical_reports import create_historical_report_router
 from .api.investigation_conversation import create_investigation_conversation_router
 from .api.investigation_creation import create_investigation_creation_router
@@ -453,6 +454,7 @@ investigation_run_projector = (
         ingestion_store=ingestion_store,
         report_store=report_store,
         crawler_account_store=crawler_account_store,
+        admission_store=investigation_creation_store.admission,
     )
 )
 investigation_creation_service = InvestigationCreationService(
@@ -630,6 +632,9 @@ app.include_router(
         ),
     )
 )
+
+
+app.include_router(create_attachment_router(investigation_creation_conversation_service, principal_provider))
 
 
 def _looks_like_audio_url(url: str) -> bool:
@@ -1355,6 +1360,8 @@ def enrich_job(job: dict, *, risk_summary: dict | None = None) -> dict:
     enriched["crawl_status"] = crawl_status
     enriched["analysis_status"] = analysis_status
     actions = available_job_actions(enriched, stats)
+    from backend.task_admission.presentation import admission_actions, creator_delivery_resume
+    admission = investigation_creation_store.admission.for_task(job["id"]) if _authz_enabled() else None
     preferred_account_id = str(
         ((control.get("execution_account") or {}).get("id"))
         or enriched.get("crawler_account_id")
@@ -1363,6 +1370,7 @@ def enrich_job(job: dict, *, risk_summary: dict | None = None) -> dict:
     if (
         actions.get("resume_crawl")
         and (_authz_enabled() or preferred_account_id)
+        and not creator_delivery_resume(enriched, admission)
         and not _available_crawler_accounts_for_job(enriched)
     ):
         # Keep the UI control in sync with the endpoint guard. A fresh GET will
@@ -1374,8 +1382,6 @@ def enrich_job(job: dict, *, risk_summary: dict | None = None) -> dict:
         if blocker:
             actions["resume_crawl"] = False
             enriched["recovery_blocker"] = blocker
-    from backend.task_admission.presentation import admission_actions
-    admission = investigation_creation_store.admission.for_task(job["id"]) if _authz_enabled() else None
     enriched["available_actions"] = admission_actions(actions, admission)
     if admission and admission["state"] == "RELEASED" and admission["end_requested_at"]:
         enriched.update(crawl_status="stopped", analysis_status="stopped")
@@ -3372,7 +3378,11 @@ def control_job(
             or (bound_run is not None and bound_run.confirmed_configuration.get('execution', {}).get('crawl_mode') == 'detail'))
         if detail and (not marked or payload.get('crawl_mode') != 'detail'):
             raise HTTPException(409, detail='单帖恢复合同无效，不能使用旧任务恢复入口。')
-        if marked and (_authz_enabled() or detail):
+        upload = (job.get('crawl_mode') == 'upload' or payload.get('crawl_mode') == 'upload'
+            or (bound_run is not None and bound_run.confirmed_configuration.get('execution', {}).get('crawl_mode') == 'upload'))
+        if upload and request.action not in {'resume_analysis', 'backfill_analysis'}:
+            raise HTTPException(409, detail='上传任务只能恢复分析。')
+        if (marked and (_authz_enabled() or detail)) or upload:
             if not isinstance(idempotency_key, str) or not idempotency_key.strip():
                 raise HTTPException(400, detail='恢复任务需要请求标识。')
             if request.action == 'resume_crawl' and (job.get('control') or {}).get('collection_finalized'):

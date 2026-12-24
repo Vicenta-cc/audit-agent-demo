@@ -70,6 +70,20 @@ class InvestigationCreationService:
         self.conversation_store = None
 
     @property
+    def attachments(self):
+        """Private uploaded sources, shared by API and isolated turn processes."""
+        from backend.uploaded_media import UploadedMediaStore
+        if not hasattr(self, '_attachments'):
+            self._attachments = UploadedMediaStore(
+                self.store.db_path, self.store.db_path.parent / 'attachments',
+            )
+        return self._attachments
+
+    def build_upload_manifest(self, attachment_ids, *, principal, session_id):
+        from .upload_source import build_manifest
+        return build_manifest(self, attachment_ids, principal=principal, session_id=session_id)
+
+    @property
     def resource_management(self):
         from backend.resource_management.service import ResourceManagementService
         if not hasattr(self, '_resource_management'):
@@ -108,7 +122,7 @@ class InvestigationCreationService:
                     investigation["creator_url"] = self._resolve_creator_reference(
                         "dy", investigation.get("creator_url", ""),
                     )
-                if investigation.get("mode") == "detail" or post_keep_quote is not None:
+                if investigation.get("mode") in {"detail", "upload"} or post_keep_quote is not None:
                     previous = self.get_draft(command.draft_id, principal=principal).configuration
                     post_configuration = self._post_configuration(
                         InvestigationDraftConfiguration.model_validate({**configuration,
@@ -124,6 +138,8 @@ class InvestigationCreationService:
                 if resource_ref:
                     self.resource_management.resolve_lexicon_ref(resource_ref, principal=principal, session_id=session_id, connection=resource_connection)
                 def normalize(configuration: InvestigationDraftConfiguration, *, previous) -> InvestigationDraftConfiguration:
+                    from .upload_source import validate_configuration
+                    configuration = validate_configuration(self, configuration, previous=previous, principal=principal, session_id=session_id)
                     configuration = self._geographic_configuration(configuration, previous=previous,
                         principal=principal, session_id=session_id, draft_id=command.draft_id or '',
                         scope_change=scope_change, scope_turn_id=scope_turn_id)
@@ -263,6 +279,8 @@ class InvestigationCreationService:
             source = self.store.get_draft(source_draft_id, principal=principal.id)
             if source.status is DraftStatus.DRAFT:
                 raise ConfigurationValidationError('原草案尚未启动，请继续编辑原草案。', code='INVALID_ROUND_SOURCE')
+            from .upload_source import validate_configuration
+            validate_configuration(self, source.configuration, principal=principal, session_id=session_id)
             self._reject_legacy_creation_platform(source.configuration)
             if not isinstance(source.configuration, InvestigationDraftConfiguration):
                 raise ConfigurationValidationError('该历史配置需要重新选择规则和词库后创建草案。', code='INVALID_ROUND_SOURCE')
@@ -375,6 +393,8 @@ class InvestigationCreationService:
 
     def _post_configuration(self, configuration, *, principal, previous=None,
                             session_id='', draft_id='', scope_turn_id='', post_source_quote=None, post_keep_quote=None):
+        from .upload_source import validate_configuration
+        configuration = validate_configuration(self, configuration, principal=principal, previous=previous, session_id=session_id)
         from .post_target import resolve_target
         return resolve_target(configuration, application=self, principal=principal, previous=previous,
             session_id=session_id, application_turn_id=scope_turn_id, draft_id=draft_id,
@@ -384,6 +404,13 @@ class InvestigationCreationService:
                                  session_id='', draft_id='', scope_change=None, scope_turn_id=''):
         """Only the conversation tool may create provenance; omitted API fields preserve it."""
         if not isinstance(configuration, InvestigationDraftConfiguration):
+            return configuration
+        if configuration.investigation.mode == 'upload':
+            if scope_change is not None:
+                raise ConfigurationValidationError('上传素材不支持地域采集筛选。',
+                    code='UPLOAD_SOURCE_INVALID', details={'mutation_applied': False})
+            # Source replacement drops platform-only scope rather than restoring
+            # it from the previous draft. Upload contracts reject supplied scope.
             return configuration
         body = configuration.model_dump(mode='json')
         for key in ('relevance_scope', 'relevance_scope_state'):
@@ -636,6 +663,8 @@ class InvestigationCreationService:
         draft_configuration = type(draft.configuration).model_validate(
             draft.configuration.model_dump(mode="json")
         )
+        from .upload_source import validate_configuration
+        validate_configuration(self, draft_configuration, principal=principal, verify_content=True)
         scope_intent.ensure_execution_ready(draft_configuration, capability=getattr(self, 'geographic_capability', None))
         confirmation_resolution = None
         if isinstance(

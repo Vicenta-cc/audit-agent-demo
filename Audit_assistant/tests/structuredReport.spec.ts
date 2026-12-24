@@ -244,3 +244,25 @@ test("a published report distinguishes pending manual review from a zero risk ve
   await expect(page.getByText("待人工复核 · 风险未定", { exact: true })).toBeVisible();
   await expect(page.getByText("未完成环节：整帖汇总审核")).toBeVisible();
 });
+
+test("a known risk keeps its grade and attachment gap in the report drawer", async ({ page }) => {
+  const post = {
+    post_ref: "post-001", title: "部分完成作品", risk_level: "high", decision: "review",
+    audit_completion_status: "partial", manual_review_required: true,
+    audit_gap_stages: ["评论图片及动图审核"], audit_summary: "已确认文字风险，附件未完成。",
+    audit_gap_details: [{ stage: "评论图片及动图审核", reason: "图片解码失败", comment_id: "c1", resource_id: "r1" }],
+    author_display_name: "", content_summary: "", direct_evidence: []
+  };
+  await page.route("**/api/auth/config", route => route.fulfill({ json: { enabled: false } }));
+  await page.route("**/api/report-versions/*/presentation-projection", route => route.fulfill({ json: {
+    report_metadata: { title: "部分完成报告", source_name: "测试调查", status: "published", platform: { status: "available", label: "抖音" } },
+    statistics: { collected_posts: 1, risk_assessed_posts: 1, pending_manual_review_posts: 0 },
+    ordered_sections: [{ section_ref: "risk", section_number: "4", title: "风险作品", presentation_kind: "risk_post_analysis", group_posts: [post], paragraphs: [] }]
+  } }));
+  await page.route("**/posts/post-001", route => route.fulfill({ json: post }));
+  await page.goto(`/investigation/acceptance/report?report=${encodeURIComponent(version)}`);
+  await expect(page.locator(".r31-post-row .r31-risk-tag")).toHaveText("高风险");
+  await page.getByRole("button", { name: "查看帖子详情" }).click();
+  await expect(page.getByText("部分完成：以上风险依据来自已完成的审核，未完成部分仍需人工复核。")).toBeVisible();
+  await expect(page.getByText("评论图片及动图审核：图片解码失败（评论 c1，附件 r1）", { exact: true })).toBeVisible();
+});

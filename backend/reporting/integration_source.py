@@ -144,12 +144,12 @@ class CanonicalReportSource:
     def __init__(self, db_path: Path, outputs_dir: Path, *, task_id=None, verified_execution=None):
         self.db_path = db_path.resolve()
         self.outputs_dir = outputs_dir.resolve()
-        self._single_post_task_id = task_id
-        self._single_post_execution = deepcopy(verified_execution)
+        self._verified_task_id = task_id
+        self._verified_execution = deepcopy(verified_execution)
         if not self.db_path.is_file():
             raise FileNotFoundError(self.db_path)
 
-    def single_post_configuration(self, task_id):
+    def task_configuration(self, task_id):
         """Recheck the caller's verified Run against the frozen resource database."""
         from backend.audit_agent.job_store import JobStore
         from backend.audit_agent.audit_policy_store import TaskAuditConfigRevisionStore
@@ -158,11 +158,11 @@ class CanonicalReportSource:
             has_jobs = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
             row = connection.execute('SELECT * FROM jobs WHERE id=?', (task_id,)).fetchone() if has_jobs else None
-            configured = self._single_post_execution if self._single_post_task_id == task_id else None
-            if (row is None or dict(row).get('crawl_mode') != 'detail') and not configured:
+            configured = self._verified_execution if self._verified_task_id == task_id else None
+            if (row is None or dict(row).get('crawl_mode') not in {'detail', 'upload'}) and not configured:
                 return None
-            if row is None or not configured or configured.get('crawl_mode') != 'detail':
-                raise ValueError('single-post report requires a verified frozen Run')
+            if row is None or not configured or configured.get('crawl_mode') not in {'detail', 'upload'}:
+                raise ValueError('task-scoped report requires a verified frozen Run')
             job = JobStore.__new__(JobStore)._row_to_job(connection, row, log_limit=0)
             revision = connection.execute('SELECT * FROM task_audit_config_revisions WHERE id=?',
                 (job['current_audit_config_revision_id'],)).fetchone()
@@ -170,8 +170,48 @@ class CanonicalReportSource:
             configuration = {key: value for key, value in configured.items() if not key.startswith('_verified_')}
             verified = verified_job_configuration(configuration, job, revision)
             if verified['_verified_audit_config_revision_id'] != configured['_verified_audit_config_revision_id']:
-                raise ValueError('single-post audit revision changed before report freeze')
+                raise ValueError('audit revision changed before report freeze')
             return verified
+
+    def single_post_configuration(self, task_id):
+        configuration = self.task_configuration(task_id)
+        return configuration if configuration and configuration['crawl_mode'] == 'detail' else None
+
+    def upload_configuration(self, task_id):
+        configuration = self.task_configuration(task_id)
+        return configuration if configuration and configuration['crawl_mode'] == 'upload' else None
+
+    def upload_selection(self, task_id, configuration, results=None):
+        """Reuse the execution input contract against this pinned read-only DB."""
+        from backend.investigation_creation.upload_source import validate_selected_upload
+        with closing(self.connect()) as connection:
+            members = [dict(row) for row in connection.execute(
+                'SELECT c.platform,c.content_key,tc.content_id,tc.analyze_status,tc.audit_result_id,tc.raw_item_path '
+                'FROM task_contents tc JOIN contents c ON c.id=tc.content_id WHERE tc.task_id=?', (task_id,))]
+        refs = []
+        for member in members:
+            payload = json.loads(Path(member['raw_item_path']).read_text(encoding='utf-8'))
+            if payload.get('task_id') != task_id or payload.get('platform') != 'local' or payload.get('comments') != []:
+                raise ValueError('uploaded report material belongs to another task or contains comments')
+            refs.append(dict(platform=member['platform'], content_key=member['content_key'],
+                             item=payload['item'], comments=payload['comments']))
+        validate_selected_upload(configuration['upload_manifest'], members, refs, results=results)
+        if any(member['analyze_status'] not in {'completed', 'failed'} for member in members):
+            raise ValueError('uploaded report analysis is not drained')
+        if results is not None:
+            by_key = {row['content_key']: row for row in results}
+            for member in members:
+                if member['analyze_status'] != 'completed':
+                    continue
+                row = by_key[member['content_key']]
+                result = _json(row['result_json'], {})
+                if (row['job_id'] != task_id or row['platform'] != 'local'
+                        or row['id'] != member['audit_result_id'] or row['content_id'] != member['content_id']
+                        or row['audit_config_revision_id'] != configuration['_verified_audit_config_revision_id']
+                        or result.get('note_id') != member['content_key'] or result.get('comments')
+                        or any((result.get('author') or {}).values())):
+                    raise ValueError('uploaded report result differs from its frozen source')
+        return members
 
     def connect(self) -> sqlite3.Connection:
         query = "?mode=ro&immutable=1" if getattr(self, "_frozen_database", False) else "?mode=ro"
@@ -307,6 +347,11 @@ class CanonicalReportSource:
                     or members[0]['content_key'] != key or members[0]['analyze_status'] != 'completed'
                     or members[0]['audit_result_id'] != rows[0]['id']):
                 raise ValueError('single-post report selection differs from frozen target')
+        upload = self.upload_configuration(task_id)
+        if upload is not None:
+            self.upload_selection(task_id, upload, [dict(row) for row in rows])
+            order = {asset['id']: index for index, asset in enumerate(upload['upload_manifest']['assets'])}
+            rows.sort(key=lambda row: order[row['content_key']])
         return rows
 
     def single_post_context(self, row):
@@ -480,7 +525,7 @@ class CanonicalReportSource:
                     "error_code": error_code,
                 }
             )
-        return {
+        result = {
             "collection_incomplete": control.get("collection_finalized") is True or bool(keyword_failures),
             "skipped_keywords": keyword_failures,
             "candidate_posts": len(rows),
@@ -489,6 +534,23 @@ class CanonicalReportSource:
             ),
             "excluded_failed_posts": excluded,
         }
+        upload = self.upload_configuration(task_id)
+        if upload is not None:
+            members = {item['content_key']: item for item in self.upload_selection(task_id, upload)}
+            failures = {item['post_id']: item for item in excluded}
+            materials = []
+            for index, asset in enumerate(upload['upload_manifest']['assets']):
+                failure = failures.get(asset['id'])
+                material = dict(attachment_id=asset['id'], filename=asset['filename'],
+                    media_type=asset['media_type'], order=index,
+                    status=members[asset['id']]['analyze_status'],
+                    reason=failure['reason'] if failure else '', error_code=failure['error_code'] if failure else '')
+                materials.append(material)
+                if failure is not None:
+                    failure.update(filename=asset['filename'], attachment_id=asset['id'], order=index)
+            result['uploaded_materials'] = materials
+            result['account_applicability'] = result['comment_applicability'] = 'not_applicable'
+        return result
 
     @staticmethod
     def _public_failure_code(record: dict[str, Any]) -> str:
@@ -523,6 +585,8 @@ class CanonicalReportSource:
 
     @staticmethod
     def _public_failure_reason(error_code: str) -> str:
+        if error_code == "upload_media_not_ready":
+            return "上传文件缺失、损坏或未通过完整性校验"
         if error_code == "asr_gpu_out_of_memory":
             return "语音转写 GPU 显存不足，帖子审核未完成"
         if error_code == "audit_content_blocked":
@@ -569,6 +633,8 @@ def _build_immutable_snapshot(
     if not rows:
         raise ValueError(f"no canonical rows for {task_id}")
     config = source.config(task_id)
+    upload_reader = getattr(source, 'upload_configuration', None)
+    upload_configuration = upload_reader(task_id) if callable(upload_reader) else None
     posts: list[SnapshotPost] = []
     findings: list[SnapshotFinding] = []
     evidences: list[SnapshotEvidence] = []
@@ -587,7 +653,8 @@ def _build_immutable_snapshot(
         finding_ref = make_finding_id(audit_result_id)
         canonical_key = str(row["content_key"] or row["content_id"] or audit_result_id)
         raw_item = read_verified_raw_item(
-            row["tc_raw_item_path"], expected_aweme_id=canonical_key
+            row["tc_raw_item_path"], expected_aweme_id=canonical_key,
+            identity_field="note_id" if upload_configuration is not None else "aweme_id"
         )
         raw_source_title = normalize_source_id(
             (raw_item or {}).get("title") or (raw_item or {}).get("desc")
@@ -671,6 +738,7 @@ def _build_immutable_snapshot(
                 )
             comments.append(
                 {
+                    **({key: source_comment[key] for key in ('media_contract_version', 'findings', 'coverage_summary', 'incomplete_with_confirmed_risk', 'audit_scope') if key in source_comment} if source_comment.get('media_contract_version') else {}),
                     "comment_id": comment_id,
                     "sec_uid": normalize_source_id(source_comment.get("sec_uid")),
                     "nickname": normalize_source_id(source_comment.get("nickname")),
@@ -705,10 +773,16 @@ def _build_immutable_snapshot(
                 "desc": result.get("desc") or "",
                 "desc_zh": result.get("desc_zh") or "",
                 "video_results": result.get("video_results") if isinstance(result.get("video_results"), list) else [],
+                **({"image_analyses": result["image_analyses"]} if isinstance(result.get("image_analyses"), list) else {}),
             },
             "raw_content_payload": result,
             "comments": comments,
         }
+        if upload_configuration is not None:
+            post_payload['upload_attachment'] = deepcopy(raw_item['upload_attachment'])
+            post_payload['upload_order'] = raw_item['upload_order']
+            post_payload['account_applicability'] = 'not_applicable'
+            post_payload['comment_applicability'] = 'not_applicable'
         geographic_reader = getattr(source, "geographic_context", None)
         detail_reader = getattr(source, 'single_post_context', None)
         detail = detail_reader(row) if callable(detail_reader) else None
@@ -755,8 +829,7 @@ def _build_immutable_snapshot(
             "raw_effective_result": result,
 
         }
-        if finding_payload["risk_level"] == "unknown" and finding_payload["decision"] == "review":
-            finding_payload.update(blocked_review_fields(result))
+        finding_payload.update(blocked_review_fields(result))
         if hasattr(source, "provenance_for_row"):
             finding_payload["source_provenance"] = source.provenance_for_row(row)
         findings.append(
@@ -818,6 +891,8 @@ def _build_immutable_snapshot(
         "source_task_identity": {
             "explicit_creator_target": source.has_explicit_creator_target(task_id),
             "creator_account": source.creator_account_identity(task_id),
+            **({"media_source": "upload", "upload_manifest": upload_configuration["upload_manifest"]}
+               if upload_configuration is not None else {}),
         },
         "canonical_posts": len(posts),
         "findings": len(findings),
@@ -858,6 +933,8 @@ def _build_immutable_snapshot(
         "evidence": [item.payload_hash for item in evidences],
         "relations": relation_hash,
     }
+    if upload_configuration is not None:
+        snapshot_body["source_coverage_hash"] = stable_hash(statistics["source_coverage"])
     if isinstance(coverage, dict):
         snapshot_body["source_configuration_hash"] = stable_hash(config)
     if geographic_coverage:

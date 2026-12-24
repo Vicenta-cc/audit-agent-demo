@@ -20,7 +20,7 @@ def normalize_source_text(value: Any) -> str:
 
 
 def read_verified_raw_item(
-    path_value: Any, *, expected_aweme_id: Any
+    path_value: Any, *, expected_aweme_id: Any, identity_field: str = "aweme_id"
 ) -> dict[str, Any] | None:
     """Read one linked raw item and reject missing or mismatched identity."""
 
@@ -40,10 +40,12 @@ def read_verified_raw_item(
     if not isinstance(item, dict):
         raise TypeError(f"raw item payload is not an object: {path}")
     expected = normalize_source_id(expected_aweme_id)
-    actual = normalize_source_id(item.get("aweme_id"))
+    if identity_field not in {"aweme_id", "note_id"}:
+        raise ValueError("unsupported raw source identity field")
+    actual = normalize_source_id(item.get(identity_field))
     if not expected or not actual or actual != expected:
         raise ValueError(
-            f"raw item aweme_id mismatch: expected {expected or 'non-empty'}, "
+            f"raw item {identity_field} mismatch: expected {expected or 'non-empty'}, "
             f"got {actual or 'missing'} at {path}"
         )
     return item

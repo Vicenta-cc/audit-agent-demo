@@ -1,0 +1,18 @@
+
+> xhs-audit-agent-frontend-v2@0.1.0 build
+> tsc --noEmit && vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 1998 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                     0.44 kB │ gzip:   0.34 kB
+dist/assets/index-vVdNw2ea.css    419.01 kB │ gzip:  68.94 kB
+dist/assets/index-BYmHOG7P.js   1,093.87 kB │ gzip: 328.33 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 1.24s

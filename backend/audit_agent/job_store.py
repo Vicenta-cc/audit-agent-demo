@@ -10,6 +10,8 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import Callable
 
+from backend.investigation_creation.execution_health import run_sql_transaction
+
 from .config import settings
 from .creator_url import account_identity_text, douyin_author_profile_url, douyin_numeric_user_id, douyin_sec_uid
 
@@ -46,6 +48,7 @@ JSON_FIELDS = {
     "rule_snapshot",
     "prompt_profile_snapshot",
     "geographic_plan",
+    "upload_manifest",
     "requested_config",
     "effective_config",
 }
@@ -55,6 +58,7 @@ JSON_OBJECT_FIELDS = {
     "rule_snapshot",
     "prompt_profile_snapshot",
     "geographic_plan",
+    "upload_manifest",
     "requested_config",
     "effective_config",
 }
@@ -85,6 +89,7 @@ JOB_SUMMARY_COLUMNS = ", ".join((
     "lexicon_keywords",
     "prompt_profile_snapshot",
     "geographic_plan",
+    "upload_manifest",
     "current_audit_config_revision_id",
     "creator_url",
     "creator_id",
@@ -124,9 +129,13 @@ class JobStore:
     def _connect(self) -> sqlite3.Connection:
         from backend.investigation_creation.execution_health import FencedConnection
         conn = sqlite3.connect(self.db_path, timeout=30, factory=FencedConnection)
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.row_factory = sqlite3.Row
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _init_db(self) -> None:
         # The API and the persistent worker share this file. WAL lets short
@@ -302,6 +311,8 @@ class JobStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN analysis_status TEXT NOT NULL DEFAULT 'pending'")
             if "geographic_plan" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN geographic_plan TEXT")
+            if "upload_manifest" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN upload_manifest TEXT")
             if "requested_config" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN requested_config TEXT NOT NULL DEFAULT '{}'")
             if "effective_config" not in columns:
@@ -479,7 +490,7 @@ class JobStore:
                     id, owner_user_id, status, crawl_status, analysis_status, platform, crawler_account_id, crawler_account_display_name,
                     display_name, crawl_mode, keyword, search_sort, keyword_source, lexicon_category,
                     library_ids, capabilities, scoring_template, rule_snapshot,
-                    lexicon_keywords, prompt_profile_snapshot, geographic_plan, current_audit_config_revision_id,
+                    lexicon_keywords, prompt_profile_snapshot, geographic_plan, upload_manifest, current_audit_config_revision_id,
                     creator_url, creator_id, start_page, crawl_checkpoint_page, crawl_checkpoint_keyword, max_notes,
                     max_total_notes, max_comments, max_concurrency, max_items_per_minute,
                     get_sub_comment, analyze_limit, auto_analyze, run_crawler,
@@ -487,7 +498,7 @@ class JobStore:
                     requested_config, effective_config, items, control,
                     error, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job["id"],
@@ -511,6 +522,7 @@ class JobStore:
                     json.dumps(job.get("lexicon_keywords") or [], ensure_ascii=False),
                     json.dumps(job.get("prompt_profile_snapshot") or {}, ensure_ascii=False),
                     json.dumps(job["geographic_plan"], ensure_ascii=False) if job.get("geographic_plan") is not None else None,
+                    json.dumps(job["upload_manifest"], ensure_ascii=False) if job.get("upload_manifest") is not None else None,
                     job.get("current_audit_config_revision_id"),
                     job.get("creator_url"),
                     job.get("creator_id"),
@@ -666,6 +678,8 @@ class JobStore:
             return [dict(row) for row in rows]
 
     def update(self, job_id: str, **kwargs) -> None:
+        if "upload_manifest" in kwargs:
+            raise ValueError("upload_manifest is immutable after job creation")
         if not kwargs:
             return
         status = str(kwargs.get("status") or "")
@@ -747,12 +761,15 @@ class JobStore:
         fields.append("updated_at = ?")
         values.append(now)
         values.append(job_id)
-        with self._lock, self._connect() as conn:
+        def write(conn):
             conn.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?", values)
+
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="job_database")
 
     def advance_creator_checkpoint(self, job_id: str, epoch: int, previous: str, updated: str) -> None:
         """Fence a completed page to the task attempt that actually ingested it."""
-        with self._lock, self._connect() as conn:
+        def write(conn):
             changed = conn.execute(
                 """UPDATE jobs SET creator_checkpoint = ? WHERE id = ?
                    AND COALESCE(creator_checkpoint, '') = ?
@@ -762,6 +779,9 @@ class JobStore:
             if changed.rowcount != 1:
                 raise RuntimeError("主页续抓断点已变更，请重新读取任务进度")
 
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="job_database")
+
     def control(self, job_id: str) -> dict:
         job = self.get(job_id)
         if not job:
@@ -769,7 +789,7 @@ class JobStore:
         return dict(job.get("control") or DEFAULT_CONTROL)
 
     def update_control(self, job_id: str, **kwargs) -> dict:
-        with self._lock, self._connect() as conn:
+        def write(conn):
             row = conn.execute("SELECT control FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(job_id)
@@ -781,6 +801,9 @@ class JobStore:
                 (json.dumps(control, ensure_ascii=False), now, job_id),
             )
             return dict(control)
+
+        return run_sql_transaction(self._connect, write, lock=self._lock,
+                                   reason="job_database")
 
     def log(
         self,
@@ -813,7 +836,7 @@ class JobStore:
                 default_action,
             ) = self._warning_metadata(message)
         resolved_retryable = default_retryable if retryable is None else retryable
-        with self._lock, self._connect() as conn:
+        def write(conn):
             conn.execute(
                 """INSERT INTO job_logs (
                        job_id, time, stage, level, message,
@@ -832,6 +855,9 @@ class JobStore:
                 ),
             )
             conn.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
+
+        run_sql_transaction(self._connect, write, lock=self._lock,
+                            reason="job_database")
 
     def archive(self, job_id: str) -> None:
         now = datetime.now().isoformat(timespec="seconds")
@@ -1669,6 +1695,9 @@ class JobStore:
         job["lexicon_keywords"] = self._loads_json(job.get("lexicon_keywords"), [])
         job["prompt_profile_snapshot"] = self._loads_json(job.get("prompt_profile_snapshot"), {})
         job["geographic_plan"] = self._loads_json(job.get("geographic_plan"), None)
+        upload_manifest = self._loads_json(job.pop("upload_manifest", None), None)
+        if upload_manifest is not None:
+            job["upload_manifest"] = upload_manifest
         job["requested_config"] = self._loads_json(job.get("requested_config"), {})
         job["effective_config"] = self._loads_json(job.get("effective_config"), {})
         if job.get("crawl_mode") == "detail":

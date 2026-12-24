@@ -311,7 +311,9 @@ function ReportSection({
             <tbody>
               <tr><th>审核决定</th><td>通过 {displayNumber(statistics.decision.pass)}</td><td>复审 {displayNumber(statistics.decision.review)}</td><td>拒绝 {displayNumber(statistics.decision.reject)}</td></tr>
               <tr><th>风险等级</th><td>高风险 {displayNumber(statistics.risk_level.high)}</td><td>中风险 {displayNumber(statistics.risk_level.medium)} · 低风险 {displayNumber(statistics.risk_level.low)}</td><td>无风险 {displayNumber(statistics.risk_level.none)}</td></tr>
-              <tr><th>评论审核</th><td colSpan={2}>已完成独立审核评论 {displayNumber(statistics.independently_reviewed_comments)}</td><td>评论自身风险 {displayNumber(statistics.comment_own_risk)}</td></tr>
+              {statistics.comments_applicability === "not_applicable"
+                ? <tr><th>评论审核</th><td colSpan={3}>不适用（上传素材不包含平台评论）</td></tr>
+                : <tr><th>评论审核</th><td colSpan={2}>已完成独立审核评论 {displayNumber(statistics.independently_reviewed_comments)}</td><td>评论自身风险 {displayNumber(statistics.comment_own_risk)}</td></tr>}
               <tr><th>审核材料</th><td>直接研判依据 {displayNumber(statistics.evidence.direct)}</td><td>辅助材料 {displayNumber(statistics.evidence.indirect)}</td><td>边界材料 {displayNumber(statistics.evidence.counter)}</td></tr>
             </tbody>
           </table>
@@ -340,12 +342,12 @@ function ReportSection({
         </section>
       );
     }
-    if (accounts.status === "unavailable") {
+    if (accounts.status === "unavailable" || accounts.status === "not_applicable") {
       return (
         <section id={sectionDomId(section.section_ref)} className="ethnic-report-section r31-report-section">
           <SectionHeading section={section} />
           <FormalParagraphs paragraphs={section.paragraphs} />
-          <p className="r31-availability-note">当前发布报告未提供结构化账号活动。</p>
+          <p className="r31-availability-note">{accounts.status === "not_applicable" ? "不适用（上传素材不包含平台账号信息）" : "当前发布报告未提供结构化账号活动。"}</p>
         </section>
       );
     }

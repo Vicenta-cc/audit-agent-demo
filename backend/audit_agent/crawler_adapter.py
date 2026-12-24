@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 from contextlib import ExitStack
+from functools import wraps
+from datetime import datetime, timezone
+from uuid import uuid4
 import json
 import os
 import shutil
@@ -18,6 +21,7 @@ from typing import Callable
 
 from .config import settings
 from .crawler_browser import account_browser_env, account_profile_owns_auth, scheduler_env, crawler_network_env
+from .crawler_child_outputs import ChildOutputSpool
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
@@ -32,6 +36,127 @@ ACCOUNT_AUTH_INVALID_MARKER = "ACCOUNT_AUTH_INVALID"
 # Bounded terminal publication after a risk notification, not a new request,
 # resource-wait budget, or lease extension. Cancellation/fencing still wins.
 _VERIFICATION_DRAIN_GRACE_SECONDS = 15.0
+
+
+class _CrawlerAttemptDiagnostics:
+    """Best-effort private records; never participate in execution decisions."""
+    def __init__(self, root):
+        self.root = Path(root)
+        self.directory = None
+        self.phase = "setup"
+        self.process = self.read_operation = self.route = None
+        self.record = {"version": 1, "started_at": datetime.now(timezone.utc).isoformat(), "exceptions": []}
+
+    def log_paths(self):
+        paths = tuple(self.root / name for name in
+                      ("mediacrawler_stdout.log", "mediacrawler_stderr.log"))
+        try:
+            directory = self.root / "crawler_attempts" / uuid4().hex
+            directory.mkdir(parents=True, mode=0o700)
+            self.directory = directory
+            self.record["attempt_id"] = directory.name
+            # Crash recovery evidence: preserve the preceding root logs before
+            # the unchanged business writer opens them with truncation.
+            self._archive_logs(prefix="previous_")
+        except Exception:
+            self.directory = None
+        return paths
+
+    def _archive_logs(self, *, prefix=""):
+        for name in ("mediacrawler_stdout.log", "mediacrawler_stderr.log"):
+            try:
+                source = self.root / name
+                if source.is_file():
+                    shutil.copyfile(source, self.directory / (prefix + name))
+            except Exception as error:
+                self.record.setdefault("archive_errors", []).append({
+                    "file": prefix + name, "type": type(error).__name__})
+
+    def error(self, error, role):
+        try:
+            frames = []
+            tb = error.__traceback__
+            while tb is not None:
+                frames.append({"file": tb.tb_frame.f_code.co_filename,
+                               "line": tb.tb_lineno, "function": tb.tb_frame.f_code.co_name})
+                tb = tb.tb_next
+            entry = {"role": role, "phase": self.phase,
+                     "type": type(error).__name__, "frames": frames}
+            if type(getattr(error, 'errno', None)) is int:
+                entry['errno'] = error.errno
+            cause = error.__cause__
+            if cause is not None:
+                entry['cause'] = {'type': type(cause).__name__}
+                if type(getattr(cause, 'errno', None)) is int:
+                    entry['cause']['errno'] = cause.errno
+            self.record["exceptions"].append(entry)
+        except Exception:
+            pass
+
+    def finish(self):
+        if self.directory is None:
+            return
+        try:
+            # The wrapped call has exited its log-file context. Copies never
+            # replace or alias paths consumed by CreatorPageReceipts/adapters.
+            self._archive_logs()
+            record = dict(self.record, phase=self.phase,
+                          returncode=getattr(self.process, "returncode", None))
+            candidate = getattr(self.read_operation, "_candidate", None)
+            record["read_receipt"] = ({key: candidate.get(key) for key in
+                ("status", "kind", "scope", "code", "cleanup_complete", "effect")}
+                if isinstance(candidate, dict) else None)
+            if record["read_receipt"] is not None:
+                code = record["read_receipt"].get("code")
+                if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", code):
+                    record["read_receipt"]["code"] = "UNCLASSIFIED"
+            record["read_drained"] = bool(getattr(self.read_operation, "_drained", False))
+            record["route"] = {"child_active": bool(getattr(self.route, "child_active", False)),
+                "account_risk_recorded": bool(getattr(self.route, "account_risk_recorded", False)),
+                "has_route_error": bool(getattr(self.route, "route_error", None))}
+            markers = ("REQUEST_SCHEDULER_WAIT_EXCEEDED", "PLATFORM_RATE_LIMITED",
+                       "ACCOUNT_VERIFY", "ACCOUNT_AUTH_INVALID", "COLLECTION_INCOMPLETE",
+                       "SUPPLEMENT_DEFERRED", "SCHEDULER_DATABASE_BUSY", "Traceback (most recent call last)")
+            found = set()
+            stderr = self.root / "mediacrawler_stderr.log"
+            if stderr.is_file():
+                with stderr.open(errors="replace") as source:
+                    for line in source:
+                        found.update(marker for marker in markers if marker in line)
+            record["stderr_markers"] = sorted(found)
+            temporary = self.directory / "diagnostic.tmp"
+            with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                           "w", encoding="utf-8") as output:
+                json.dump(record, output, ensure_ascii=False, indent=2)
+            temporary.replace(self.directory / "diagnostic.json")
+        except Exception:
+            pass
+
+
+def _record_crawler_attempt(function):
+    @wraps(function)
+    def wrapped(self, command, save_root, platform, *args, **kwargs):
+        diagnostic = _CrawlerAttemptDiagnostics(save_root)
+        try:
+            return function(self, command, save_root, platform, *args,
+                            _attempt_diagnostics=diagnostic, **kwargs)
+        except BaseException as error:
+            if diagnostic.directory is not None:
+                try:
+                    error.crawler_attempt_id = diagnostic.directory.name
+                except Exception:
+                    pass
+            diagnostic.error(error, "propagated")
+            seen = {id(error)}
+            context = error.__cause__ or error.__context__
+            while context is not None and id(context) not in seen and len(seen) < 16:
+                seen.add(id(context))
+                diagnostic.error(context, "exception_context")
+                context = context.__cause__ or context.__context__
+            raise
+        finally:
+            diagnostic.finish()
+    return wrapped
 
 
 class CrawlerAuthenticationError(RuntimeError):
@@ -94,10 +219,11 @@ class CrawlOutput:
     creators: list[dict] = field(default_factory=list)
     command: list[str] = field(default_factory=list)
     continuation: dict | None = None
+    creator_page: dict | None = None
 
 
 ProgressCallback = Callable[[int, int], None]
-ContentCallback = Callable[[list[dict], list[dict]], None]
+ContentCallback = Callable[[list[dict], list[dict]], bool | None]
 StopChecker = Callable[[], bool]
 StartedCallback = Callable[[], None]
 CheckpointCallback = Callable[[str, int], None]
@@ -226,6 +352,7 @@ class MediaCrawlerAdapter:
             if (identity := self._content_identity(item, platform))
         }
         streamed_ids = set(known_ids)
+        completed_media_items: dict[str, dict] = {}
         collected_by_term: dict[str, int] = {}
         for item in existing.contents:
             identity = self._content_identity(item, platform)
@@ -324,7 +451,7 @@ class MediaCrawlerAdapter:
                     ["--resume_keyword", resume_keyword, "--resume_page", str(resume_page)]
                 )
 
-            def relay_content(contents: list[dict], comments: list[dict]) -> None:
+            def relay_content(contents: list[dict], comments: list[dict]) -> bool | None:
                 if content_callback is None:
                     return
                 new_contents = []
@@ -332,10 +459,12 @@ class MediaCrawlerAdapter:
                     identity = self._content_identity(item, platform)
                     if not identity or identity in streamed_ids:
                         continue
-                    streamed_ids.add(identity)
                     new_contents.append(item)
                 if new_contents:
-                    content_callback(new_contents, comments)
+                    accepted = content_callback(new_contents, comments)
+                    if accepted is not False:
+                        streamed_ids.update(self._content_identity(item, platform) for item in new_contents)
+                    return accepted
 
             def relay_progress(_current: int, _target: int) -> None:
                 if progress_callback is None:
@@ -360,7 +489,14 @@ class MediaCrawlerAdapter:
             )
             crawler_started = True
             last_command = command
+            completed_media_items.update({self._content_identity(item, platform): item
+                for item in output.contents if hasattr(item, "media_handoff")})
             output = self._load_platform_output(save_root, platform)
+            # Reloading accumulated search rows must not discard the current
+            # command's parent-held readiness evidence for final delivery.
+            output.contents = [completed_media_items[self._content_identity(item, platform)]
+                if completed_media_items.get(self._content_identity(item, platform)) == item else item
+                for item in output.contents]
             known_ids = {
                 identity
                 for item in output.contents
@@ -411,6 +547,15 @@ class MediaCrawlerAdapter:
         commit_page: Callable[[str, bool], None] | None = None,
     ) -> CrawlOutput:
         self._validate_platform(platform)
+        from .crawler_read_operation import current_read_operation
+        operation = current_read_operation()
+        page_read = operation is not None and operation.identity.phase == "creator"
+        if operation is not None and not page_read:
+            raise ValueError("creator requires its own READ identity")
+        if page_read and (platform != "dy" or stream_items or content_callback is not None
+                          or committed_ids is not None or commit_page is not None
+                          or collect_comments or collect_media):
+            raise ValueError("creator page READ cannot deliver or collect details")
         max_items_per_minute, account_pacing = self._account_pacing(account_id, max_items_per_minute)
         effective_max_comments = max_comments if collect_comments else 0
         command = [
@@ -449,6 +594,8 @@ class MediaCrawlerAdapter:
         ]
         with ExitStack() as inputs:
             receipts = None
+            if page_read:
+                command.extend(["--dy_creator_resume_cursor", resume_cursor])
             if committed_ids is not None:
                 if platform != "dy" or not stream_items or content_callback is None or commit_page is None:
                     raise ValueError("creator resume requires a managed Douyin streaming task")
@@ -460,9 +607,11 @@ class MediaCrawlerAdapter:
                                 "--dy_creator_resume_cursor", resume_cursor])
                 receipts = CreatorPageReceipts(save_root, resume_cursor, committed_ids, commit_page)
 
-                def deliver(contents: list[dict], comments: list[dict]) -> None:
-                    content_callback(contents, comments)
-                    receipts.advance()
+                def deliver(contents: list[dict], comments: list[dict]) -> bool | None:
+                    accepted = content_callback(contents, comments)
+                    if accepted is not False:
+                        receipts.advance()
+                    return accepted
 
             output = self._run_command(
                 command=command,
@@ -477,9 +626,36 @@ class MediaCrawlerAdapter:
                 checkpoint_callback=checkpoint_callback,
                 account_id=account_id, route_context=route_context,
             )
+            if page_read:
+                pages = list((save_root / "douyin" / "collection_status").glob("*creator-page.json"))
+                if len(pages) != 1 or pages[0].is_symlink() or output.contents or output.comments:
+                    raise CrawlerCollectionIncompleteError("主页列表读取回执缺失或包含非列表数据")
+                from urllib.parse import urlsplit
+                target = urlsplit(creator_id).path.rstrip("/").rsplit("/", 1)[-1] if "://" in creator_id else creator_id
+                output.creator_page = self.validate_creator_page(
+                    json.loads(pages[0].read_text(encoding="utf-8")), target, resume_cursor)
             if receipts and len(committed_ids) < target and not receipts.exhausted and not (stop_checker and stop_checker()):
                 raise CrawlerCollectionIncompleteError("主页未读完且新作品未全部入库，已保存断点")
             return output
+
+    @staticmethod
+    def validate_creator_page(page, creator_id, cursor):
+        """Check a complete listing snapshot before delivery or durable replay."""
+        if (not isinstance(page, dict)
+                or set(page) != {"version", "creator_id", "cursor", "next_cursor", "exhausted", "ids"}
+                or type(page["version"]) is not int or page["version"] != 1
+                or page["creator_id"] != creator_id or page["cursor"] != cursor
+                or type(page["exhausted"]) is not bool
+                or not isinstance(page["next_cursor"], str)
+                or len(page["next_cursor"]) > 512
+                or not isinstance(page["ids"], list)
+                or any(not isinstance(key, str) or not key.isascii() or not key.isdigit()
+                       or len(key) > 128 for key in page["ids"])
+                or len(page["ids"]) != len(set(page["ids"]))
+                or (page["exhausted"] and page["next_cursor"] != "")
+                or (not page["exhausted"] and page["next_cursor"] in {"", cursor})):
+            raise CrawlerCollectionIncompleteError("主页列表读取回执与目标或分页不一致")
+        return page
 
     def run_detail(
         self,
@@ -502,6 +678,7 @@ class MediaCrawlerAdapter:
         collect_comments: bool = True,
         collect_media: bool = True,
         route_context=None,
+        status_callback: Callable[[str], None] | None = None,
     ) -> CrawlOutput:
         """Collect one post by ID with media and full comments; tag rows with the originating keyword."""
         self._validate_platform(platform)
@@ -549,14 +726,79 @@ class MediaCrawlerAdapter:
                 if self._content_identity(item, platform) == content_id:
                     tagged = dict(item)
                     tagged["source_keyword"] = source_keyword
+                    if hasattr(item, "media_handoff"):
+                        from .ordinary_comment_media import OrdinaryMediaItem
+                        tagged = OrdinaryMediaItem(tagged, item.media_handoff)
                     selected.append(tagged)
             return selected
+
+        # Diagnostics only: observe this fresh attempt without delivering partial
+        # rows or turning a logging failure into another crawler attempt.
+        observed_detail = False
+        observed_media = set()
+        last_comment_count = 0
+        last_comment_time = 0.0
+        last_observation_time = None
+
+        def report_status(message: str) -> None:
+            try:
+                status_callback(message)
+            except Exception:
+                pass
+
+        def observe_status(force: bool = False) -> None:
+            nonlocal observed_detail, last_comment_count, last_comment_time, last_observation_time
+            now = monotonic()
+            if not force and last_observation_time is not None and now - last_observation_time < 5:
+                return
+            last_observation_time = now
+            try:
+                from .ingestion import comment_content_identity
+                partial = self._load_platform_output(attempt_root, platform)
+                if not observed_detail and only_target(partial.contents):
+                    observed_detail = True
+                    report_status("已取得目标作品详情，正在完成本次采集")
+                if collect_media:
+                    status_root = attempt_root / PLATFORM_DATA_DIRS[platform] / "collection_status"
+                    for path in sorted(status_root.glob("*media-*.json")):
+                        try:
+                            record = json.loads(path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        if (not isinstance(record, dict) or record.get("platform") != platform
+                                or str(record.get("content_id")) != content_id
+                                or record.get("stage") != "media"):
+                            continue
+                        status = record.get("status")
+                        if status in {"complete", "failed"} and status not in observed_media:
+                            observed_media.add(status)
+                            report_status("目标作品媒体采集完成，尚未审核" if status == "complete"
+                                          else "目标作品媒体采集未完成，等待采集流程处理")
+                if collect_comments:
+                    count = len({str(row.get("comment_id") or json.dumps(row, sort_keys=True, ensure_ascii=False))
+                                 for row in partial.comments
+                                 if comment_content_identity(row, platform) == content_id})
+                    if count > last_comment_count and (force or now - last_comment_time >= 15):
+                        last_comment_count = count
+                        last_comment_time = now
+                        report_status(f"本次已采集评论 {count} 条（采集上限 {effective_max_comments} 条），尚未审核")
+            except Exception:
+                # Concurrent spool publication/malformed diagnostics cannot change
+                # the terminal receipt, cancellation, or recovery contract.
+                pass
+
+        def report_started() -> None:
+            if started_callback:
+                started_callback()
+            report_status("采集进程已启动，正在读取目标作品")
 
         output = self._run_command(
             command=command, save_root=attempt_root, platform=platform, max_notes=1,
             progress_callback=None, content_callback=None,
-            stop_checker=check_stopped, auth_state=auth_state, started_callback=started_callback,
+            stop_checker=check_stopped, auth_state=auth_state,
+            started_callback=report_started if status_callback else started_callback,
             checkpoint_callback=None, account_id=account_id, route_context=route_context,
+            **({"diagnostic_callback": observe_status} if status_callback else {}),
         )
         if check_stopped():
             return CrawlOutput(platform=platform, contents=[], comments=[], output_dir=attempt_root, command=command)
@@ -578,6 +820,16 @@ class MediaCrawlerAdapter:
             source = attempt_root / PLATFORM_DATA_DIRS[platform] / kind / content_id
             if source.is_dir():
                 shutil.copytree(source, save_root / PLATFORM_DATA_DIRS[platform] / kind / content_id, dirs_exist_ok=True)
+        evidence = getattr(output.contents[0], "media_handoff", None)
+        if evidence is not None:
+            # Keep the current-run receipt beside the already copied original
+            # media; the consumer checks both against the parent-held hashes.
+            source_receipt = attempt_root / evidence["receipt"]
+            if source_receipt.is_file():
+                target_receipt = save_root / evidence["receipt"]
+                target_receipt.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source_receipt, target_receipt)
+            output.contents[0].media_handoff = {**evidence, "root": str(save_root.resolve())}
         completed_dir = save_root / PLATFORM_DATA_DIRS[platform] / "detail_completed"
         completed_dir.mkdir(parents=True, exist_ok=True)
         receipt = completed_dir / (hashlib.sha256(content_id.encode()).hexdigest() + ".json")
@@ -679,6 +931,7 @@ class MediaCrawlerAdapter:
         checkpoint_callback: CheckpointCallback | None = None,
         account_id: str = "",
         route_context=None,
+        diagnostic_callback: Callable[[bool], None] | None = None,
     ) -> CrawlOutput:
         from backend.task_admission.resources import account_lease, file_lease
         while True:
@@ -712,6 +965,7 @@ class MediaCrawlerAdapter:
                                 command, save_root, platform, max_notes, progress_callback,
                                 content_callback, stop_checker, auth_state, started_callback,
                                 checkpoint_callback, account_id, bundle,
+                                **({"diagnostic_callback": diagnostic_callback} if diagnostic_callback else {}),
                             )
                         finally:
                             if owns_bundle:
@@ -730,6 +984,7 @@ class MediaCrawlerAdapter:
                         raise
             sleep(0.1)
 
+    @_record_crawler_attempt
     def _run_command_locked(
         self, command: list[str], save_root: Path, platform: str, max_notes: int,
         progress_callback: ProgressCallback | None, content_callback: ContentCallback | None,
@@ -738,12 +993,16 @@ class MediaCrawlerAdapter:
         checkpoint_callback: CheckpointCallback | None = None,
         account_id: str = "",
         route_context=None,
+        diagnostic_callback: Callable[[bool], None] | None = None,
+        _attempt_diagnostics=None,
     ) -> CrawlOutput:
         from .crawler_child_runtime import authority_for, child_environment, child_process_options, require_browser_available
         if platform == "dy":
             require_browser_available(account_id, store=getattr(route_context, "account_store", None))
         from .crawler_read_operation import current_read_operation, CrawlerReadError
         read_operation = current_read_operation()
+        diagnostic = _attempt_diagnostics
+        diagnostic.read_operation, diagnostic.route = read_operation, route_context
         if read_operation and platform != "dy":
             raise RuntimeError("TYPED_READ_PLATFORM_UNSUPPORTED")
         env = self._subprocess_env(auth_state, platform=platform, account_id=account_id)
@@ -761,13 +1020,13 @@ class MediaCrawlerAdapter:
         requested_save_root = save_root.expanduser().absolute()
         save_root = requested_save_root.resolve()
         save_root.mkdir(parents=True, exist_ok=True)
+        diagnostic.root = save_root
         spool = None
         completed = None
         route_pipe = receipt_pipe = authority = None
         stop_for_control = None
         try:
             if platform == "dy":
-                from .crawler_child_outputs import ChildOutputSpool
                 # Normalize only the parent-created destination argument. macOS gives
                 # tempfile paths under /var while their canonical root is /private/var.
                 command = list(command)
@@ -787,8 +1046,7 @@ class MediaCrawlerAdapter:
                 command = spool.rewrite_command(command)
                 command = spool.stage_inputs(command)
 
-            stdout_path = save_root / "mediacrawler_stdout.log"
-            stderr_path = save_root / "mediacrawler_stderr.log"
+            stdout_path, stderr_path = diagnostic.log_paths()
             with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_file, stderr_path.open(
                 "w", encoding="utf-8", errors="replace"
             ) as stderr_file:
@@ -828,6 +1086,7 @@ class MediaCrawlerAdapter:
                     env = child_environment(env)
                     env.update(authority.env)
                 try:
+                    diagnostic.phase = "launch"
                     completed = launch_crawler(
                         command,
                         pass_fds=tuple(set((*crawler_fds(), *(route_context.pass_fds if route_context else ()), *route_pipe.pass_fds, *(receipt_pipe.pass_fds if receipt_pipe else ()), *(authority.pass_fds if authority else ()), *(read_operation.pass_fds if read_operation else ())))),
@@ -841,11 +1100,14 @@ class MediaCrawlerAdapter:
                         start_new_session=os.name != "nt",
                         **(child_process_options() if platform == "dy" else {}),
                     )
+                    diagnostic.process = completed
                     if spool:
-                        spool.bind_process_group(completed.pid)
+                        spool.bind_process_group(completed)
                     if authority:
                         authority.bind_child(completed.pid)
-                except BaseException:
+                except BaseException as error:
+                    diagnostic.error(error, "launch")
+                    diagnostic.phase = "launch_cleanup"
                     if completed is not None:
                         from .crawler_route import _stop_probe_process_group
                         _stop_probe_process_group(completed)
@@ -900,6 +1162,18 @@ class MediaCrawlerAdapter:
                     nonlocal cleanup_failed
                     if not stop_reason:
                         stop_reason = reason
+                    if spool is not None and os.name == 'posix':
+                        # dy uses the same bounded group stop as final handoff,
+                        # including after leader exit. Keep other transports'
+                        # existing stop path and its separate wait limits below.
+                        from .crawler_route import _stop_probe_process_group
+                        try:
+                            _stop_probe_process_group(completed)
+                        except Exception as exc:
+                            diagnostic.error(exc, "cleanup")
+                            append_stop_error(f"process group cleanup failed: {type(exc).__name__}")
+                            cleanup_failed = True
+                        return
                     if completed.returncode is not None:
                         return
 
@@ -1017,11 +1291,14 @@ class MediaCrawlerAdapter:
                     return False
 
                 try:
+                    diagnostic.phase = "running"
                     if started_callback:
                         started_callback()
                     while completed.poll() is None:
                         if spool:
+                            diagnostic.phase = "spool_sync"
                             spool.sync()
+                        diagnostic.phase = "running"
                         if stop_for_control():
                             break
                         if route_context and getattr(route_context,'account_risk_recorded',False):
@@ -1040,18 +1317,22 @@ class MediaCrawlerAdapter:
                                 break
                             sleep(.1)
                             continue
+                        if diagnostic_callback:
+                            diagnostic_callback(False)
                         current_count = self._latest_content_count(save_root, platform)
                         if current_count != last_count:
                             last_count = current_count
                             if progress_callback:
                                 progress_callback(min(current_count, max_notes), max_notes)
                         if content_callback:
+                            diagnostic.phase = "stream_emit"
                             self._emit_new_content(
                                 save_root,
                                 platform,
                                 seen_content_ids,
                                 content_callback,
                                 creator_run,
+                                media_spool=spool,
                             )
                         if checkpoint_callback and stderr_path.exists():
                             try:
@@ -1067,23 +1348,29 @@ class MediaCrawlerAdapter:
                         from .crawler_route import _stop_probe_process_group, assert_profile_browser_stopped
                         _stop_probe_process_group(completed)
                         assert_profile_browser_stopped(account_id)
+                        diagnostic.phase = "spool_sync_final"
                         spool.sync_final()
                         stop_for_control()
                         if read_operation:
                             read_operation.capture_after_drain()
                         spool.cleanup()
+                    if diagnostic_callback:
+                        diagnostic_callback(True)
                     final_count = self._latest_content_count(save_root, platform)
                     if final_count != last_count and progress_callback:
                         progress_callback(min(final_count, max_notes), max_notes)
                     if content_callback:
+                        diagnostic.phase = "final_emit"
                         self._emit_new_content(
                             save_root,
                             platform,
                             seen_content_ids,
                             content_callback,
                             creator_run,
+                            media_spool=spool, final=True,
                         )
 
+                    diagnostic.phase = "classify"
                     if read_operation:
                         candidate = read_operation._candidate
                         # A risk-driven stop may follow an already-published
@@ -1103,6 +1390,7 @@ class MediaCrawlerAdapter:
                             raise CrawlerReadError(read_operation)
                         output = (self._load_platform_output(save_root, platform, creator_run)
                                   if creator_run else self.load_latest_output(save_root, platform))
+                        self._attach_current_media_evidence(output, spool)
                         output.command = command
                         return output
 
@@ -1124,26 +1412,32 @@ class MediaCrawlerAdapter:
 
                     output = (self._load_platform_output(save_root, platform, creator_run)
                               if creator_run else self.load_latest_output(save_root, platform))
+                    self._attach_current_media_evidence(output, spool)
                     output.command = command
                     return output
                 except BaseException as exc:
+                    diagnostic.error(exc, "primary")
                     operation_error = exc
                     raise
                 finally:
+                    diagnostic.phase = "cleanup"
                     if completed.returncode is None:
                         try:
                             stop_process("exception_cleanup")
                         except BaseException as cleanup_exc:
+                            diagnostic.error(cleanup_exc, "cleanup")
                             append_stop_error(f"cleanup failed: {cleanup_exc}")
                     if completed.returncode is None:
                         append_stop_error("process still running after cleanup")
                         cleanup_failed = True
                     if spool and completed.returncode is not None:
                         try:
-                            from .crawler_route import _stop_probe_process_group
+                            from .crawler_route import _stop_probe_process_group, assert_profile_browser_stopped
                             _stop_probe_process_group(completed)
+                            assert_profile_browser_stopped(account_id)
                             spool.cleanup(failed=True)
                         except (OSError, RuntimeError) as cleanup_exc:
+                            diagnostic.error(cleanup_exc, "cleanup")
                             append_stop_error(f"output cleanup failed: {type(cleanup_exc).__name__}")
                             cleanup_failed = True
                     route_pipe.close()
@@ -1161,12 +1455,17 @@ class MediaCrawlerAdapter:
                             f"MediaCrawler process cleanup failed: {stop_error}"
                         )
         finally:
+            active_error = sys.exc_info()[1]
+            if active_error is not None:
+                diagnostic.error(active_error, "before_outer_cleanup")
+            diagnostic.phase = "outer_cleanup"
             # Setup failures happen before the inner process-consumption cleanup.
             # Keep every private run and FD under this outer lifetime as well.
             try:
                 if completed is not None and spool:
-                    from .crawler_route import _stop_probe_process_group
+                    from .crawler_route import _stop_probe_process_group, assert_profile_browser_stopped
                     _stop_probe_process_group(completed)
+                    assert_profile_browser_stopped(account_id)
             finally:
                 if authority:
                     authority.close()
@@ -1182,6 +1481,7 @@ class MediaCrawlerAdapter:
             # Receipt/authority threads may report a fault while being joined.
             # Recheck after all finalizers, before exposing a reusable result.
             if stop_for_control is not None:
+                diagnostic.phase = "late_control"
                 try:
                     control_stopped = stop_for_control()
                 except BaseException:
@@ -1327,6 +1627,17 @@ class MediaCrawlerAdapter:
             return 0
         return len(self._read_jsonl(content_files[0]))
 
+    def _attach_current_media_evidence(self, output, spool):
+        if spool is None:
+            return
+        from .ordinary_comment_media import OrdinaryMediaItem, handoff_evidence
+        current = self._load_platform_output(output.output_dir, output.platform, spool.run_id)
+        current_items = {self._content_identity(item, output.platform): item for item in current.contents}
+        output.contents = [OrdinaryMediaItem(item, handoff_evidence(spool,
+            self._content_identity(item, output.platform), final=True))
+            if current_items.get(self._content_identity(item, output.platform)) == item else item
+            for item in output.contents]
+
     def _emit_new_content(
         self,
         save_root: Path,
@@ -1334,20 +1645,30 @@ class MediaCrawlerAdapter:
         seen_content_ids: set[str],
         callback: ContentCallback,
         creator_run: str = "",
+        *, media_spool=None, final=False,
     ) -> None:
         output = (self._load_platform_output(save_root, platform, creator_run)
                   if creator_run else self._load_platform_output(save_root, platform))
-        new_contents = []
+        current_items = ({self._content_identity(row, platform): row
+                          for row in self._load_platform_output(save_root, platform, media_spool.run_id).contents}
+                         if media_spool is not None else {})
+        delivered = False
         for item in output.contents:
             content_id = self._content_identity(item, platform)
             if not content_id or content_id in seen_content_ids:
                 continue
+            if media_spool is not None and current_items.get(content_id) == item:
+                from .ordinary_comment_media import OrdinaryMediaItem, handoff_evidence
+                item = OrdinaryMediaItem(item, handoff_evidence(
+                    media_spool, content_id, final=final))
+            # A pending current-run media transfer must remain eligible on the
+            # next spool poll. Other callbacks retain their existing None contract.
+            if callback([item], output.comments) is False:
+                # Preserve selection order while the first post finishes transfer.
+                return
             seen_content_ids.add(content_id)
-            new_contents.append(item)
-        if new_contents:
-            for item in new_contents:
-                callback([item], output.comments)
-        else:
+            delivered = True
+        if not delivered:
             callback([], output.comments)
 
     def _load_platform_output(self, save_root: Path, platform: str, creator_run: str = "") -> CrawlOutput:

@@ -56,6 +56,8 @@ import type { RiskLevel, TaskOutputItem } from "../../types/taskOutputs";
 import { formatDetailDateTime, getOutputKey, isNoRiskOutput, mapAuditResultToTaskOutput } from "./taskOutputUtils";
 import { evidenceSeconds, formatEvidenceTime, formatEvidenceRange, formatFramePosition, frameTimeRange } from "./evidenceTime";
 
+import { buildOcrText } from "./recognitionText";
+
 type EvidenceType = "text" | "ocr" | "asr" | "comment" | "vision";
 
 interface MediaItem {
@@ -121,7 +123,16 @@ export function TaskOutputDetailPage() {
   const [error, setError] = useState("");
   const [mediaIndex, setMediaIndex] = useState(0);
   const [activeEvidenceType, setActiveEvidenceType] = useState<EvidenceType>("text");
-  const [contentDialogOpen, setContentDialogOpen] = useState(false);
+  const [contentDialog, setContentDialog] = useState<"body" | "asr" | "ocr" | null>(null);
+  const contentTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const closeContentDialog = useCallback(() => {
+    setContentDialog(null);
+    contentTriggerRef.current?.focus();
+  }, []);
+  const openContentDialog = (kind: "body" | "asr" | "ocr", trigger: HTMLButtonElement) => {
+    contentTriggerRef.current = trigger;
+    setContentDialog(kind);
+  };
   const [commentsDrawerOpen, setCommentsDrawerOpen] = useState(false);
   const [linkDraft, setLinkDraft] = useState<FocusUserDraft | null>(null);
   const [savedLink, setSavedLink] = useState<SavedFocusUser | null>(null);
@@ -185,7 +196,8 @@ export function TaskOutputDetailPage() {
   const originalText = useMemo(() => (detail ? buildOriginalText(detail.audit_result) : ""), [detail]);
   const translatedText = useMemo(() => (detail ? buildTranslatedText(detail.audit_result) : ""), [detail]);
   const transcript = useMemo(() => (detail ? buildTranscript(detail.audit_result) : { source: "", translation: "" }), [detail]);
-  const comments = useMemo(() => (detail ? normalizeComments(detail.audit_result.comments || []) : []), [detail]);
+  const ocrText = useMemo(() => buildOcrText(detail?.audit_result || {}), [detail]);
+  const comments = useMemo(() => (detail ? normalizeComments(detail.audit_result.comments || [], String(detail.audit_result.job_id || "")) : []), [detail]);
   const visibleComments = comments.slice(0, INITIAL_COMMENT_RENDER_COUNT);
   const currentMedia = mediaItems.length ? mediaItems[Math.min(mediaIndex, mediaItems.length - 1)] : null;
 
@@ -199,7 +211,7 @@ export function TaskOutputDetailPage() {
 
   useEffect(() => {
     setMediaIndex(0);
-    setContentDialogOpen(false);
+    setContentDialog(null);
     setCommentsDrawerOpen(false);
   }, [outputId]);
 
@@ -208,13 +220,13 @@ export function TaskOutputDetailPage() {
   }, [activeEvidenceType]);
 
   useEffect(() => {
-    if (!contentDialogOpen) return;
+    if (!contentDialog) return;
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setContentDialogOpen(false);
+      if (event.key === "Escape") closeContentDialog();
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [contentDialogOpen]);
+  }, [contentDialog, closeContentDialog]);
 
   useEffect(() => {
     if (pendingSeek === null || !videoRef.current || currentMedia?.type !== "video") return;
@@ -482,7 +494,7 @@ export function TaskOutputDetailPage() {
           </div>
 
           <div className="detail-content-previews">
-            <button className="detail-content-preview" type="button" aria-haspopup="dialog" onClick={() => setContentDialogOpen(true)}>
+            <button className="detail-content-preview" type="button" aria-haspopup="dialog" onClick={(event) => openContentDialog("body", event.currentTarget)}>
               <span className="detail-content-preview-head">
                 <strong>正文</strong>
                 <ChevronRight size={15} />
@@ -498,21 +510,27 @@ export function TaskOutputDetailPage() {
               ) : null}
             </button>
 
-            {transcript.source || transcript.translation ? (
-              <button className="detail-content-preview detail-transcript-preview" type="button" aria-haspopup="dialog" onClick={() => setContentDialogOpen(true)}>
-                <span className="detail-content-preview-head">
-                  <strong>音视频 ASR</strong>
-                  <ChevronRight size={15} />
-                </span>
-                {transcript.source ? <span className="detail-content-preview-copy">{transcript.source}</span> : null}
-                {transcript.translation ? (
-                  <span className="detail-content-preview-translation">
-                    <strong>中文译文</strong>
-                    <span>{transcript.translation}</span>
+            <div className={`detail-recognition-previews${transcript.source || transcript.translation ? "" : " is-single"}`}>
+              {transcript.source || transcript.translation ? (
+                <button className="detail-content-preview detail-transcript-preview" type="button" aria-haspopup="dialog" onClick={(event) => openContentDialog("asr", event.currentTarget)}>
+                  <span className="detail-content-preview-head">
+                    <strong>音视频 ASR</strong>
+                    <ChevronRight size={15} />
                   </span>
-                ) : null}
+                  {transcript.source ? <span className="detail-content-preview-copy">{transcript.source}</span> : null}
+                  {transcript.translation ? (
+                    <span className="detail-content-preview-translation">
+                      <strong>中文译文</strong>
+                      <span>{transcript.translation}</span>
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
+              <button className="detail-content-preview detail-ocr-preview" type="button" aria-haspopup="dialog" onClick={(event) => openContentDialog("ocr", event.currentTarget)}>
+                <span className="detail-content-preview-head"><strong>画面 OCR</strong><ChevronRight size={15} /></span>
+                <span className="detail-content-preview-copy">{ocrText.preview}</span>
               </button>
-            ) : null}
+            </div>
           </div>
         </article>
 
@@ -606,48 +624,59 @@ export function TaskOutputDetailPage() {
         </article>
       </section>
 
-      {contentDialogOpen ? (
+      {contentDialog ? (
         <div className="detail-transcript-backdrop" role="presentation" onMouseDown={(event) => {
-          if (event.currentTarget === event.target) setContentDialogOpen(false);
+          if (event.currentTarget === event.target) closeContentDialog();
         }}>
           <section className="detail-transcript-dialog" role="dialog" aria-modal="true" aria-labelledby="detail-transcript-title">
             <header>
               <div>
                 <span>原始内容</span>
-                <h2 id="detail-transcript-title">正文与音视频文字</h2>
+                <h2 id="detail-transcript-title">{contentDialog === "ocr" ? "画面 OCR 原文" : contentDialog === "asr" ? "音视频 ASR 原文" : "正文原文"}</h2>
               </div>
-              <IconButton type="button" aria-label="关闭文字详情" onClick={() => setContentDialogOpen(false)}>
+              <IconButton type="button" aria-label="关闭文字详情" onClick={closeContentDialog} autoFocus>
                 <X size={19} />
               </IconButton>
             </header>
-            <div className="detail-transcript-body">
-              {originalText ? (
+            <div className="detail-transcript-body is-single-column">
+              {contentDialog === "body" && originalText ? (
                 <section>
                   <h3>正文原文</h3>
                   <p dir="auto">{originalText}</p>
                 </section>
               ) : null}
-              {translatedText ? (
+              {contentDialog === "body" && translatedText ? (
                 <section>
                   <h3>正文中文译文</h3>
                   <p dir="auto">{translatedText}</p>
                 </section>
               ) : null}
-              {transcript.source ? (
+              {contentDialog === "asr" && transcript.source ? (
                 <section>
                   <h3>音视频 ASR 原文</h3>
                   <p dir="auto">{transcript.source}</p>
                 </section>
               ) : null}
-              {transcript.translation ? (
+              {contentDialog === "asr" && transcript.translation ? (
                 <section>
                   <h3>音视频 ASR 中文译文</h3>
                   <p dir="auto">{transcript.translation}</p>
                 </section>
               ) : null}
-              {!originalText && !translatedText && !transcript.source && !transcript.translation ? (
-                <div className="detail-transcript-empty">暂无可展示的正文或音视频文字</div>
-              ) : null}
+              {contentDialog === "body" && !originalText && !translatedText ? <div className="detail-transcript-empty">暂无原文正文</div> : null}
+              {contentDialog === "asr" && !transcript.source && !transcript.translation ? <div className="detail-transcript-empty">暂无音视频转写文字</div> : null}
+              {contentDialog === "ocr" ? ocrText.entries.length ? (
+                <dl className="detail-ocr-text-list">
+                  {ocrText.entries.map(entry => <div className="detail-ocr-text-row" key={entry.id}>
+                    <dt>{entry.label}</dt>
+                    <dd>
+                      {entry.source ? <p dir="auto">{entry.source}</p> : null}
+                      {entry.translation ? <div className="detail-ocr-translation"><h3>中文译文</h3><p dir="auto">{entry.translation}</p></div> : null}
+                      {entry.message ? <p className="detail-ocr-text-status">{entry.message}</p> : null}
+                    </dd>
+                  </div>)}
+                </dl>
+              ) : <div className="detail-transcript-empty">{ocrText.emptyMessage}</div> : null}
             </div>
           </section>
         </div>
@@ -751,22 +780,30 @@ function CommentBody({ comment }: { comment: DetailComment }) {
         {comment.pictures.map((url, index) => <CommentPicture key={url} url={url} index={index} />)}
       </div>
     )}
+    {comment.raw.coverage_summary?.description && <p>{comment.raw.coverage_summary.description}</p>}
+    {confirmedFindings(comment.raw).map(finding => <p key={finding.evidence_id}>已确认风险 · {finding.rule_id} · {finding.reason} {finding.visual_quote} {finding.frame_ids?.join("、")}</p>)}
+    {comment.raw.media_audits?.filter(media => media.audit_status !== "completed").map(media => <p key={media.resource_id}>附件未完成：{media.error || media.reason || "未取得有效审核结果"}</p>)}
     {comment.auditStatus === "failed" && <p className="detail-comment-audit-failed">本条未完成审核，不计为 0 分</p>}
   </>;
 }
 
-function CommentRiskBadge({ comment }: { comment: DetailComment }) {
+export function CommentRiskBadge({ comment }: { comment: DetailComment }) {
   const status = evidenceStatus(comment.riskLevel);
   let label = comment.auditStatus === "failed" ? "审核失败" : "未审核";
   if (comment.auditStatus === "image_unreviewed") label = "图片未审核";
-  if (comment.auditStatus === "completed" && comment.riskScore !== null) {
+  if (comment.riskScore !== null) {
     label = `${comment.riskScore}分 · ${status.label.replace("证据", "")}`;
   }
-  const tone = comment.auditStatus === "completed" && comment.riskScore !== null ? status.tone : "pending";
-  return <span className={`detail-comment-risk status-${tone}`}>{label}</span>;
+  const tone = comment.riskScore !== null ? status.tone : "pending";
+  return <><span className={`detail-comment-risk status-${tone}`}>{label}</span>{comment.auditStatus === "failed" && comment.riskScore !== null && <span className="detail-comment-risk status-pending">审核失败</span>}</>;
 }
 
 type CommentRiskFilter = "all" | "high" | "medium" | "review" | "safe" | "failed";
+
+export function matchesCommentRisk(comment: DetailComment, filter: CommentRiskFilter) {
+  const tone = comment.riskScore !== null ? evidenceStatus(comment.riskLevel).tone : "pending";
+  return filter === "all" || (filter === "failed" ? comment.auditStatus === "failed" : tone === filter);
+}
 
 function CommentReviewDrawer({
   comments,
@@ -785,10 +822,7 @@ function CommentReviewDrawer({
   const [riskFilter, setRiskFilter] = useState<CommentRiskFilter>("all");
   const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
   const filteredComments = useMemo(() => comments.filter((comment) => {
-    const tone = comment.auditStatus === "completed" ? evidenceStatus(comment.riskLevel).tone : "pending";
-    const matchesRisk = riskFilter === "all"
-      || (riskFilter === "failed" ? comment.auditStatus === "failed" : comment.auditStatus !== "failed" && tone === riskFilter);
-    if (!matchesRisk) return false;
+    if (!matchesCommentRisk(comment, riskFilter)) return false;
     if (!normalizedQuery) return true;
     return [comment.name, comment.content, comment.translation, comment.region]
       .some((value) => value.toLocaleLowerCase("zh-CN").includes(normalizedQuery));
@@ -970,6 +1004,17 @@ function EvidenceDetail({
             <div><dt>评论ID</dt><dd>{commentId}</dd></div>
             <div><dt>评论原文</dt><dd>{content}</dd></div>
             {evidence.translation_zh ? <div><dt>中文译文</dt><dd>{evidence.translation_zh}</dd></div> : null}
+            {comment && comment.pictures.length > 0 ? (
+              <div>
+                <dt>评论图片</dt>
+                <dd>
+                  <div className="detail-comment-pictures">
+                    {comment.pictures.map((url, pictureIndex) => <CommentPicture key={url} url={url} index={pictureIndex} />)}
+                  </div>
+                  {comment.raw.coverage_summary?.description ? <p>{comment.raw.coverage_summary.description}</p> : null}
+                </dd>
+              </div>
+            ) : null}
           </>
         ) : null}
         {type === "text" || type === "vision" ? <div><dt>{type === "vision" ? "画面描述" : "原文"}</dt><dd>{content}</dd></div> : null}
@@ -1173,17 +1218,33 @@ function buildTranscript(result: AuditResult): DetailTranscript {
   };
 }
 
-function commentPictures(value: AuditComment["pictures"]): string[] {
+function commentPictures(value: AuditComment["pictures"], mediaAudits: AuditComment["media_audits"], jobId: string): string[] {
   // The crawler stores comma-delimited URLs. A comma inside a signed URL is significant.
-  const candidates = typeof value === "string" ? value.split(/,\s*(?=https?:\/\/)/i) : value;
+  let candidates: unknown = value;
+  if (typeof value === "string") {
+    try {
+      candidates = JSON.parse(value);
+    } catch {
+      candidates = value.split(/,\s*(?=https?:\/\/)/i);
+    }
+  }
   if (!Array.isArray(candidates)) return [];
   const urls = new Set<string>();
-  for (const candidate of candidates) {
+  // Execution records one receipt per source attachment, including failures.
+  // Pair before filtering/deduplication; an incomplete list cannot establish that mapping.
+  const alignedMedia = mediaAudits?.length === candidates.length ? mediaAudits : [];
+  for (const [index, candidate] of candidates.entries()) {
     if (typeof candidate !== "string") continue;
     const url = candidate.trim();
     try {
       const parsed = new URL(url);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") urls.add(parsed.href);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        const media = alignedMedia[index];
+        const preview = media?.source_format === "HEIC" && media.coverage === "primary_image" && media.asset_rel
+          && (jobId || media.asset_rel.startsWith("/api/"))
+          ? resolveMediaUrl(jobId, media.asset_rel) : "";
+        urls.add(preview || parsed.href);
+      }
     } catch {
       continue;
     }
@@ -1191,19 +1252,29 @@ function commentPictures(value: AuditComment["pictures"]): string[] {
   return [...urls];
 }
 
-function normalizeComments(comments: AuditComment[]): DetailComment[] {
+function confirmedFindings(comment: AuditComment) {
+  return comment.media_contract_version === "comment-media-v1"
+    ? (comment.findings || []).filter(f => f.audit_status === "completed"
+      && f.comment_id === comment.comment_id && f.rule_id
+      && f.evidence_id.startsWith(`comment:${comment.comment_id}/finding:`)
+      && ["low", "medium", "high"].includes(f.risk_level)) : [];
+}
+
+export function normalizeComments(comments: AuditComment[], jobId = ""): DetailComment[] {
   return comments
     .flatMap((comment, index) => {
       const content = firstText(comment.content, comment.text, comment.source_text);
       const translation = firstText(comment.translation_zh);
-      const pictures = commentPictures(comment.pictures);
+      const pictures = commentPictures(comment.pictures, comment.media_contract_version === "comment-media-v1" ? comment.media_audits : [], jobId);
       if (!content && !translation && pictures.length === 0) return [];
       const auditStatus = !content && pictures.length > 0 && comment.audit_source === "local_empty"
         ? "image_unreviewed"
         : firstText(comment.audit_status, "pending");
       const name = firstText(comment.nickname, comment.user_name, comment.user_unique_id, comment.short_user_id, comment.user_id, "评论用户");
       const rawIdentity = firstText(comment.sec_uid, comment.user_id, comment.user_unique_id, comment.short_user_id, name);
-      const riskScore = auditStatus === "completed" && comment.risk_score != null && Number.isFinite(Number(comment.risk_score))
+      const rank: Record<string, number> = { low: 30, medium: 60, high: 90 };
+      const child = confirmedFindings(comment).sort((a, b) => rank[b.risk_level] - rank[a.risk_level])[0];
+      const riskScore = child ? rank[child.risk_level] : auditStatus === "completed" && comment.risk_score != null && Number.isFinite(Number(comment.risk_score))
         ? Number(comment.risk_score)
         : null;
       return [{
@@ -1219,7 +1290,7 @@ function normalizeComments(comments: AuditComment[]): DetailComment[] {
         pictures,
         auditStatus,
         riskScore,
-        riskLevel: firstText(comment.risk_level, riskScore !== null ? "none" : "unknown"),
+        riskLevel: firstText(child?.risk_level, comment.risk_level, riskScore !== null ? "none" : "unknown"),
         raw: comment
       }];
     })
@@ -1227,12 +1298,14 @@ function normalizeComments(comments: AuditComment[]): DetailComment[] {
 }
 
 function resolveEvidenceComment(evidence: AuditEvidenceGroupItem, comments: DetailComment[]): DetailComment | null {
-  const evidenceId = firstText(evidence.comment_id, evidence.id?.replace(/^comment:/, ""));
-  const exactMatch = evidenceId ? comments.find((comment) => comment.id === evidenceId) : undefined;
+  const commentId = firstText(evidence.comment_id, evidence.id?.startsWith("comment:") ? evidence.id.slice(8).split("/finding:")[0] : "");
+  if (commentId) return comments.find((comment) => comment.id === commentId) || null;
+  const exactMatch = comments.find((comment) => comment.id === evidence.id);
   if (exactMatch) return exactMatch;
 
   const content = firstText(evidence.content, evidence.text);
-  return (content && comments.find((comment) => comment.content === content)) || null;
+  const matches = content ? comments.filter((comment) => comment.content === content) : [];
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function buildCommentRelationContext(result: AuditResult, comment: DetailComment) {

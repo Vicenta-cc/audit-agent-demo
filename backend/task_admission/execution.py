@@ -20,6 +20,28 @@ def collection_recovery_protocol(payload):
         return None
     if payload.get("crawl_mode") == "search":
         return protocol if (protocol == 2) == bool(payload.get("geographic_plan")) else None
+    if payload.get("crawl_mode") == "creator":
+        if (protocol != 1 or payload.get("geographic_plan") is not None
+                or any(payload.get(key) for key in ("keyword", "post_url", "lexicon_keywords",
+                                                    "lexicon_category", "library_ids"))
+                or payload.get("keyword_source", "keyword") != "keyword"
+                or any(type(payload.get(key)) is not int or payload[key] < minimum
+                       for key, minimum in (("max_notes", 1), ("max_total_notes", 1), ("analyze_limit", 0)))):
+            return None
+        from urllib.parse import urlsplit
+        from backend.audit_agent.creator_url import validate_creator_url
+        target = payload.get("creator_url") or payload.get("creator_id")
+        if not isinstance(target, str):
+            return None
+        try:
+            if validate_creator_url("dy", target) != target:
+                return None
+            creator_id = urlsplit(target).path.rstrip("/").rsplit("/", 1)[-1]
+            if payload.get("creator_id") not in (None, "", target, creator_id):
+                return None
+            return 1
+        except ValueError:
+            return None
     if (payload.get("crawl_mode") != "detail" or protocol != 1
             or payload.get("geographic_plan") is not None
             or any(type(payload.get(key)) is not int or payload[key] != 1
@@ -154,13 +176,23 @@ def launch_crawler(command, **kwargs):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (OSError, ValueError) as exc:
             raise AdmissionError("采集账号锁失效。", code="EXECUTION_FENCED") from exc
-        first = store.collection_launch(task_id, token, account_id=identity.account_id,
-                                        operation_identity=intent, account_db=database)
+        from .store import CollectionLaunchUncommitted
+        try:
+            first = store.collection_launch(task_id, token, account_id=identity.account_id,
+                                            operation_identity=intent, account_db=database)
+        except CollectionLaunchUncommitted as error:
+            from backend.audit_agent.crawler_route import get_current_route_context
+            route = get_current_route_context()
+            if route is not None and error.operation_identity == intent:
+                read_operation.register_uncommitted_launch(error, route=route, health=health)
+            raise
         health.check()
     elif execution:
         store, task_id, token = execution
         first = store.collection_launch(task_id, token)
     try:
+        if read_operation is not None:
+            read_operation._popen_entered = True
         return subprocess.Popen(command, **kwargs)
     except OSError:
         if execution:

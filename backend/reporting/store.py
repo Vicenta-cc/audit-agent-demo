@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import Counter
+from contextlib import closing, nullcontext
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,7 @@ from uuid import uuid4
 
 from backend.audit_agent.config import settings
 from backend.domain.identity import stable_hash
+from backend.investigation_creation.execution_health import run_sql_transaction
 from backend.reporting.errors import PublishedReportImmutableError, ReportGenerationError
 from backend.reporting.identity import make_report_claim_id
 
@@ -27,8 +30,12 @@ class ReportStore:
     def _connect(self) -> sqlite3.Connection:
         from backend.investigation_creation.execution_health import FencedConnection
         connection = sqlite3.connect(self.db_path, factory=FencedConnection)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
     def _init_db(self) -> None:
@@ -691,8 +698,8 @@ class ReportStore:
 
     def create_generation(self, task_id: str, *, model: str, prompt_version: str) -> dict[str, Any]:
         now = utc_now()
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+
+        def write(connection: sqlite3.Connection):
             report_row = connection.execute(
                 "SELECT * FROM reports WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -733,6 +740,11 @@ class ReportStore:
             connection.execute(
                 "UPDATE reports SET updated_at = ? WHERE id = ?", (now, report_id)
             )
+            return report_id, version_id, run_id, version_number
+
+        report_id, version_id, run_id, version_number = run_sql_transaction(
+            self._connect, write, reason="report_database",
+        )
         return {
             "run_id": run_id,
             "report_id": report_id,
@@ -743,14 +755,26 @@ class ReportStore:
             "prompt_version": prompt_version,
         }
 
-    def save_source_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def save_source_snapshot(
+        self,
+        payload: dict[str, Any],
+        *,
+        payloads: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
         version_id = str(payload["report_version_id"])
         existing = self.get_source_snapshot(version_id)
         if existing:
             if existing["snapshot_hash"] != payload["snapshot_hash"]:
                 raise ReportGenerationError("source snapshot already exists with a different hash")
+            if payloads is not None:
+                # An older interrupted two-step write must fail closed, not be repaired
+                # from potentially changed live data.
+                self.load_immutable_snapshot(version_id)
             return existing
-        with self._connect() as connection:
+        payload = deepcopy(payload)
+        payloads = deepcopy(payloads)
+
+        def write(connection: sqlite3.Connection):
             connection.execute(
                 """
                 INSERT INTO report_source_snapshots (
@@ -783,10 +807,14 @@ class ReportStore:
                 "UPDATE report_versions SET source_snapshot_id = ? WHERE id = ? AND status = 'draft'",
                 (payload["snapshot_id"], version_id),
             )
+            if payloads is not None:
+                self._write_snapshot_payloads(connection, version_id, **payloads)
+
+        run_sql_transaction(self._connect, write, reason="report_database")
         return self.get_source_snapshot(version_id) or {}
 
-    def get_source_snapshot(self, report_version_id: str) -> dict[str, Any] | None:
-        with self._connect() as connection:
+    def get_source_snapshot(self, report_version_id: str, *, connection: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        with closing(self._connect()) if connection is None else nullcontext(connection) as connection:
             row = connection.execute(
                 "SELECT * FROM report_source_snapshots WHERE report_version_id = ?",
                 (report_version_id,),
@@ -813,52 +841,69 @@ class ReportStore:
         evidence: list[dict[str, Any]],
     ) -> None:
         """Persist the complete immutable payload behind a source snapshot."""
-        with self._connect() as connection:
-            for item in posts:
-                connection.execute(
-                    """
-                    INSERT INTO report_snapshot_posts
-                        (id, report_version_id, post_ref, canonical_key, revision, payload_json, payload_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(report_version_id, post_ref) DO NOTHING
-                    """,
-                    (
-                        f"snapshot-post:{uuid4().hex}", report_version_id, item["ref"],
-                        item["canonical_key"], item["revision"], self._json(item["payload"]), item["payload_hash"],
-                    ),
-                )
-            for item in findings:
-                connection.execute(
-                    """
-                    INSERT INTO report_snapshot_findings
-                        (id, report_version_id, finding_ref, audit_result_id, post_ref, payload_json, payload_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(report_version_id, finding_ref) DO NOTHING
-                    """,
-                    (
-                        f"snapshot-finding:{uuid4().hex}", report_version_id, item["ref"],
-                        int(item["audit_result_id"]), item["post_ref"], self._json(item["payload"]), item["payload_hash"],
-                    ),
-                )
-            for item in evidence:
-                connection.execute(
-                    """
-                    INSERT INTO report_snapshot_evidence
-                        (id, report_version_id, evidence_ref, audit_result_id, post_ref, finding_ref,
-                         support_type, source_formats_json, payload_json, payload_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(report_version_id, evidence_ref) DO NOTHING
-                    """,
-                    (
-                        f"snapshot-evidence:{uuid4().hex}", report_version_id, item["ref"],
-                        int(item["audit_result_id"]), item["post_ref"], item["finding_ref"],
-                        item["support_type"], self._json(item["source_formats"]),
-                        self._json(item["payload"]), item["payload_hash"],
-                    ),
-                )
+        posts, findings, evidence = deepcopy((posts, findings, evidence))
 
-    def list_snapshot_payloads(self, report_version_id: str) -> dict[str, list[dict[str, Any]]]:
-        with self._connect() as connection:
+        def write(connection: sqlite3.Connection):
+            self._write_snapshot_payloads(
+                connection, report_version_id, posts=posts, findings=findings, evidence=evidence,
+            )
+
+        run_sql_transaction(self._connect, write, reason="report_database")
+
+    def _write_snapshot_payloads(
+        self,
+        connection: sqlite3.Connection,
+        report_version_id: str,
+        *,
+        posts: list[dict[str, Any]],
+        findings: list[dict[str, Any]],
+        evidence: list[dict[str, Any]],
+    ) -> None:
+        for item in posts:
+            connection.execute(
+                """
+                INSERT INTO report_snapshot_posts
+                    (id, report_version_id, post_ref, canonical_key, revision, payload_json, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_version_id, post_ref) DO NOTHING
+                """,
+                (
+                    f"snapshot-post:{uuid4().hex}", report_version_id, item["ref"],
+                    item["canonical_key"], item["revision"], self._json(item["payload"]), item["payload_hash"],
+                ),
+            )
+        for item in findings:
+            connection.execute(
+                """
+                INSERT INTO report_snapshot_findings
+                    (id, report_version_id, finding_ref, audit_result_id, post_ref, payload_json, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_version_id, finding_ref) DO NOTHING
+                """,
+                (
+                    f"snapshot-finding:{uuid4().hex}", report_version_id, item["ref"],
+                    int(item["audit_result_id"]), item["post_ref"], self._json(item["payload"]), item["payload_hash"],
+                ),
+            )
+        for item in evidence:
+            connection.execute(
+                """
+                INSERT INTO report_snapshot_evidence
+                    (id, report_version_id, evidence_ref, audit_result_id, post_ref, finding_ref,
+                     support_type, source_formats_json, payload_json, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_version_id, evidence_ref) DO NOTHING
+                """,
+                (
+                    f"snapshot-evidence:{uuid4().hex}", report_version_id, item["ref"],
+                    int(item["audit_result_id"]), item["post_ref"], item["finding_ref"],
+                    item["support_type"], self._json(item["source_formats"]),
+                    self._json(item["payload"]), item["payload_hash"],
+                ),
+            )
+
+    def list_snapshot_payloads(self, report_version_id: str, *, connection: sqlite3.Connection | None = None) -> dict[str, list[dict[str, Any]]]:
+        with closing(self._connect()) if connection is None else nullcontext(connection) as connection:
             posts = connection.execute(
                 "SELECT * FROM report_snapshot_posts WHERE report_version_id = ? ORDER BY rowid",
                 (report_version_id,),
@@ -877,8 +922,8 @@ class ReportStore:
             "evidence": [self._decode_json_fields(dict(row), ("source_formats_json", "payload_json")) for row in evidence],
         }
 
-    def load_immutable_snapshot(self, report_version_id: str) -> Any:
-        """Rehydrate the frozen report Snapshot without consulting live domain data."""
+    def load_immutable_snapshot(self, report_version_id: str, *, connection: sqlite3.Connection | None = None) -> Any:
+        """Rehydrate frozen data; a supplied connection is borrowed, never closed."""
         from backend.reporting.integration_source import (
             ImmutableReportSnapshot,
             SnapshotEvidence,
@@ -886,10 +931,10 @@ class ReportStore:
             SnapshotPost,
         )
 
-        manifest = self.get_source_snapshot(report_version_id)
+        manifest = self.get_source_snapshot(report_version_id, connection=connection)
         if manifest is None:
             raise ReportGenerationError("report source snapshot is missing")
-        payloads = self.list_snapshot_payloads(report_version_id)
+        payloads = self.list_snapshot_payloads(report_version_id, connection=connection)
         if not payloads["posts"] or not payloads["findings"]:
             raise ReportGenerationError("report source snapshot payloads are incomplete")
         posts = tuple(
@@ -993,6 +1038,8 @@ class ReportStore:
             snapshot_body["collection_recovery_hash"] = stable_hash(recovery)
         if statistics.get("geographic_coverage"):
             snapshot_body["geographic_coverage_hash"] = stable_hash(statistics["geographic_coverage"])
+        if (statistics.get("source_task_identity") or {}).get("media_source") == "upload":
+            snapshot_body["source_coverage_hash"] = stable_hash(statistics["source_coverage"])
         snapshot_hash = stable_hash(snapshot_body)
         if manifest.get("snapshot_hash") and manifest["snapshot_hash"] != snapshot_hash:
             raise ReportGenerationError("frozen Snapshot hash does not match payloads")
@@ -1022,7 +1069,10 @@ class ReportStore:
         node_name: str = "",
         section_id: str = "",
     ) -> None:
-        with self._connect() as connection:
+        request, response, metadata = deepcopy((request, response, metadata))
+        exchange_id, created_at = f"provider-exchange:{uuid4().hex}", utc_now()
+
+        def write(connection: sqlite3.Connection):
             sequence = int(
                 connection.execute(
                     "SELECT COALESCE(MAX(sequence_no), 0) + 1 FROM report_provider_exchanges WHERE report_version_id = ?",
@@ -1037,11 +1087,13 @@ class ReportStore:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    f"provider-exchange:{uuid4().hex}", report_version_id, sequence,
+                    exchange_id, report_version_id, sequence,
                     node_name, section_id, self._json(request), self._json(response),
-                    status, self._json(metadata or {}), utc_now(),
+                    status, self._json(metadata or {}), created_at,
                 ),
             )
+
+        run_sql_transaction(self._connect, write, reason="report_database")
 
     def list_provider_exchanges(self, report_version_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -1085,11 +1137,14 @@ class ReportStore:
         if not assignments:
             return
         values.append(run_id)
-        with self._connect() as connection:
+
+        def write(connection: sqlite3.Connection):
             connection.execute(
                 f"UPDATE report_generation_runs SET {', '.join(assignments)} WHERE id = ?",
                 values,
             )
+
+        run_sql_transaction(self._connect, write, reason="report_database")
 
     def record_run_event(
         self,
@@ -1098,14 +1153,16 @@ class ReportStore:
         event: str,
         detail: dict[str, Any] | None = None,
     ) -> None:
-        with self._connect() as connection:
+        values = (run_id, node_name, event, self._json(detail or {}), utc_now())
+
+        def write(connection: sqlite3.Connection) -> None:
             connection.execute(
-                """
-                INSERT INTO report_run_events (run_id, node_name, event, detail_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (run_id, node_name, event, self._json(detail or {}), utc_now()),
+                "INSERT INTO report_run_events (run_id, node_name, event, detail_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                values,
             )
+
+        run_sql_transaction(self._connect, write, reason="report_event_database")
 
     def list_run_events(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -1140,7 +1197,11 @@ class ReportStore:
         error: Exception | None = None,
     ) -> None:
         now = utc_now()
-        with self._connect() as connection:
+        output, usage = deepcopy((output, usage))
+        error_type = type(error).__name__ if error else ""
+        error_message = str(error) if error else ""
+
+        def write(connection: sqlite3.Connection):
             connection.execute(
                 """
                 INSERT INTO report_model_steps (
@@ -1168,12 +1229,14 @@ class ReportStore:
                     status,
                     self._json(output or {}),
                     self._json(usage or {}),
-                    type(error).__name__ if error else "",
-                    str(error) if error else "",
+                    error_type,
+                    error_message,
                     now,
                     now,
                 ),
             )
+
+        run_sql_transaction(self._connect, write, reason="report_database")
 
     def list_model_steps(self, report_version_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -1190,7 +1253,9 @@ class ReportStore:
         self, report_version_id: str, findings: list[dict[str, Any]]
     ) -> None:
         """Persist server-validated InvestigationFindings while the version is draft."""
-        with self._connect() as connection:
+        findings = deepcopy(findings)
+
+        def write(connection: sqlite3.Connection):
             version = connection.execute(
                 "SELECT status FROM report_versions WHERE id = ?", (report_version_id,)
             ).fetchone()
@@ -1219,6 +1284,8 @@ class ReportStore:
                         item.get("content_hash") or stable_hash(item),
                     ),
                 )
+
+        run_sql_transaction(self._connect, write, reason="report_database")
 
     def list_investigation_findings(self, report_version_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -1408,7 +1475,13 @@ class ReportStore:
                 "ReportVersion Account projection disagrees with the published body"
             )
         entries = projection.get("entries") or []
-        if not isinstance(entries, list) or not entries:
+        from backend.reporting.account_overview import is_uploaded_snapshot, uploaded_account_projection
+        uploaded = projection.get("statistics", {}).get("accounts_applicability") == "not_applicable"
+        if uploaded:
+            snapshot = self.load_immutable_snapshot(report_version_id, connection=connection)
+            if not is_uploaded_snapshot(snapshot) or projection != uploaded_account_projection(snapshot):
+                raise ReportGenerationError("report Account not-applicable projection lacks frozen upload identity")
+        if not isinstance(entries, list) or (not entries and not uploaded):
             raise ReportGenerationError("report Account projection has no entries")
         targets = [item for item in entries if item.get("is_target_account")]
         post_authors = [item for item in entries if "post_author" in item.get("roles", [])]
@@ -1426,6 +1499,8 @@ class ReportStore:
             "default_active_comment_account_count": len(defaults),
             "full_account_index_available": True,
         }
+        if uploaded:
+            expected_statistics.update(full_account_index_available=False, accounts_applicability="not_applicable", comments_applicability="not_applicable")
         if projection.get("statistics") != expected_statistics:
             raise ReportGenerationError("report Account statistics do not match entries")
         if sorted(int(item["target_display_ordinal"]) for item in targets) != list(
@@ -1575,8 +1650,14 @@ class ReportStore:
         standalone_risk_posts: list[dict[str, Any]] | None = None,
         account_projection: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        (body_json, sections, citation_details, categories, investigation_findings,
+         standalone_risk_posts, account_projection) = deepcopy((
+            body_json, sections, citation_details, categories, investigation_findings,
+            standalone_risk_posts, account_projection,
+        ))
+        published_at = utc_now()
+
+        def write(connection: sqlite3.Connection):
             version = connection.execute(
                 "SELECT * FROM report_versions WHERE id = ?", (report_version_id,)
             ).fetchone()
@@ -1784,7 +1865,6 @@ class ReportStore:
                     "standalone_risk_posts": standalone_risk_posts or [],
                 }
             )
-            published_at = utc_now()
             connection.execute(
                 """
                 UPDATE report_versions
@@ -1806,6 +1886,10 @@ class ReportStore:
                 "UPDATE reports SET updated_at = ? WHERE id = ?",
                 (published_at, version["report_id"]),
             )
+
+        existing = run_sql_transaction(self._connect, write, reason="report_database")
+        if existing is not None:
+            return existing
         return self.get_version(report_version_id) or {}
 
     def get_report_for_task(self, task_id: str) -> dict[str, Any] | None:
@@ -1965,6 +2049,10 @@ class ReportStore:
         }
         if stable_hash(identity) != projection["projection_hash"]:
             raise ReportGenerationError("stored report Account projection hash mismatch")
+        if is_account_overview and projection["statistics"].get("accounts_applicability") == "not_applicable":
+            from backend.reporting.account_overview import uploaded_account_projection
+            if projection != uploaded_account_projection(self.load_immutable_snapshot(report_version_id)):
+                raise ReportGenerationError("stored Account applicability differs from frozen upload source")
         if include_internal:
             return projection
 

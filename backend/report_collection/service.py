@@ -287,6 +287,7 @@ class ReportCollectionService:
                         'account_ref':reference('account',[platform,stable]) if stable else '',
                         'account_name':c.author_display_name, 'text':c.text, 'risk_level':c.risk_level,
                         'audit_status':c.audit_status, 'published_at':c.published_at,
+                        'confirmed_findings':list(c.confirmed_findings), 'coverage_summary':c.coverage_summary, 'audit_scope':c.audit_scope,
                         'post_id':post.id, 'parent_author_ref':reference('account',[platform,str(author.get('sec_uid') or '').strip()]) if platform=='douyin' and author.get('sec_uid') else '',
                         'parent_author_name':str(author.get('nickname') or ''),
                         'links':{**post_links, '账号主页':('https://www.douyin.com/user/'+quote(stable,safe='') if stable else '')},
@@ -448,7 +449,7 @@ class ReportCollectionService:
             term=args['name_contains'].casefold()
             refs={r['account_ref'] for r in rows if term in r['account_name'].casefold() and r['account_ref']}
             rows=[r for r in rows if r['account_ref'] in refs]
-        if args.get('risk_level'): rows=[r for r in rows if r['audit_status']=='completed' and r['risk_level']==args['risk_level']]
+        if args.get('risk_level'): rows=[r for r in rows if (r['audit_status']=='completed' or r.get('confirmed_findings')) and r['risk_level']==args['risk_level']]
         if args.get('text_exact') is not None:
             if not (self.agent_driven and self.analysis_tools) or args['kind']!='comments':
                 raise ValueError('text_exact 仅用于评论查询。')

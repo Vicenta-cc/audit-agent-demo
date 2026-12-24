@@ -18,13 +18,6 @@ class RecoveryWaitExhausted(RuntimeError):
         super().__init__(self.reason)
 
 
-class RecoveryWaitActive(RuntimeError):
-    reason = 'reconcile_active_wait'
-
-    def __init__(self):
-        super().__init__(self.reason)
-
-
 class CollectionWaitController:
     def __init__(self, health, db_path, run_id, claim_token, *, limit_ms=WAIT_LIMIT_MS,
                  monotonic=None, sleep=None):
@@ -73,11 +66,6 @@ class CollectionWaitController:
         self.health.check()
         if self.remaining_ms <= 0:
             raise RecoveryWaitExhausted()
-
-    def ensure_idle(self):
-        self.check()
-        if self.active:
-            raise RecoveryWaitActive()
 
     def event(self, event, reason):
         if event not in {'begin', 'checkpoint', 'end'} or not reason:

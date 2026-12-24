@@ -53,7 +53,9 @@ def test_resolved_wait_releases_only_failed_attempt_preserving_history(tmp_path)
     lambda r: r.update(status='pending'),
     lambda r: r.update(read_result=None),
     lambda r: r.update(outcome='unknown'),
-    lambda r: r['read_result']['receipt'].update(kind='verification'),
+    # Verification can resume after the formal runner proves account isolation;
+    # see test_geographic_verification_boundary.py. Exit changes cannot resume.
+    lambda r: r['read_result']['receipt'].update(kind='exit_changed'),
     lambda r: r['read_result']['receipt'].update(effect='mutation'),
     lambda r: r['read_result']['receipt'].update(cleanup_complete=False),
     lambda r: r['read_result']['receipt']['identity'].update(account_id='B'),
@@ -136,7 +138,7 @@ def test_reconstructed_runner_and_geographic_execution_resume_resolved_wait(make
     assert len(producer.details) == 2 * pool_size + 1
 
 
-@pytest.mark.parametrize('corruption', ['none', 'missing_proof', 'wrong_probe', 'wrong_key', 'not_recovered', 'cooldown', 'verification'])
+@pytest.mark.parametrize('corruption', ['none', 'missing_proof', 'wrong_probe', 'wrong_key', 'not_recovered', 'cooldown', 'exit_changed'])
 def test_shared_wait_requires_exact_trusted_global_recovery(tmp_path, corruption):
     h, ledger, occurrence = selected(tmp_path)
     attempt = ledger.begin(occurrence, 'A')
@@ -158,8 +160,10 @@ def test_shared_wait_requires_exact_trusted_global_recovery(tmp_path, corruption
         proof['recovered'] = False
     elif corruption == 'cooldown':
         ledger.state['shared_cooldowns']['other'] = 1
-    elif corruption == 'verification':
-        read['read_result']['receipt']['kind'] = 'verification'
+    elif corruption == 'exit_changed':
+        # A shared probe cannot resolve a changed fixed exit. Verification's
+        # independent notification/isolation barrier is tested through the runner.
+        read['read_result']['receipt']['kind'] = 'exit_changed'
     if corruption != 'none':
         assert not h.store._retryable_recovery_read(attempt, read, ledger.state)
         with pytest.raises(ValueError, match='safe retry disposition'):

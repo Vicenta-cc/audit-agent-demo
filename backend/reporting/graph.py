@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 
 from backend.audit_agent.config import settings
 from backend.domain.contracts import FindingFilters
-from backend.domain.errors import FindingHasNoEvidenceError
+from backend.domain.errors import DomainQueryError, FindingHasNoEvidenceError
 from backend.domain.identity import stable_hash
 from backend.domain.pagination import Pagination
 from backend.domain.query_service import DomainQueryService
@@ -29,7 +29,9 @@ from backend.reporting.contracts import (
     SectionDraft,
     SectionKind,
 )
-from backend.reporting.errors import ReportGenerationError, ReportValidationError
+from backend.reporting.errors import (
+    ReportGenerationError, ReportModelError, ReportPersistenceError, ReportValidationError,
+)
 from backend.reporting.presentation import HumanReportAssembler
 from backend.reporting.prompts import outline_messages, section_messages
 from backend.reporting.qwen_report_client import QwenReportClient
@@ -163,7 +165,9 @@ class ReportGenerationGraph:
         config = {"configurable": {"thread_id": generation["run_id"]}}
         try:
             final_state = self.app.invoke(initial, config=config)
-        except Exception as exc:
+        except ReportPersistenceError:
+            raise
+        except (ReportGenerationError, DomainQueryError) as exc:
             self.store.update_run(generation["run_id"], status="recoverable", error=exc)
             raise
         return self._result_from_state(final_state)
@@ -183,7 +187,9 @@ class ReportGenerationGraph:
         config = {"configurable": {"thread_id": run_id}}
         try:
             final_state = self.app.invoke(None, config=config)
-        except Exception as exc:
+        except ReportPersistenceError:
+            raise
+        except (ReportGenerationError, DomainQueryError) as exc:
             self.store.update_run(run_id, status="recoverable", error=exc)
             raise
         return self._result_from_state(final_state)
@@ -230,7 +236,9 @@ class ReportGenerationGraph:
                 try:
                     output = function(state)
                     self._check_execution_health()
-                except Exception as exc:
+                except ReportPersistenceError:
+                    raise
+                except (ReportGenerationError, DomainQueryError) as exc:
                     self.store.record_run_event(
                         run_id,
                         name,
@@ -567,7 +575,7 @@ class ReportGenerationGraph:
                     continue
                 try:
                     self.query_service.get_finding_detail(finding_id)
-                except Exception as exc:
+                except DomainQueryError as exc:
                     errors.append(f"Claim Finding is unavailable {finding_id}: {exc}")
         if errors:
             raise ReportValidationError("validate_claim_support", errors)
@@ -896,7 +904,7 @@ class ReportGenerationGraph:
                 semantic_errors = semantic_validator(result.output)
             if semantic_errors:
                 raise ReportValidationError(f"{node_name}_semantic", semantic_errors)
-        except Exception as exc:
+        except (ReportModelError, ReportValidationError) as exc:
             self.store.save_model_step(
                 fingerprint=fingerprint,
                 report_version_id=state["report_version_id"],

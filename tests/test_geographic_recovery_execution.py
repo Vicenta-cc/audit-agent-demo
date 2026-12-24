@@ -91,7 +91,10 @@ def test_three_accounts_keep_candidate_and_historical_identity(tmp_path):
     lambda r: r.update(outcome='unknown'),
     lambda r: r['read_result']['receipt'].update(effect='mutation'),
     lambda r: r['read_result']['receipt'].update(cleanup_complete=False),
-    lambda r: r['read_result']['receipt'].update(kind='verification'),
+    # Verification is conditionally retryable, not a forbidden receipt kind.
+    # Its formal runner-to-Store barrier has separate positive/negative coverage
+    # in test_geographic_verification_boundary.py.
+    lambda r: r['read_result']['receipt'].update(kind='exit_changed'),
     lambda r: r['read_result']['receipt']['identity'].update(account_id='forged'),
     lambda r: r['settlement'].update(old_operation_ended=False),
     lambda r: r['settlement'].update(reconciled=False),

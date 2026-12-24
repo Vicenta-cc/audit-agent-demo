@@ -145,6 +145,8 @@ def authority_for(bundle, **options):
     )
     from .crawler_route import parent_account_policy, probe_env
 
+    from .crawler_read_operation import current_read_operation
+    startup_read = current_read_operation() is not None
     env = probe_env(bundle)
     configured = {
         "echo_url": settings.crawler_proxy_echo_url,
@@ -155,7 +157,7 @@ def authority_for(bundle, **options):
         "investigation_collection": getattr(bundle, "investigation_collection", False),
         "reuse_existing_policy": True,
         "account_policy": parent_account_policy(bundle),
-        "initial_ack": (lambda: parent_authority_ticket(bundle))
+        "initial_ack": (lambda: parent_authority_ticket(bundle, startup=startup_read))
         if bundle.snapshot.managed
         else None,
         "lease_renewer": (lambda prior: parent_authority_renew_ticket(bundle, prior))

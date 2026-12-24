@@ -248,45 +248,49 @@ class CollectionRecoveryRunner:
                     raise RecoveryDeferred('wait_budget_exhausted')
                 return result
             except RecoveryMutationBusy as error:
-                if started is None:
-                    started = time.monotonic()
-                    bound = max(1, min(WAIT_CAP_MS, math.ceil(
-                        (confirmed_deadline - started) * 1000)))
-                    intent = make_intent(self.recovery.run_id, self.recovery.claim_token,
-                        error.operation_token, error.payload_hash, error.busy_event_token, bound)
-                    try:
-                        self.busy_intents.persist(intent)
-                    except (OSError, ValueError, RuntimeError) as cause:
-                        raise RecoveryDeferred('busy_intent_unconfirmed') from cause
-                self.check()
-                if deadline is None:
-                    state = self.recovery.snapshot()
-                    if state is None:
-                        if function != self.recovery.freeze or not isinstance(initial_plan, BudgetPlan):
-                            raise RecoveryDeferred('recovery_budget_not_frozen')
-                        limit = initial_plan.wait_limit_ms
-                    else:
-                        limit = state['plan']['wait_limit_ms']
-                    prior = [i for i in self.busy_intents.read_all()
-                             if i['event_token'] != intent['event_token']]
-                    try:
-                        remaining = self.recovery.remaining_wait_ms(prior, limit, now_ms=self.clock_ms())
-                    except sqlite3.OperationalError as budget_error:
-                        if getattr(budget_error, 'sqlite_errorcode', None) == sqlite3.SQLITE_BUSY:
-                            raise RecoveryDeferred('database_read_budget_unavailable') from budget_error
-                        raise
-                    deadline = min(confirmed_deadline, started + max(0, remaining) / 1000)
-                if time.monotonic() >= deadline:
-                    raise RecoveryDeferred('database_mutation_wait_exhausted') from error
-                # Fresh authority/cancellation proof precedes every exact retry.
-                self.sleep(min(.01, max(0, deadline - time.monotonic())))
-                self.check()
-                elapsed = max(1, int((time.monotonic() - started) * 1000))
-                if time.monotonic() >= confirmed_deadline:
-                    raise RecoveryDeferred('execution_budget_exhausted') from error
-                if time.monotonic() >= deadline:
-                    raise RecoveryDeferred('database_mutation_wait_exhausted') from error
-                call = lambda proof=error, elapsed=elapsed: proof.retry(elapsed, intent)
+                try:
+                    if started is None:
+                        started = time.monotonic()
+                        bound = max(1, min(WAIT_CAP_MS, math.ceil(
+                            (confirmed_deadline - started) * 1000)))
+                        intent = make_intent(self.recovery.run_id, self.recovery.claim_token,
+                            error.operation_token, error.payload_hash, error.busy_event_token, bound)
+                        try:
+                            self.busy_intents.persist(intent)
+                        except (OSError, ValueError, RuntimeError) as cause:
+                            raise RecoveryDeferred('busy_intent_unconfirmed') from cause
+                    self.check()
+                    if deadline is None:
+                        state = self.recovery.snapshot()
+                        if state is None:
+                            if function != self.recovery.freeze or not isinstance(initial_plan, BudgetPlan):
+                                raise RecoveryDeferred('recovery_budget_not_frozen')
+                            limit = initial_plan.wait_limit_ms
+                        else:
+                            limit = state['plan']['wait_limit_ms']
+                        prior = [i for i in self.busy_intents.read_all()
+                                 if i['event_token'] != intent['event_token']]
+                        try:
+                            remaining = self.recovery.remaining_wait_ms(prior, limit, now_ms=self.clock_ms())
+                        except sqlite3.OperationalError as budget_error:
+                            if getattr(budget_error, 'sqlite_errorcode', None) == sqlite3.SQLITE_BUSY:
+                                raise RecoveryDeferred('database_read_budget_unavailable') from budget_error
+                            raise
+                        deadline = min(confirmed_deadline, started + max(0, remaining) / 1000)
+                    if time.monotonic() >= deadline:
+                        raise RecoveryDeferred('database_mutation_wait_exhausted') from error
+                    # Fresh authority/cancellation proof precedes every exact retry.
+                    self.sleep(min(.01, max(0, deadline - time.monotonic())))
+                    self.check()
+                    elapsed = max(1, int((time.monotonic() - started) * 1000))
+                    if time.monotonic() >= confirmed_deadline:
+                        raise RecoveryDeferred('execution_budget_exhausted') from error
+                    if time.monotonic() >= deadline:
+                        raise RecoveryDeferred('database_mutation_wait_exhausted') from error
+                    call = lambda proof=error, elapsed=elapsed: proof.retry(elapsed, intent)
+                except RecoveryDeferred as deferred:
+                    deferred.uncommitted_mutation = function
+                    raise
             except RecoveryCommitUnknown as error:
                 sqlite_error = error
                 for _ in range(8):
@@ -325,12 +329,15 @@ class CollectionRecoveryRunner:
         from .collection_wait import RecoveryWaitExhausted
         call = lambda: function(*args, **kwargs)
         scope = None
+        not_committed = True
         try:
             while True:
                 self.check()
                 try:
+                    not_committed = False
                     return call()
                 except RecoveryMutationBusy as error:
+                    not_committed = True
                     if scope is None:
                         scope = self.local_wait.scope('database_mutation')
                         scope.__enter__()
@@ -364,8 +371,13 @@ class CollectionRecoveryRunner:
                     deferred = RecoveryDeferred('database_busy_reconcile_before_resume')
                     deferred.recovery_runner = self
                     raise deferred from error
-        except RecoveryWaitExhausted as error:
-            raise self._local_deferred(error) from error
+        except (RecoveryWaitExhausted, RecoveryDeferred) as error:
+            deferred = error if isinstance(error, RecoveryDeferred) else self._local_deferred(error)
+            if not_committed:
+                deferred.uncommitted_mutation = function
+            if deferred is error:
+                raise
+            raise deferred from error
         finally:
             if scope is not None:
                 scope.__exit__(None, None, None)
@@ -858,8 +870,12 @@ class CollectionRecoveryRunner:
     def _selection(self, state, work_id, *, reconciled_waits=None):
         """One policy path for live recovery and restart, with atomic retry charge."""
         excluded, excluded_generations, preferred = set(), set(), None
+        required = None
         for attempt_id, attempt in self._ordered(state):
             receipt = attempt.get('read_result', {}).get('receipt', {})
+            if (attempt.get('work_id') == work_id and attempt.get('outcome') == Outcome.NOT_STARTED.value
+                    and attempt.get('settled_by_claim') == self.recovery.claim_token):
+                preferred = attempt['account_id']
             if attempt.get('work_id') != work_id or not read_needs_recovery(attempt):
                 continue
             disposition = effective_disposition(attempt)
@@ -897,11 +913,17 @@ class CollectionRecoveryRunner:
                     excluded.add(attempt['account_id'])
                     excluded_generations.add((attempt['account_id'], attempt['auth_generation']))
                     preferred = None
+                    required = None
                 continue
             action = Action(disposition['action'])
             if action == Action.RETRY_CURRENT:
                 preferred = attempt['account_id']
+                # Only this accepted startup refusal carries a same-account
+                # requirement across reentry; ordinary retry policy is unchanged.
+                required = (attempt['account_id']
+                    if receipt.get('kind') == FailureKind.STARTUP_REJECTED.value else None)
             elif action == Action.SWITCH_ACCOUNT:
+                required = None
                 if receipt['kind'] != 'auth_invalid':
                     excluded.add(attempt['account_id'])
                     excluded_generations.add((attempt['account_id'], attempt['auth_generation']))
@@ -910,7 +932,7 @@ class CollectionRecoveryRunner:
                 if action == Action.WAIT_AND_RESUME:
                     self._wait(disposition['reason'])
                 raise RecoveryDeferred(disposition['reason'])
-        return preferred, excluded_generations
+        return preferred, excluded_generations, required
 
     def completed_reads(self, phase):
         """Return hash-verified settled results, without replaying any operation.
@@ -920,8 +942,8 @@ class CollectionRecoveryRunner:
         """
         if not self._unknowns_resolved(allow_empty=True):
             raise RecoveryDeferred('database_commit_unknown')
-        if phase not in {'search', 'detail'}:
-            raise ValueError('READ phase must be search or detail')
+        if phase not in {'search', 'detail', 'creator'}:
+            raise ValueError('READ phase must be search, detail or creator')
         self.check()
         state = self.recovery.snapshot()
         if state is None:
@@ -962,8 +984,8 @@ class CollectionRecoveryRunner:
         self._reconcile_busy_intents()
         if not self._unknowns_resolved(allow_empty=True):
             raise RecoveryDeferred('database_commit_unknown')
-        if phase not in {'search', 'detail'}:
-            raise ValueError('READ phase must be search or detail')
+        if phase not in {'search', 'detail', 'creator'}:
+            raise ValueError('READ phase must be search, detail or creator')
         self.check()
         if any(effective_disposition(a).get('reason') == 'fault_scope_unconfirmed'
                for a in self.recovery.snapshot()['attempts'].values()):
@@ -971,6 +993,7 @@ class CollectionRecoveryRunner:
         binding = self._write(self.recovery.bind_work, _key('work', work_id),
                               work_id=work_id, descriptor={'phase': phase, 'input': descriptor})
         payload_hash = binding['payload_hash']
+        launch_retry_account = None
         while True:
             self.check()
             state = self.recovery.snapshot()
@@ -1005,7 +1028,7 @@ class CollectionRecoveryRunner:
                     self._write(self.recovery.clear_shared, uuid4().hex, shared_key=shared_key,
                                 probe_receipt=proof, recovered=True)
                 self.wait_event('end', 'shared_probe')
-            preferred, excluded_generations = self._selection(self.recovery.snapshot(), work_id)
+            preferred, excluded_generations, required = self._selection(self.recovery.snapshot(), work_id)
             attempt_id, claim_token = uuid4().hex, uuid4().hex
             directory = self.root / attempt_id
             directory.mkdir()
@@ -1015,9 +1038,12 @@ class CollectionRecoveryRunner:
             capacity_busy = None
             prepare_invoked = False
             preprepare_error = None
+            prepared = None
+            read_invoked = False
+            launch_uncommitted = False
             try:
                 with self.pool.claim(claim_token, exclude_generations=excluded_generations,
-                                     preferred_id=preferred) as claimed:
+                                     preferred_id=preferred, required_id=required or launch_retry_account) as claimed:
                     account_id = claimed.account['id']
                     if self.on_account:
                         self.on_account(claimed)
@@ -1038,10 +1064,10 @@ class CollectionRecoveryRunner:
                                     exit_id = json.dumps([observed_exit, generation], separators=(',', ':'))
                                     self._reconcile_busy_intents()
                                     if self.local_wait is not None:
-                                        from .collection_wait import RecoveryWaitActive, RecoveryWaitExhausted
+                                        from .collection_wait import RecoveryWaitExhausted
                                         try:
-                                            self.local_wait.ensure_idle()
-                                        except (RecoveryWaitActive, RecoveryWaitExhausted) as error:
+                                            self.local_wait.check()
+                                        except RecoveryWaitExhausted as error:
                                             raise self._local_deferred(error) from error
                                     prepare_invoked = True
                                     prepared = self._write(self.recovery.prepare, attempt_id, account_id=account_id,
@@ -1056,13 +1082,26 @@ class CollectionRecoveryRunner:
                                     self.check()
                                     if self.local_wait is not None:
                                         try:
-                                            self.local_wait.ensure_idle()
-                                        except (RecoveryWaitActive, RecoveryWaitExhausted) as error:
+                                            self.local_wait.check()
+                                        except RecoveryWaitExhausted as error:
                                             raise self._local_deferred(error) from error
+                                    from .crawler_route import issue_route_execution
+                                    issue_route_execution(route)
+                                    self.check()
                                     output = None
                                     try:
+                                        read_invoked = True
                                         output = read_call(claimed, route, directory)
                                     except Exception as error:
+                                        from backend.investigation_creation.errors import LeaseLostError
+                                        from backend.task_admission.store import AdmissionError
+                                        if isinstance(error, (LeaseLostError, AdmissionError)):
+                                            raise
+                                        if operation.confirms_uncommitted_launch(error, route_id=route_id, health=self.health):
+                                            # This exception survived every adapter finalizer;
+                                            # cleanup errors replace it and cannot use the latch.
+                                            launch_uncommitted = True
+                                            raise RecoveryDeferred('collection_launch_uncommitted') from error
                                         original_error = error
                                         if isinstance(error, CrawlerReadError):
                                             if getattr(error, 'partial_output_unknown', False):
@@ -1075,7 +1114,7 @@ class CollectionRecoveryRunner:
                                     raw = asdict(output) if isinstance(output, CrawlOutput) else None
                                     if raw is not None:
                                         raw['output_dir'] = str(raw['output_dir'])
-                                    envelope = dict(empty_policy='retry_v1', work_id=work_id, payload_hash=payload_hash,
+                                    envelope = dict(empty_policy='producer_receipt' if phase == 'creator' else 'retry_v1', work_id=work_id, payload_hash=payload_hash,
                                         account_id=account_id, attempt_id=attempt_id, output=raw,
                                         route_id=route_id, exit_id=observed_exit, exit_generation=generation,
                                         delivery_pending=(original_error is None and after_read_before_close is not None)
@@ -1092,25 +1131,34 @@ class CollectionRecoveryRunner:
                                             envelope['delivery_pending'] = False
                                         except Exception as error:
                                             hook_error = error
-                                except RecoveryDeferred as error:
-                                    if (prepare_invoked or error.reason not in {
+                                except CollectionRouteError as error:
+                                    if (prepared is None and not read_invoked
+                                            and getattr(error, 'uncommitted_mutation', None) == self.recovery.prepare):
+                                        prepare_invoked = False
+                                    if prepare_invoked:
+                                        if (prepared is None or not prepared.get('launch_allowed')
+                                                or (read_invoked and not launch_uncommitted)):
+                                            raise
+                                    elif getattr(error, 'reason', None) not in {
                                             'database_read_budget_unavailable', 'database_read_wait_exhausted',
                                             'database_mutation_wait_exhausted', 'database_busy_reconcile_before_resume',
-                                            'wait_budget_exhausted', 'reconcile_active_wait'}):
+                                            'wait_budget_exhausted'}:
                                         raise
                                     # No prepare or READ was invoked. Exit the original
                                     # Route normally before declaring a non-auth outcome.
                                     preprepare_error = error
                             if preprepare_error is not None:
+                                self.check()
                                 claimed.operation.confirm_non_auth_failure()
-                                raise preprepare_error
+                                if not prepare_invoked:
+                                    raise preprepare_error
                         except RouteCapacityBusy as error:
                             # Only pre-body capacity rejection is safe to retry.
                             if attempt_id in self.recovery.snapshot()['attempts']:
                                 raise
                             claimed.operation.confirm_non_auth_failure()
                             capacity_busy = error
-                        if capacity_busy is None:
+                        if capacity_busy is None and preprepare_error is None:
                             try:
                                 operation.confirm_safe_end()
                             except RuntimeError as error:
@@ -1152,6 +1200,18 @@ class CollectionRecoveryRunner:
                                 claimed.operation.confirm_success()
                             else:
                                 claimed.operation.confirm_non_auth_failure()
+                if preprepare_error is not None:
+                    self.check()
+                    self._write(self.recovery.settle, _key('not-started', attempt_id), attempt_id,
+                        outcome=Outcome.NOT_STARTED, evidence_ref='runner:unstarted:' + attempt_id,
+                        old_operation_ended=True, reconciled=True)
+                    if launch_uncommitted:
+                        launch_retry_account = account_id
+                        waiting = self._wait('collection_launch_uncommitted')
+                        self.wait_pause(min(.01, waiting['remaining_ms'] / 1000))
+                        self.wait_event('end', 'collection_launch_uncommitted')
+                        continue
+                    raise preprepare_error
                 if capacity_busy is not None:
                     waiting = self._wait(capacity_busy.reason)
                     self.check()
@@ -1165,6 +1225,10 @@ class CollectionRecoveryRunner:
                           else getattr(error, 'reason', 'original_operation_pending'))
                 self._wait(reason)
                 raise RecoveryDeferred(reason) from error
+            # Reacquiring an account or waiting for Route capacity is not a READ
+            # outcome. Release the local binding only after its known receipt
+            # and account/Route settlement, before applying normal recovery policy.
+            launch_retry_account = None
             if receipt['status'] == 'success' and not read_is_empty(self.recovery.snapshot()['attempts'][attempt_id]):
                 self._finish_read(attempt_id, self.recovery.snapshot()['attempts'][attempt_id])
                 return self._load(attempt_id, self.recovery.snapshot()['attempts'][attempt_id], work_id, payload_hash)

@@ -247,7 +247,7 @@ class VideoReviewFlowTests(unittest.TestCase):
         pipeline.frames = FakeFrames()
         pipeline.qwen = FakeQwen()
         pipeline.prompt_set = type("PromptSet", (), {"frame_prompt": "测试审核边界"})()
-        pipeline._scan_timeline_ocr_batch = lambda *args: {}
+        pipeline._scan_timeline_ocr_batch = lambda *args, **kwargs: {}
         pipeline._translate_transcript_if_needed = lambda transcript, *args, **kwargs: transcript
 
         with tempfile.TemporaryDirectory() as tmp, patch("backend.audit_agent.pipeline.job_store.log"):
@@ -343,7 +343,7 @@ class VideoReviewFlowTests(unittest.TestCase):
             "thresholds": {"review": 40, "medium": 60, "high": 80},
             "scoring_rules": [],
         }
-        pipeline._scan_timeline_ocr_batch = lambda *args: {}
+        pipeline._scan_timeline_ocr_batch = lambda *args, **kwargs: {}
         pipeline._translate_transcript_if_needed = lambda transcript, *args, **kwargs: transcript
 
         with tempfile.TemporaryDirectory() as tmp, patch("backend.audit_agent.pipeline.job_store.log"):

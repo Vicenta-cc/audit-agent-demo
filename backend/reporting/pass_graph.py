@@ -22,8 +22,28 @@ SAMPLE_LIMIT = 3
 SCOPE = "结论仅适用于本次实际完成审核的帖子、已审核评论及所用审核规则，不代表账号全部内容或未来内容均无风险。"
 
 
+def media_coverage_paragraphs(snapshot) -> list[str]:
+    from backend.reporting.comment_statistics import snapshot_comment_coverage
+    coverage = snapshot_comment_coverage(post.payload for post in snapshot.posts)
+    return [coverage["coverage_description"]] if coverage.get("coverage_description") else []
+
+
 def partial_coverage_paragraphs(snapshot) -> list[str]:
     coverage = snapshot.statistics.get("source_coverage") or {}
+    from backend.reporting.account_overview import is_uploaded_snapshot
+    if is_uploaded_snapshot(snapshot):
+        materials = coverage.get("uploaded_materials") or []
+        paragraphs = [
+            f"本任务共有 {len(materials)} 个上传文件，{len(snapshot.posts)} 个已保存审核记录并纳入报告；未完成审核的文件不计入风险比例。"
+        ]
+        for material in materials:
+            if material.get("status") != "completed":
+                paragraphs.append(
+                    f"上传文件 {material.get('filename') or material.get('asset_id') or '未记录'}："
+                    f"状态 {material.get('status') or '未完成'}；"
+                    f"原因 {material.get('reason') or '尚无完整审核记录'}。"
+                )
+        return paragraphs
     failures = coverage.get("excluded_failed_posts") or []
     paragraphs = []
     if coverage.get("collection_incomplete"):
@@ -134,6 +154,7 @@ class PassReportGraph(IntegrationReportGraph):
         count = len(snapshot.posts)
         sample_count = min(count, SAMPLE_LIMIT)
         summary = f"本次共完成 {count} 条帖子的审核，全部判定为通过，风险等级为无风险。未在本次已审核样本中检出所用审核规则覆盖的风险。"
+        summary += "".join(media_coverage_paragraphs(snapshot))
         comment_note = f"本次资料包含 {comments['total']} 条评论，其中 {comments['completed']} 条完成独立审核并判定为无风险。"
         if comments["unreviewed"]:
             comment_note += f"其余 {comments['unreviewed']} 条评论尚无完整审核结果，不纳入无风险结论。"
@@ -158,7 +179,7 @@ class PassReportGraph(IntegrationReportGraph):
         section("2.1", "deterministic_statistics", "内容与评论规模", [f"纳入报告帖子 {count} 条。" + comment_note], "section-2")
         section("2.2", "deterministic_statistics", "审核结果与风险等级", [f"通过 {count} 条，复审 0 条，拒绝 0 条；无风险 {count} 条，低、中、高风险均为 0 条。"], "section-2")
         section("2.3", "account_activity_overview", "账号活动概览", ["仅展示本次样本中记录的发布账号与发布数量，不据此推断账号整体立场或历史活动。"], "section-2")
-        partial_paragraphs = partial_coverage_paragraphs(snapshot)
+        partial_paragraphs = partial_coverage_paragraphs(snapshot) + media_coverage_paragraphs(snapshot)
         if partial_paragraphs:
             section("2.4", "coverage_diagnostics", "失败帖子与统计口径", partial_paragraphs, "section-2")
         sample_text = "本次仅审核 1 条帖子，以下完整展示该样本及已有审核结论。" if count == 1 else f"按本次资料冻结顺序展示前 {sample_count} 条已审核样本，全部 {count} 条帖子可在附录查阅。"

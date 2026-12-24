@@ -120,15 +120,14 @@ def handoff(tmp_path, monkeypatch):
         events.append("create")
         return spool
 
-    def bound(spool, pid):
-        result = bind(spool, pid)
+    def bound(spool, process):
+        result = bind(spool, process)
         events.append("bind")
         return result
 
     def finalized(spool):
-        # Real killpg(0), not a mocked poll result, proves the exact group exited.
-        with pytest.raises(ProcessLookupError):
-            os.killpg(spool._process_group, 0)
+        # The same fresh group observation gates the production final handoff.
+        assert crawler_route._probe_process_group_stopped(spool._process)
         events.append("final")
         return final(spool)
 
@@ -154,7 +153,7 @@ def handoff(tmp_path, monkeypatch):
     neighbor.mkdir(parents=True, mode=0o700)
     (neighbor / "keep.txt").write_text("keep")
 
-    def run(mode="normal", *, save_root=None, extra=(), executable=sys.executable, started_callback=None):
+    def run(mode="normal", *, save_root=None, extra=(), executable=sys.executable, started_callback=None, stop_checker=None):
         destination = save_root or tmp_path / "published"
         return adapter._run_command_locked(
             [
@@ -176,6 +175,7 @@ def handoff(tmp_path, monkeypatch):
             account_id=account["id"],
             route_context=bundle,
             started_callback=started_callback,
+            stop_checker=stop_checker,
         )
 
     item = SimpleNamespace(
@@ -235,6 +235,35 @@ def test_adapter_drains_exact_group_before_final_transfer_and_cleanup(handoff, m
     assert all(p.poll() is not None for p in item.processes)
 
 
+def test_control_stop_after_leader_exit_drains_live_descendant_in_shared_stopper(handoff, monkeypatch):
+    item=handoff
+    worker=item.tmp_path/'worker.py'
+    worker.write_text(worker.read_text().replace('os._exit(7 if',
+        "while not (control/'exit-leader').exists():time.sleep(.01)\nos._exit(7 if"))
+    callers=[]
+    original=crawler_route._stop_probe_process_group
+    def observed(process):
+        callers.append(sys._getframe(1).f_code.co_name)
+        return original(process)
+    monkeypatch.setattr(crawler_route,'_stop_probe_process_group',observed)
+    def started():
+        deadline=time.monotonic()+5
+        while not (item.control/'descendant.pid').exists():
+            assert time.monotonic()<deadline
+            time.sleep(.01)
+    def stop_after_leader_exit():
+        if (item.control/'exit-leader').exists():
+            return True
+        (item.control/'exit-leader').touch()
+        assert item.spools[0]._process.wait(timeout=5)==0
+        assert not (item.control/'descendant.drained').exists()
+        return True
+    output=item.run('descendant',started_callback=started,stop_checker=stop_after_leader_exit)
+    assert callers[0]=='stop_process'
+    assert (item.control/'descendant.drained').read_text()=='terminated'
+    assert Path(output.contents[0]['video_path']).read_bytes()==b'final-after-group-drain'
+
+
 def test_adapter_nonzero_exit_preserves_transferred_output_and_reaps_group(handoff):
     item = handoff
     with pytest.raises(RuntimeError, match="exit code 7"):
@@ -274,8 +303,8 @@ def test_adapter_bind_failure_drains_started_group_and_reclaims_spool(
     item = handoff
     original = ChildOutputSpool.bind_process_group
 
-    def failed(spool, pid):
-        original(spool, pid)
+    def failed(spool, process):
+        original(spool, process)
         raise RuntimeError("fixture post-bind failure")
 
     monkeypatch.setattr(ChildOutputSpool, "bind_process_group", failed)
@@ -284,6 +313,25 @@ def test_adapter_bind_failure_drains_started_group_and_reclaims_spool(
     assert "bind" in item.events and "drain" in item.events
     assert all(p.poll() is not None for p in item.processes)
     assert_private_payload_reclaimed(item)
+
+
+def test_failed_cleanup_preserves_spool_while_detached_profile_owner_is_live(handoff):
+    from backend.task_admission.resources import digest
+
+    item = handoff
+    profile = settings.crawler_camoufox_state_root / 'profiles' / digest('dy:' + item.bundle.account_id)
+    profile.mkdir(parents=True)
+    lock = profile / 'lock'
+    # A live PID outside the crawler group models the detached browser fence.
+    lock.symlink_to(f'127.0.0.1:+{os.getpid()}')
+    try:
+        with pytest.raises(crawler_route.CollectionRouteError, match='PROXY_BUSY'):
+            item.run()
+        assert 'final' not in item.events
+        assert (item.spools[0].child_root / 'douyin/videos/final.mp4').read_bytes() == b'final'
+        assert not item.spools[0]._cleaned
+    finally:
+        lock.unlink()
 
 
 def test_adapter_authority_bind_failure_drains_started_group_and_reclaims_spool(
@@ -345,7 +393,9 @@ def test_adapter_prelaunch_preparation_failure_reclaims_spool(
 def test_adapter_accepts_mac_system_var_alias_for_the_same_save_root(handoff):
     item = handoff
     # Exercise the actual system alias rather than a new application symlink.
-    with tempfile.TemporaryDirectory(prefix="adapter-var-alias-") as directory:
+    # The isolated runner deliberately overrides TMPDIR outside /var. Select
+    # the real system alias explicitly while keeping this fixture private.
+    with tempfile.TemporaryDirectory(prefix="adapter-var-alias-", dir='/var/tmp' if sys.platform == 'darwin' else None) as directory:
         alias = Path(directory) / "published"
         if sys.platform == "darwin":
             assert str(alias).startswith("/var/"), (

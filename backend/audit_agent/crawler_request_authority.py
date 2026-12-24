@@ -170,6 +170,8 @@ def process_identity(pid):
 class RequestAuthority:
     def __init__(self, snapshot, *, crawler_root, session_options=None):
         self.snapshot = snapshot
+        from backend.audit_agent.crawler_read_operation import current_read_operation
+        self.read_operation = current_read_operation()
         from backend.investigation_creation.execution_health import current_health
         root = str(Path(crawler_root).resolve())
         if root not in sys.path:
@@ -239,6 +241,7 @@ class RequestAuthority:
         self.ready = threading.Event()
         self.closed = threading.Event()
         self.session = None
+        self._initial_ticket_approved = False
         self.sequence = 0
         self.cache = {}
         self.seen = {}
@@ -333,6 +336,10 @@ class RequestAuthority:
                             "ok": False,
                             "error": code if code in allowed else "PROXY_UNAVAILABLE",
                         }
+                        proof = getattr(exc, 'startup_rejection', None)
+                        if proof is not None and self.read_operation is not None and self.read_operation.accepts_startup_rejection({'startup_rejection': proof}):
+                            response['error'] = 'ROUTE_START_EXPIRED'
+                            response['startup_rejection'] = proof
                         if code == "SCHEDULER_DATABASE_BUSY" and getattr(exc, "retryable", False) is True:
                             try:
                                 retry_until = self._recovery_deadline(request, claim_read=getattr(exc, "retry_phase", None) == "execution_claim")
@@ -626,11 +633,25 @@ class RequestAuthority:
             options = dict(self.options)
             options["authority_owner"] = True
             if self.snapshot.managed and self.initial_ack is not None:
-                options["ack"] = (
-                    self.initial_ack()
-                    if callable(self.initial_ack)
-                    else self.initial_ack
-                )
+                from backend.audit_agent.crawler_route import RouteStartupRejected
+                try:
+                    options["ack"] = (
+                        self.initial_ack()
+                        if callable(self.initial_ack)
+                        else self.initial_ack
+                    )
+                except RouteStartupRejected as error:
+                    if (self.read_operation is None or error.stage != 'authority_initialize'
+                            or self._initial_ticket_approved):
+                        raise
+                    # No session construction or policy initialization has begun.
+                    error.startup_rejection = self.read_operation.register_startup_rejection(
+                        stage=error.stage, snapshot=self.snapshot, health=self.execution_health,
+                        pid=self.pid, request={**{key: request[key] for key in (
+                            'request_id', 'channel', 'pid', 'start_identity', 'digest')},
+                            'operation': operation, 'identity': self.identity})
+                    raise
+                self._initial_ticket_approved = True
             if options.get('reuse_existing_policy'):
                 ensure_owner_request_policy(self.snapshot.scheduler_db_path)
             self.session = BoundProxySession(self.snapshot, **options)
@@ -870,7 +891,7 @@ class RequestAuthority:
         return {"ids": complete, "next_offset": next_offset}
 
 
-def parent_authority_ticket(bundle, *, authority_retry=False):
+def parent_authority_ticket(bundle, *, authority_retry=False, startup=False):
     """Read an ACK; short waits are opt-in only for retry-aware renewal calls."""
     snapshot = bundle.snapshot
     return bundle.route_operation_store.ticket(
@@ -879,15 +900,21 @@ def parent_authority_ticket(bundle, *, authority_retry=False):
         snapshot_digest=snapshot.snapshot_digest,
         context_id=snapshot.context_id,
         authority_retry=authority_retry,
+        startup_snapshot=snapshot if startup else None,
     )
 
 
-def parent_authority_renew_ticket(bundle, prior):
-    """Authority owner performs renewal; never waits for its child to renew it."""
-    from .crawler_route import require_route_renewal
+def parent_authority_renew_ticket(bundle, prior, *, authority_retry=True):
+    """Renew as owner, preserving each caller's existing database wait policy.
 
-    require_route_renewal(bundle, authority_retry=True)
-    current = parent_authority_ticket(bundle, authority_retry=True)
+    Child RPCs retry short reads in their protocol. Parent media calls have no
+    RPC retry loop and use the ordinary database waits and execution checkpoint.
+    """
+    from .crawler_route import _check_bundle_execution, require_route_renewal
+
+    require_route_renewal(bundle, authority_retry=authority_retry)
+    current = parent_authority_ticket(bundle, authority_retry=authority_retry)
+    _check_bundle_execution(bundle, authority_retry=authority_retry)
     if current["lease_version"] > prior["lease_version"]:
         return current
     if current["lease_version"] != prior["lease_version"]:
@@ -898,19 +925,20 @@ def parent_authority_renew_ticket(bundle, prior):
             route_operation_id=bundle.snapshot.operation_id,
             owner_id=bundle.owner_id,
             lease_version=prior["lease_version"],
-            authority_retry=True,
+            authority_retry=authority_retry,
         )
-        # Includes a committed command recovered after an unknown write result.
-        # Confirmation never revives an owner whose authorization changed.
-        require_route_renewal(bundle, authority_retry=True)
-        return renewed
     except ValueError:
         # A concurrent caller may have won the same CAS. Return only the already
         # committed newer ticket, never mint another lease or extend it twice.
-        current = parent_authority_ticket(bundle, authority_retry=True)
+        current = parent_authority_ticket(bundle, authority_retry=authority_retry)
+        _check_bundle_execution(bundle, authority_retry=authority_retry)
         if current["lease_version"] > prior["lease_version"]:
             return current
         raise
+    # Includes a committed command recovered after an unknown write result.
+    # Authorization failures here are not CAS conflicts and must propagate.
+    require_route_renewal(bundle, authority_retry=authority_retry)
+    return renewed
 
 
 def open_authority(snapshot, *, crawler_root, session_options=None):

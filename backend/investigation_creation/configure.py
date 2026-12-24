@@ -21,23 +21,33 @@ class ConfigureDraftInput(StrictModel):
     ruleset_ref: StrictStr | None = Field(default=None, pattern=r'^resource-ref:[0-9a-f]{32}$')
     lexicon_ref: StrictStr | None = Field(default=None, pattern=r'^resource-ref:[0-9a-f]{32}$')
     creator_url: StrictStr | None = Field(default=None, min_length=1, max_length=2000)
+    attachment_ids: list[StrictStr] | None = Field(default=None, min_length=1)
     post_url: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
     post_source_quote: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
     post_keep_quote: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
     scope_decision: Literal['apply', 'none'] | None = Field(
         default=None,
-        description='仅 create 必填：调查对象/事件名称包含地域选 apply 并传 set；无地域或已明确取消选 none 且不传 change。update 省略。',
+        description='仅 create 必填：平台来源的调查对象/事件名称包含地域选 apply 并传 set；无地域、已明确取消或上传来源选 none 且不传 change。update 省略。',
     )
     relevance_scope_change: RelevanceScopeChange | None = None
 
     @model_validator(mode='after')
     def validate_operation(self):
-        changes = ('title', 'objective', 'platform', 'ruleset_ref', 'lexicon_ref', 'creator_url', 'post_url', 'post_keep_quote', 'relevance_scope_change')
+        changes = ('title', 'objective', 'platform', 'ruleset_ref', 'lexicon_ref', 'creator_url', 'post_url', 'post_keep_quote', 'relevance_scope_change', 'attachment_ids')
         if self.post_keep_quote is not None and (self.operation != 'update' or any(
-                (self.post_url, self.post_source_quote, self.creator_url, self.lexicon_ref))):
+                (self.post_url, self.post_source_quote, self.creator_url, self.lexicon_ref, self.attachment_ids))):
             raise ValueError('post_keep_quote only preserves an existing detail target; use update without target selection fields')
-        if sum(bool(value) for value in (self.lexicon_ref, self.creator_url, self.post_url)) > 1:
-            raise ValueError('lexicon_ref, creator_url and post_url select different investigation modes; provide only one')
+        if sum(bool(value) for value in (self.lexicon_ref, self.creator_url, self.post_url, self.attachment_ids)) > 1:
+            raise ValueError('lexicon_ref, creator_url, post_url and attachment_ids select different sources; provide only one')
+        if self.attachment_ids is not None:
+            import re
+            if len(set(self.attachment_ids)) != len(self.attachment_ids) or any(
+                    not re.fullmatch(r'attachment:[0-9a-f]{32}', value) for value in self.attachment_ids):
+                raise ValueError('attachment_ids must contain unique server attachment IDs')
+            if self.platform not in {None, Platform.LOCAL} or self.relevance_scope_change is not None:
+                raise ValueError('uploaded attachments use local source without geographic collection filtering')
+            if self.operation == 'create' and self.scope_decision != 'none':
+                raise ValueError('uploaded sources require scope_decision=none')
         if bool(self.post_url) != bool(self.post_source_quote):
             raise ValueError('post_url requires post_source_quote from the real user selection; omit both to preserve the target')
         if self.operation == 'create':
@@ -51,8 +61,8 @@ class ConfigureDraftInput(StrictModel):
                 raise ValueError('scope_decision=apply requires relevance_scope_change.action=set')
             if self.scope_decision == 'none' and self.relevance_scope_change is not None:
                 raise ValueError('scope_decision=none must omit relevance_scope_change')
-            if not all((self.title, self.objective, self.platform, self.ruleset_ref, self.lexicon_ref or self.creator_url or self.post_url)):
-                raise ValueError('create requires title, objective, platform, ruleset_ref and one of lexicon_ref, creator_url or post_url')
+            if not all((self.title, self.objective, self.platform or self.attachment_ids, self.ruleset_ref, self.lexicon_ref or self.creator_url or self.post_url or self.attachment_ids)):
+                raise ValueError('create requires title, objective, ruleset_ref and exactly one source; platform is required for platform sources')
         else:
             if 'scope_decision' in self.model_fields_set:
                 raise ValueError('update must omit create-only scope_decision')
@@ -66,9 +76,14 @@ class ConfigureDraftInput(StrictModel):
 
 DESCRIPTION = (
     '创建或局部更新调查草案的唯一配置入口。operation 明确为 create 或 update。'
-    'create 提供标题、目标、平台、ruleset_ref，以及 lexicon_ref（关键词调查）、creator_url（账号调查）或 post_url（抖音单条视频调查），三者只选一个。post_url 同时传 post_source_quote，引用真实用户选择此视频的完整原话（含链接），不能只填助手总结。'
+    '上传文件同样使用本工具：attachment_ids传用户已发送且明确用于本次审核的完整附件ID列表；与lexicon_ref/creator_url/post_url互斥，平台自动为local，无需问用户平台。每个文件分别分析，数量来自附件清单，不需黑话库或采集账号。'
+    '上传来源创建时scope_decision=none，审核目标中提到的地域作为审核语境保留，不启用平台地域采集筛选。'
+    '更新未确认的上传草案时，attachment_ids表示替换完整清单：补充文件保留原ID并追加，删除则去掉对应ID，其他字段省略保留；先读取最新草案清单，不能只提交新增ID而丢失旧材料。'
+    '单纯上传文件不代表采用所有附件或启动任务；本轮带附件要求分析时，以本轮附件为对象，除非用户明确只询问旧报告或说明附件仅作参考。规则查询、生成、展示、采用及确认授权沿用原流程。已确认任务不可修改；会话允许多轮时，换来源或规则应create新一轮，保留旧任务。'
+    'create前检查当前草案：已有未确认草案，先get_investigation_draft核对来源、目标与规则。同一请求仅展示已有配置；明确更换来源、材料或规则时update，不用create探测是否重复；重申“新建一轮/准备草案”不是另建独立任务的授权。明确要求额外独立任务时先澄清待确认草案如何处理，不擅自合并或覆盖。'
+    'create 提供标题、目标、ruleset_ref，来源四选一：lexicon_ref（关键词调查）、creator_url（账号调查）、post_url（抖音单条视频调查）或 attachment_ids（本地图片或视频）。前三种提供平台；上传可省略平台，由后台设为local。post_url 同时传 post_source_quote，引用真实用户选择此视频的完整原话（含链接），不能只填助手总结。'
     'create 必须明确传 scope_decision：apply 同时传 relevance_scope_change.action=set；none 必须省略 relevance_scope_change。缺失或矛盾会在写入前拒绝。'
-    'update 提供 draft_id/expected_revision，只传变化字段，省略的内容由后台原样保留；不传 null 或整份 configuration。'
+    'update提供draft_id/expected_revision，四种来源可相互切换：只传目标来源字段，后台替换旧来源；切到upload自动设local并清除地域采集范围，从upload切到平台来源须同时提供platform。规则省略则沿用已采用版本；切换对象时按用户要求更新标题和目标，不猜测沿用不适用规则。其他未变字段省略，不传null或整份configuration。'
     '已有单帖草案后，用户明确说明后续链接只是例子、不更换目标，或澄清仍查已保存视频时，可在update传post_keep_quote，引用这条真实用户消息的完整原文（可不含目标链接，也可含示例链接）。它仅保留数据库中已保存的目标，不能创建或切换目标，不与post_url/post_source_quote/creator_url/lexicon_ref同传。可以和标题或规则更新一起提交。普通无歧义更新不需要它。不能把单纯“采用”“继续”“改标题”当成目标澄清；若此前明确改B但尚未保存，应先按最新选帖原话更新B，不能借保留操作维持旧A。'
     'update 不传 create 专用的 scope_decision；地域沿用省略保留、set 修改、clear 取消。'
     '正式和临时规则都填 ruleset_ref，正式和临时词库都填 lexicon_ref；优先直接复制生成、读取或编辑回执中的 resource_ref；'
@@ -108,13 +123,25 @@ def execute(tool_service, command, *, principal, session_id, identity, create_op
     objective = command.objective if command.objective is not None else (previous.objective if previous else '')
     if command.platform is not None:
         body['platform'] = command.platform
-    if command.lexicon_ref:
+    if command.attachment_ids is not None:
+        manifest = app.build_upload_manifest(command.attachment_ids, principal=principal, session_id=session_id)
+        body['platform'] = 'local'
+        body['investigation'] = {'mode': 'upload', 'upload_manifest': manifest.model_dump(mode='json')}
+        # Platform collection geography is not applicable to local materials.
+        body.pop('relevance_scope', None)
+        body.pop('relevance_scope_state', None)
+    elif command.lexicon_ref:
         recall = app.resource_management.resolve_lexicon_ref(command.lexicon_ref, principal=principal, session_id=session_id)
         body['investigation'] = {'mode': 'search', 'recall_plan': recall}
     elif command.creator_url:
         body['investigation'] = {'mode': 'creator', 'creator_url': command.creator_url}
     elif command.post_url:
         body['investigation'] = {'mode': 'detail', 'post_url': command.post_url}
+    if (body.get('platform') == Platform.LOCAL
+            and body.get('investigation', {}).get('mode') != 'upload'):
+        raise ConfigurationValidationError(
+            '从上传切换到平台来源时，请同时提供目标平台及词库、主页或帖子链接。',
+            code='PLATFORM_REQUIRED', details={'mutation_applied': False})
     presentation = None
     if command.ruleset_ref:
         from backend.resource_management.ruleset_refs import resolve

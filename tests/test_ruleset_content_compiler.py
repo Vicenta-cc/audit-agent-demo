@@ -129,3 +129,17 @@ def test_core_validates_content_and_does_not_share_mutable_results():
     first.decision_rules.clear()
     first.prompt_profile_snapshot["image_prompt"] = "changed"
     assert second == compiler.compile_ruleset_content(content)
+
+
+def test_media_prompt_does_not_reject_large_valid_text_ruleset():
+    content = dict(name='rules', domain='test', audit_goal='review', categories=[dict(
+        category_id='risk', name='risk', order=0, rules=[dict(rule_id=f'rule.{i}', name=f'Rule {i}',
+        hit_condition='specific risk', suggested_risk_level='high', application_stages=['comment_audit'],
+        adjudication_notes='require clear evidence', order=i) for i in range(80)])])
+    compiled = compiler.compile_ruleset_content(content)
+    profile = compiled.prompt_profile_snapshot
+    media = profile['comment_media_config']
+    assert len(profile['comment_prompt_template']) <= compiler.FIXED_PROMPT_LIMITS['comment_audit']
+    assert len(media['prompt']) < media['max_prompt_chars']
+    for i in range(80):
+        assert f'rule.{i}｜' in media['prompt']

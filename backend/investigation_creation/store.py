@@ -1042,8 +1042,12 @@ class InvestigationCreationStore:
                 existing_id = approval["current_draft_id"] or (previous_approval["draft_id"] if previous_approval else "")
                 if existing_id:
                     existing = self._owned_draft_row(connection, existing_id, principal)
-                    reject("DRAFT_TARGET_REQUIRED", "Use the existing Draft with its expected revision.",
-                           draft_id=existing_id, expected_revision=existing["current_revision"])
+                    # Historical approvals identify frozen rounds too. Only an
+                    # editable draft must be targeted; a confirmed round remains
+                    # immutable while this adoption prepares the next round.
+                    if existing["status"] == DraftStatus.DRAFT.value:
+                        reject("DRAFT_TARGET_REQUIRED", "Use the existing Draft with its expected revision.",
+                               draft_id=existing_id, expected_revision=existing["current_revision"])
                 creation = command.create_draft
                 configuration = InvestigationDraftConfiguration(
                     **creation.configuration.model_dump(mode="json"), judgement=judgement,
@@ -1051,6 +1055,8 @@ class InvestigationCreationStore:
                 draft_id, revision = f"investigation-draft:{uuid4().hex}", 1
                 title, objective = creation.title, creation.objective
             configuration = normalize(configuration, previous=draft.configuration if command.draft_id else None)
+            self._validate_upload_source(connection, configuration, principal=principal,
+                previous=draft.configuration if command.draft_id else None, draft_id=command.draft_id or '')
             from .scope_intent import bind_draft_state
             configuration = bind_draft_state(configuration, draft_id, principal)
             if (configuration.investigation.mode == "search"
@@ -1096,6 +1102,18 @@ class InvestigationCreationStore:
             result = self._draft(self._owned_draft_row(connection, draft_id, principal))
         return result
 
+    def _validate_upload_source(self, connection, configuration, *, principal, previous=None, draft_id=''):
+        from .upload_source import manifest, validate_records, validate_transition
+        value = validate_transition(configuration, previous)
+        if value is not None:
+            if previous is not None and manifest(previous) is None:
+                # First binding must belong to the draft's chat, including REST
+                # updates that have no conversation session in their arguments.
+                from .rounds import require_member
+                require_member(connection, value.session_id, principal, draft_id)
+            validate_records(connection, value, principal=principal,
+                             root=self.db_path.parent / 'attachments')
+
     def create_draft(
         self,
         *,
@@ -1129,6 +1147,7 @@ class InvestigationCreationStore:
             from .scope_intent import bind_draft_state
             configuration = bind_draft_state(configuration, draft_id, principal,
                 copied_from_draft_id=copy_source[1] if copy_source else '')
+            self._validate_upload_source(connection, configuration, principal=principal)
             configuration_json = self._json(configuration.model_dump(mode="json"))
             connection.execute(
                 """
@@ -1212,6 +1231,8 @@ class InvestigationCreationStore:
                 raise DraftRevisionConflictError(
                     f"expected revision {expected_revision}, current revision is {current_revision}"
                 )
+            self._validate_upload_source(connection, configuration or self._draft(row).configuration,
+                principal=principal, previous=self._draft(row).configuration, draft_id=draft_id)
             next_revision = current_revision + 1
             next_title = title if title is not None else str(row["title"])
             next_objective = objective if objective is not None else str(row["objective"])
@@ -1434,6 +1455,18 @@ class InvestigationCreationStore:
                     json.loads(revision_row["configuration_json"]), persisted.configuration.model_dump(mode="json")
                 ):
                     reject("CONFIGURATION_INVALID", "Persisted Draft revision content mismatch.")
+                from .upload_source import manifest
+                upload = manifest(persisted.configuration)
+                if (upload is not None or snapshot.get('mode') == 'upload'
+                        or snapshot['execution'].get('upload_manifest') is not None
+                        or resolved_configuration.get('upload_manifest') is not None):
+                    if (upload is None or snapshot.get('mode') != 'upload'
+                            or snapshot['execution'].get('crawl_mode') != 'upload'
+                            or snapshot['execution'].get('platform') != 'local'
+                            or not same_payload(snapshot['execution'].get('upload_manifest'), upload.model_dump(mode='json'))
+                            or not same_payload(snapshot['execution'], resolved_configuration)):
+                        reject('CONFIGURATION_INVALID', 'Frozen upload source differs from expected Draft revision.')
+                    self._validate_upload_source(connection, persisted.configuration, principal=principal)
                 judgement = persisted.configuration.judgement
                 if (persisted.configuration.investigation.mode == "detail"
                         or snapshot.get("mode") == "detail"
@@ -1500,7 +1533,7 @@ class InvestigationCreationStore:
                         admission_payload["collection_recovery_protocol"] = 2
                     elif settings.triage_mode in {"select", "compare"}:
                         admission_payload["collection_recovery_protocol"] = 1
-                if (admission_payload.get("crawl_mode") == "detail"
+                if (admission_payload.get("crawl_mode") in {"detail", "creator"}
                         and collection_recovery_protocol({**admission_payload,
                             "collection_recovery_protocol": 1}) == 1):
                     admission_payload["collection_recovery_protocol"] = 1
@@ -1905,7 +1938,19 @@ class InvestigationCreationStore:
             if (frozen.get('crawl_mode') == 'detail' or payload.get('crawl_mode') == 'detail') and (
                     not marked or payload.get('crawl_mode') != 'detail'):
                 raise ValueError('单帖恢复合同无效，不能使用旧任务恢复入口')
-            if marked:
+            upload = frozen.get('crawl_mode') == 'upload' or payload.get('crawl_mode') == 'upload'
+            if upload:
+                if (frozen.get('platform') != 'local' or frozen.get('crawl_mode') != 'upload'
+                        or not frozen.get('upload_manifest')
+                        or action not in {'resume_analysis', 'backfill_analysis'}):
+                    raise ValueError('上传恢复合同无效')
+                if self.admission.enabled and (admission is None or admission['kind'] != 'investigation'
+                        or any(payload.get(key) != value for key, value in frozen.items())):
+                    raise ValueError('上传恢复准入配置与冻结配置不一致')
+                if owner != row['owner_principal']:
+                    raise ValueError('只能恢复自己的上传任务')
+            admitted_recovery = marked or (upload and self.admission.enabled)
+            if admitted_recovery:
                 if (owner != row['owner_principal'] or owner != admission['owner_id']
                         or admission['job_id'] != job_id or admission['state'] != 'RESERVED'
                         or admission['decision'] != 'OPEN'):
@@ -1918,7 +1963,7 @@ class InvestigationCreationStore:
                 if (old["run_id"], old["action"], old["analyze_limit"]) != (row["id"], action, analyze_limit):
                     raise ValueError("同一恢复请求不能改变内容")
                 return False
-            if marked and admission['queue_state'] != 'HELD':
+            if admitted_recovery and admission['queue_state'] != 'HELD':
                 raise ValueError('请等待当前任务执行结束后再恢复')
             if analyze_limit and analyze_limit != int(frozen.get("analyze_limit") or 0):
                 raise ValueError("恢复不能修改已确认的分析数量")
@@ -1930,6 +1975,9 @@ class InvestigationCreationStore:
                     'wait_budget_exhausted', 'execution_budget_exhausted', 'launch_budget_exhausted',
                     'request_budget_exhausted', 'recovery_summary_reconciliation_required',
                     'geographic_summary_reconciliation_required', 'recovery_summary_publication_unknown')}
+                if (collection_recovery_protocol(payload) == 1
+                        and payload.get('crawl_mode') == frozen.get('crawl_mode') == 'creator'):
+                    allowed.add('collection_recovery_creator_delivery_reconciliation_required')
                 if action == 'finish_collection' and row['status'] == 'INTERRUPTED':
                     allowed.add('collection_recovery_platform_verification_required')
             analysis_completion = (action in {"resume_analysis", "backfill_analysis"}
@@ -1941,7 +1989,7 @@ class InvestigationCreationStore:
             db.execute("UPDATE investigation_resume_commands SET state='superseded' WHERE run_id=? AND state='queued'", (row["id"],))
             db.execute("INSERT INTO investigation_resume_commands (request_key,run_id,action,analyze_limit,state,created_at) VALUES (?,?,?,?,?,?)",
                        (request_key, row["id"], action, analyze_limit, "queued", self._now_text()))
-            if marked:
+            if admitted_recovery:
                 payload.pop('resume_action', None)
                 db.execute("UPDATE task_admissions SET queue_state='QUEUED',execution_token='',payload_json=?,updated_at=? WHERE id=?",
                     (json.dumps(payload), self._now_text(), admission['id']))
@@ -1997,7 +2045,15 @@ class InvestigationCreationStore:
                     payload = json.loads(admission['payload_json']) if admission else {}
                     # Even a malformed marked contract must retain its admission fence.
                     protocol = payload.get('collection_recovery_protocol')
-                    if type(protocol) is int and protocol in {1, 2}:
+                    run = db.execute('SELECT * FROM investigation_runs WHERE id=?', (run_id,)).fetchone()
+                    frozen = json.loads(run['confirmed_configuration_json'])['execution']
+                    upload = frozen.get('crawl_mode') == 'upload' or payload.get('crawl_mode') == 'upload'
+                    if upload and (admission is None or admission['kind'] != 'investigation'
+                            or admission['owner_id'] != run['owner_principal']
+                            or admission['job_id'] != run['job_id']
+                            or any(payload.get(key) != value for key, value in frozen.items())):
+                        raise LeaseLostError('Upload recovery admission changed before prepare')
+                    if (type(protocol) is int and protocol in {1, 2}) or upload:
                         if (admission['decision'] != 'OPEN' or admission['state'] != 'RESERVED'
                                 or admission['execution_token'] != claim_token):
                             raise LeaseLostError('Recovery command admission changed before prepare')

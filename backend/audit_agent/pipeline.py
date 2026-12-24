@@ -21,10 +21,14 @@ from pathlib import Path
 from time import perf_counter, time_ns
 
 import requests
+from websockets.exceptions import ConnectionClosed
 
 from .auth_state_cipher import auth_state_cipher
 from .asr_chunks import ASROutOfMemoryError, is_asr_oom
 from .asset_utils import download_url_with_error, safe_filename_from_url, split_csv_urls
+from backend.investigation_creation.errors import InvestigationCreationError
+from .collection_wait import RecoveryWaitExhausted
+from .analysis_errors import AnalysisPersistenceError, audit_storage_write
 from .collection_recovery_runner import RecoveryDeferred
 from .crawler_route import CollectionRouteError, get_current_route_context, acquire_route_execution, route_execution_context
 from .config import settings
@@ -58,6 +62,9 @@ from .triage import (TriageEngine, legacy_collected_keywords, load_collected_sel
                      mark_candidates_collected, rank_candidates, select_candidate, write_candidates_file)
 from .video_processor import DemoAudioProcessor, DemoFrameExtractor
 
+
+
+UPLOAD_VIDEO_REVIEW_MODEL = "qwen3.8-max"
 
 
 class _TriagePreparationStopped(Exception):
@@ -362,7 +369,7 @@ class AuditPipeline:
         self._ordinary_recovery_enabled = False
         self._geographic_recovery_enabled = False
         if (admission_execution and getattr(self, '_execution_health', None) is not None
-                and request.platform == 'dy' and request.crawl_mode in {'search', 'detail'}):
+                and request.platform == 'dy' and request.crawl_mode in {'search', 'detail', 'creator'}):
             from backend.task_admission.execution import assert_collection_task
             admission = assert_collection_task(self.job_id, admission_execution)
             payload = json.loads(admission['payload_json'])
@@ -428,6 +435,7 @@ class AuditPipeline:
             job_store.update_control(self.job_id, failure={})
             job_store.log(self.job_id, "开始任务")
             verified = verified if geographic_entry else self._verified_m3_snapshot()
+            self._configure_upload_source(verified, request.crawl_mode)
             if request.crawl_mode == 'detail' and verified is None:
                 raise ValueError('single-post execution requires a verified frozen Run')
             if getattr(request, "geographic_plan", None) and verified is None:
@@ -536,6 +544,8 @@ class AuditPipeline:
                 if confirmed_limit_value is not None and getattr(request, "auto_analyze", None) is None
                 else None
             )
+            if getattr(self, "_upload_manifest", None):
+                selection_limit = None
             dy_creator = request.run_crawler and request.platform == "dy" and request.crawl_mode == "creator"
             membership_options = {"complete_only": True} if dy_creator else {}
             selected_memberships: list[dict] = []
@@ -544,7 +554,9 @@ class AuditPipeline:
             if request.run_crawler:
                 source_root = settings.outputs_dir / self.job_id
                 crawl_dir = source_root / "crawler"
-                job_store.log(self.job_id, f"等待 MediaCrawler 爬取锁：{request.platform}")
+                job_store.log(self.job_id,
+                    "单帖调查：准备采集指定作品，正在申请账号和采集资源"
+                    if request.crawl_mode == "detail" else f"等待 MediaCrawler 爬取锁：{request.platform}")
                 last_progress = {"done": -1}
                 # A resumed task keeps every already-persisted result, regardless
                 # of whether it came from an authoritative M3 run or an ordinary
@@ -560,8 +572,9 @@ class AuditPipeline:
                 stream_enqueue_lock = threading.Lock()
                 geographic_route_borrows: list[threading.Event] = []
                 ordinary_triage = (not geographic and request.platform == "dy"
-                                   and (request.crawl_mode == "detail" or (request.crawl_mode == "search"
-                                   and (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}))))
+                    and (request.crawl_mode == "detail" or (dy_creator and self._ordinary_recovery_enabled)
+                         or (request.crawl_mode == "search" and (self._ordinary_recovery_enabled
+                             or settings.triage_mode in {"select", "compare"}))))
                 analysis_errors: list[BaseException] = []
                 batch_writer = BatchWriter(
                     job_id=self.job_id,
@@ -668,7 +681,7 @@ class AuditPipeline:
                         refreshed_memberships,
                         refreshed_refs,
                     ) = self.ingestion.validated_selection_for_task(
-                        self.job_id
+                        self.job_id, **membership_options
                     )
                     selected_memberships[:] = refreshed_memberships
                     selected_refs[:] = refreshed_refs
@@ -715,9 +728,43 @@ class AuditPipeline:
                         for ref in refs:
                             put_stream_entry(ref)
 
+                def prepare_ordinary_comment_media(contents, comments):
+                    config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
+                    if request.platform == "dy" and config and bool(getattr(request, "collect_media", True)) and bool(getattr(request, "collect_comments", True)) and not geographic and not ordinary_triage:
+                        from .comment_media_delivery import prepare, ordinary_binding, resources
+                        from .ordinary_comment_media import required_media_state
+                        for media_item in contents:
+                            media_comments = [c for c in comments if self._content_id(c, request.platform) == self._content_id(media_item, request.platform)]
+                            if not resources(media_comments, self._content_id(media_item, request.platform)):
+                                continue
+                            policy = self._geographic_media_policy(media_item, request.platform, True)
+                            readiness = required_media_state(crawl_dir, media_item, policy)
+                            if readiness == "pending":
+                                return False
+                            media_binding = ordinary_binding(self.job_id, request.platform, media_item)
+                            required_ready = readiness == "ready"
+                            live_route = getattr(self, "_collection_route_context", None)
+                            def media_fence():
+                                self._assert_geographic_lease()
+                                if crawl_stop_requested():
+                                    raise _TriagePreparationStopped("comment media preparation stopped")
+                            def media_download(url, target, **budget):
+                                job = job_store.get(self.job_id) or {}
+                                return download_url_with_error(url, target, platform=request.platform,
+                                    referer=self._content_url(media_item, request.platform),
+                                    collection_route_provenance=media_item.get("collection_route_provenance"),
+                                    owner_id=str(job.get("owner_user_id") or "local-user"), execution_id=self.job_id,
+                                    route_context=live_route, required_route=True, **budget)
+                            prepare(crawl_dir, media_binding, media_comments, config,
+                                owner_id=str((job_store.get(self.job_id) or {}).get("owner_user_id") or "local-user"),
+                                download=media_download, fence=media_fence, task_root=source_root, health=getattr(self, "_execution_health", None),
+                                route_available=required_ready and live_route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")),
+                                deferred_reason="post_required_not_ready" if not required_ready else "route_unavailable")
+                    return True
+
                 def enqueue_stream_batch(
                     contents: list[dict], comments: list[dict]
-                ) -> None:
+                ) -> bool | None:
                     if dy_creator:
                         for item in contents:
                             if not crawl_epoch_is_current():
@@ -725,6 +772,8 @@ class AuditPipeline:
                             key = content_identity(item, "dy")
                             if not key or key in selected_identities or len(selected_identities) >= creator_target:
                                 continue
+                            if not prepare_ordinary_comment_media([item], comments):
+                                return False
                             for path in batch_writer.add([item], comments):
                                 ingest_completed_batch(path, creator_key=key)
                         return
@@ -741,6 +790,8 @@ class AuditPipeline:
                                     identity in selected_identities
                                     or len(selected_memberships) >= selection_limit))):
                                 continue
+                            if not prepare_ordinary_comment_media([content], comments):
+                                return False
                             batch_paths = batch_writer.add([content], comments)
                             if (self._ordinary_recovery_enabled or settings.triage_mode in {"select", "compare"}) and request.crawl_mode == "search":
                                 batch_paths.extend(batch_writer.flush_due(force=True))
@@ -750,6 +801,8 @@ class AuditPipeline:
                         return
                     if not contents:
                         return
+                    if not prepare_ordinary_comment_media(contents, comments):
+                        return False
                     if use_batch_ingestion:
                         for batch_path in batch_writer.add(contents, comments):
                             ingest_completed_batch(batch_path)
@@ -830,6 +883,7 @@ class AuditPipeline:
                             request.platform,
                             subject_key,
                             analyze_limit=analyze_limit,
+                            retry_check=wait_if_analysis_paused,
                         )
                         if claim is False:
                             analyzed_ids.add(subject_key)
@@ -840,30 +894,32 @@ class AuditPipeline:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=request.platform,
-                                content_key=subject_key,
-                                result=result,
-                                result_path=result_path,
-                                content_id=ref.get("content_id"),
-                            )
-                            self.ingestion.mark_content_status(
-                                request.platform,
-                                subject_key,
-                                "completed",
-                                str(result_path),
-                                task_id=self.job_id,
-                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                            )
-                            results.append(persisted or result)
                         except CollectionRouteError as exc:
                             defer_stream_subject(subject, subject_key, exc)
                             continue
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
+                            raise
                         except Exception as exc:
                             self._record_subject_failure(request.platform, subject_key, subject, exc)
                             analyzed_ids.add(subject.note_id)
                             continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=request.platform,
+                            content_key=subject_key,
+                            result=result,
+                            result_path=result_path,
+                            content_id=ref.get("content_id"),
+                        )
+                        self.ingestion.mark_content_status(
+                            request.platform,
+                            subject_key,
+                            "completed",
+                            str(result_path),
+                            task_id=self.job_id,
+                            audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
+                        )
+                        results.append(persisted or result)
                         job_store.update(self.job_id, items=results)
                         job_store.log(self.job_id, f"边抓边分析完成：{subject.note_id}")
 
@@ -898,6 +954,7 @@ class AuditPipeline:
                             request.platform,
                             subject_key,
                             analyze_limit=analyze_limit,
+                            retry_check=wait_if_analysis_paused,
                         )
                         if claim is False:
                             analyzed_ids.add(subject.note_id)
@@ -908,28 +965,30 @@ class AuditPipeline:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=request.platform,
-                                content_key=subject_key,
-                                result=result,
-                                result_path=result_path,
-                            )
-                            self.ingestion.mark_content_status(
-                                request.platform,
-                                subject_key,
-                                "completed",
-                                str(result_path),
-                                task_id=self.job_id,
-                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                            )
                         except CollectionRouteError as exc:
                             defer_stream_subject(subject, subject_key, exc)
                             continue
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
+                            raise
                         except Exception as exc:
                             self._record_subject_failure(request.platform, subject_key, subject, exc)
                             analyzed_ids.add(subject.note_id)
                             continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=request.platform,
+                            content_key=subject_key,
+                            result=result,
+                            result_path=result_path,
+                        )
+                        self.ingestion.mark_content_status(
+                            request.platform,
+                            subject_key,
+                            "completed",
+                            str(result_path),
+                            task_id=self.job_id,
+                            audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
+                        )
                         results.append(persisted or result)
                         job_store.update(self.job_id, items=results)
                         job_store.log(self.job_id, f"边抓边分析完成：{subject.note_id}")
@@ -985,6 +1044,9 @@ class AuditPipeline:
                     except RecoveryDeferred as exc:
                         # Preserve the recovery reason for the owning thread;
                         # a bounded authority wait is not a permanent user stop.
+                        analysis_errors.append(exc)
+                    except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError) as exc:
+                        # Hand control/storage failures unchanged to the owner after cleanup.
                         analysis_errors.append(exc)
                     except CrawlerVerificationError as exc:
                         analysis_errors.append(exc)
@@ -1169,6 +1231,13 @@ class AuditPipeline:
                                 on_account=recovery_account, on_verification=recovery_verification)
                             self._collection_recovery_runner = runner
                             runner.reconcile()
+                            if request.crawl_mode == "creator":
+                                return self._run_creator_with_recovery(
+                                    save_root=crawl_dir, recovery_runner=runner, recovery_contract=contract,
+                                    committed_ids=selected_identities, checkpoint=checkpoint,
+                                    target=creator_target, commit_page=persist_creator_checkpoint,
+                                    content_callback=enqueue_stream_batch, refresh_committed=refresh_selected_contents,
+                                    stop_checker=crawl_stop_requested)
                             if request.crawl_mode == "detail":
                                 return self._run_single_post(request=request, save_root=crawl_dir,
                                     recovery_runner=runner, recovery_contract=contract,
@@ -1364,7 +1433,7 @@ class AuditPipeline:
                                 )
                             job_store.log(self.job_id, f"启动 MediaCrawler 关键词爬取 {request.platform}: {request.keyword}")
                             crawler_start_page, crawler_resume_keyword, crawler_resume_page = latest_resume_parameters()
-                            return self.crawler.run_search(
+                            search_output = self.crawler.run_search(
                                 platform=request.platform,
                                 keyword=request.keyword,
                                 start_page=crawler_start_page,
@@ -1393,6 +1462,11 @@ class AuditPipeline:
                                 resume_keyword=crawler_resume_keyword,
                                 resume_page=crawler_resume_page,
                             )
+                            if not stream_callback_enabled:
+                                # Preparation stays in the active route without
+                                # changing non-streaming ingestion or analysis.
+                                prepare_ordinary_comment_media(search_output.contents, search_output.comments)
+                            return search_output
 
                         output = None
                         risk_proxy_ids = set()
@@ -1559,7 +1633,8 @@ class AuditPipeline:
                                 raise RuntimeError("crawler_account_login_required: 当前没有可用采集账号。")
                         return output
 
-                    if dy_creator and (len(selected_identities) >= creator_target or checkpoint.get("exhausted")):
+                    if (dy_creator and not self._ordinary_recovery_enabled
+                            and (len(selected_identities) >= creator_target or checkpoint.get("exhausted"))):
                         output = CrawlOutput(request.platform, [], [], crawl_dir)
                     else:
                         with (_crawler_lock if settings.app_auth_mode != "required" else nullcontext()):
@@ -1597,6 +1672,9 @@ class AuditPipeline:
                         stream_queue.put(None)
                         stream_analyzer.join()
                 for analysis_error in analysis_errors:
+                    if isinstance(analysis_error, (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError)):
+                        raise analysis_error
+                for analysis_error in analysis_errors:
                     if isinstance(analysis_error, (CrawlerVerificationError, CollectionRouteError)):
                         raise analysis_error
                 if analysis_errors:
@@ -1606,6 +1684,16 @@ class AuditPipeline:
                     job_store.log(self.job_id, f"MediaCrawler command: {shlex.join(map(str, output.command))}")
                 if crawl_stop_requested():
                     job_store.log(self.job_id, "采集已暂停，不再抓取新内容")
+            elif getattr(self, "_upload_manifest", None):
+                source_root = settings.outputs_dir / self.job_id
+                crawl_dir = source_root
+                output = self._normalize_upload_output()
+                crawl_finished.set()
+                results = list(job_snapshot.get("items") or [])
+                analyzed_ids = {str(item.get("note_id") or "") for item in results}
+                analyze_limit = len(self._upload_manifest["assets"])
+                skip_final_supplement = False
+                crawler_concurrency = request.max_concurrency
             else:
                 source_root = self._resolve_source_root(request.source_output_id)
                 crawl_dir = source_root / "crawler"
@@ -1703,7 +1791,7 @@ class AuditPipeline:
                     comments=output.comments,
                     keyword=request.keyword if request.crawl_mode == "search" else (request.creator_url or request.creator_id),
                     category=request.lexicon_category if getattr(request, "keyword_source", "keyword") == "lexicon" else "",
-                    **({"media_source_task_id": source_root.name} if not request.run_crawler else {}),
+                    **({"media_source_task_id": source_root.name} if not request.run_crawler and not getattr(self, "_upload_manifest", None) else {}),
                 )
                 if selection_limit is not None:
                     (
@@ -1720,6 +1808,10 @@ class AuditPipeline:
                             "completed",
                             task_id=self.job_id,
                         )
+            if getattr(self, "_upload_manifest", None):
+                upload_refs = self._validated_upload_refs()
+                output.contents = [ref["item"] for ref in upload_refs]
+                ingested_refs_by_key = self._refs_by_content_key(upload_refs)
             subject_contents = output.contents
             if getattr(self, "_triage_local_media", False):
                 completed_keys = {str(ref.get("content_key")) for ref in
@@ -1769,42 +1861,45 @@ class AuditPipeline:
                     subject_key = self._subject_content_key(subject, ingested_refs_by_key)
                     subject_ref = ingested_refs_by_key.get(subject_key, {})
                     job_store.log(self.job_id, f"分析第 {idx}/{total} 条：{subject.note_id}")
-                    try:
-                        if subject_key:
-                            claim = self.ingestion.claim_content_for_analysis(
-                                self.job_id,
-                                output.platform,
-                                subject_key,
-                                analyze_limit=analyze_limit,
-                            )
-                            if claim is False:
-                                analyzed_ids.add(subject.note_id)
-                                continue
-                        with _analysis_lock_for(self.job_id):
+                    if subject_key:
+                        claim = self.ingestion.claim_content_for_analysis(
+                            self.job_id,
+                            output.platform,
+                            subject_key,
+                            analyze_limit=analyze_limit,
+                            retry_check=wait_if_analysis_paused,
+                        )
+                        if claim is False:
+                            analyzed_ids.add(subject.note_id)
+                            continue
+                    with _analysis_lock_for(self.job_id):
+                        try:
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=output.platform,
-                                content_key=subject_key or subject.note_id,
-                                result=result,
-                                result_path=result_path,
-                                content_id=subject_ref.get("content_id"),
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
+                            raise
+                        except Exception as exc:
+                            self._record_subject_failure(output.platform, subject_key, subject, exc)
+                            analyzed_ids.add(subject.note_id)
+                            continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=output.platform,
+                            content_key=subject_key or subject.note_id,
+                            result=result,
+                            result_path=result_path,
+                            content_id=subject_ref.get("content_id"),
+                        )
+                        if subject_key:
+                            self.ingestion.mark_content_status(
+                                output.platform,
+                                subject_key,
+                                "completed",
+                                str(result_path),
+                                task_id=self.job_id,
+                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
                             )
-                            if subject_key:
-                                self.ingestion.mark_content_status(
-                                    output.platform,
-                                    subject_key,
-                                    "completed",
-                                    str(result_path),
-                                    task_id=self.job_id,
-                                    audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                                )
-                    except Exception as exc:
-                        self._record_subject_failure(output.platform, subject_key, subject, exc)
-                        analyzed_ids.add(subject.note_id)
-                        continue
                     results.append(persisted or result)
                     analyzed_ids.add(subject.note_id)
                     job_store.update(self.job_id, items=results)
@@ -1930,6 +2025,7 @@ class AuditPipeline:
             )
         except RecoveryDeferred as exc:
             self._assert_geographic_lease()
+            self._record_collection_error_diagnostic(exc, phase="recovery_deferred")
             # The fenced JobStore acquires the target writer first, then holds
             # health.commit_guard through COMMIT (never invert the lock order).
             try:
@@ -1941,19 +2037,23 @@ class AuditPipeline:
         except CollectionRouteError as exc:
             self._assert_geographic_lease()
             first_error = getattr(self, "_stream_route_error", None) or exc
-            self._record_route_block(first_error)
+            self._record_route_block(first_error, caught_error=exc)
             raise first_error from None
+        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
+            raise
         except Exception as exc:
             self._assert_geographic_lease()
             stream_route_error = getattr(self, "_stream_route_error", None)
             secondary_route_error = (isinstance(exc, CrawlerVerificationError)
                                      and getattr(stream_route_error, 'code', None) == 'PROXY_UNAVAILABLE')
             if stream_route_error is not None and not secondary_route_error:
-                self._record_route_block(stream_route_error)
+                self._record_route_block(stream_route_error, caught_error=exc)
                 raise stream_route_error from None
             if getattr(request, "run_crawler", False) and not crawl_epoch_is_current():
                 job_store.log(self.job_id, f"旧采集轮次异常结束，未覆盖当前轮次状态：{exc}")
                 return
+            if getattr(request, "run_crawler", False):
+                self._record_collection_error_diagnostic(exc, phase="pipeline_exception")
             if isinstance(exc, CrawlerVerificationError):
                 if (crawler_account_id and not getattr(exc, "account_risk_recorded", False)
                         and not getattr(exc, "verification_delivery_pending", False)):
@@ -2029,8 +2129,7 @@ class AuditPipeline:
                     # after acquiring the target writer, including this projection.
                     job_store.update(self.job_id, collection_recovery=summary)
                 except Exception:
-                    from backend.investigation_creation.errors import LeaseLostError
-                    if not isinstance(original_error, (RecoveryDeferred, LeaseLostError)):
+                    if not isinstance(original_error, (RecoveryDeferred, InvestigationCreationError, RecoveryWaitExhausted)):
                         raise
                     # Original unknown/lease-loss remains the recovery boundary;
                     # the next invocation recomputes this deterministic projection.
@@ -2099,7 +2198,8 @@ class AuditPipeline:
             raise RecoveryDeferred('previous_route_still_bound')
         owner = str((job_store.get(self.job_id) or {}).get('owner_user_id') or 'local-user')
         pin = getattr(self, '_direct_egress_pin', None)
-        bundle = acquire_route_execution(account_id, self.job_id, owner,
+        from .crawler_route import reserve_route_execution
+        bundle = reserve_route_execution(account_id, self.job_id, owner,
             account_store=getattr(self.crawler, 'account_store', None) or crawler_account_store,
             investigation_collection=True,
             **({'direct_egress_pin': pin} if pin is not None else {}))
@@ -2229,7 +2329,59 @@ class AuditPipeline:
                 job_store.log(self.job_id, "代理来源停止标记写入失败；本任务已暂停", level="error",
                               error_code=exc.code, action="retry_after_recovery")
 
-    def _record_route_block(self, exc: CollectionRouteError) -> None:
+    def _record_collection_error_diagnostic(self, exc, *, phase, caught_error=None):
+        """Keep the actual throw sites without publishing transport secrets.
+
+        Diagnostics are observational: neither a write failure nor an additional
+        exception chain may change the existing recovery/stop decision.
+        """
+        try:
+            def describe(error):
+                chain, seen = [], set()
+                while error is not None and id(error) not in seen:
+                    seen.add(id(error))
+                    frames = [{"file": frame.filename, "line": frame.lineno,
+                               "function": frame.name}
+                              for frame in traceback.extract_tb(error.__traceback__)]
+                    record = {"error_type": type(error).__name__, "stack_frames": frames}
+                    # No raw exception text, source lines, locals or request URLs.
+                    for field in ("code", "reason"):
+                        value = getattr(error, field, None)
+                        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,128}", value):
+                            record[field] = value
+                    attempt_id = getattr(error, "crawler_attempt_id", None)
+                    if isinstance(attempt_id, str) and re.fullmatch(r"[a-f0-9]{32}", attempt_id):
+                        record["crawler_attempt_id"] = attempt_id
+                    chain.append(record)
+                    error = error.__cause__ or error.__context__
+                return chain
+
+            trace_id = str(time_ns())
+            record = {"trace_id": trace_id, "job_id": self.job_id, "phase": phase,
+                      "exception_chain": describe(exc)}
+            if caught_error is not None and caught_error is not exc:
+                record["caught_exception_chain"] = describe(caught_error)
+            path = settings.outputs_dir / self.job_id / "collection_failures" / f"{trace_id}.json"
+            saved = self._save_audit_trace(path, record, [], [], label="采集流程")
+            if saved:
+                origin = next((item["stack_frames"][-1] for item in reversed(record["exception_chain"])
+                               if item["stack_frames"]), None)
+                location = (f"{Path(origin['file']).name}:{origin['line']}:{origin['function']}"
+                            if origin else "无异常栈")
+                try:
+                    job_store.log(self.job_id,
+                        f"采集错误诊断已保存：阶段={phase}，异常={type(exc).__name__}，"
+                        f"位置={location}，诊断=collection_failures/{path.name}",
+                        stage="pipeline", level="warning")
+                except Exception:
+                    pass
+            return saved
+        except Exception:
+            # Preserve the original exception and its control-flow semantics.
+            return None
+
+    def _record_route_block(self, exc: CollectionRouteError, *, caught_error=None) -> None:
+        self._record_collection_error_diagnostic(exc, phase="route_block", caught_error=caught_error)
         deferred = exc.code in {"PROXY_BUSY", "SUPPLEMENT_DEFERRED"}
         self.ingestion.reset_analyzing_for_task(self.job_id)
         current = job_store.get(self.job_id) or {}
@@ -2273,7 +2425,10 @@ class AuditPipeline:
         content_blocked = is_content_blocked(exc)
         self._begin_subject_audit()
         folder = settings.outputs_dir / self.job_id / "post_failures"
-        if oom:
+        from backend.uploaded_media.staging import UploadMediaNotReady
+        if isinstance(exc, UploadMediaNotReady):
+            reason, error_code = str(exc), "upload_media_not_ready"
+        elif oom:
             reason = "语音转写 GPU 显存不足，当前帖子未完成审核"
             error_code = "asr_gpu_out_of_memory"
         elif content_blocked:
@@ -2302,6 +2457,11 @@ class AuditPipeline:
                   "stage": getattr(self, "_current_audit_stage", "post_audit"),
                   "error_type": type(exc).__name__, "cause_types": [type(e).__name__ for e in chain],
                   "http_statuses": statuses, "action": "skip_post"}
+        if getattr(self, "_upload_manifest", None):
+            for order, asset in enumerate(self._upload_manifest["assets"]):
+                if asset["id"] == subject.note_id:
+                    record.update(upload_attachment=dict(asset), upload_order=order)
+                    break
         record["diagnostic_paths"] = list(dict.fromkeys(
             path for error in chain
             for path in getattr(error, "diagnostic_paths", [])
@@ -2336,12 +2496,40 @@ class AuditPipeline:
         if provider_failure:
             raise AuditProviderCallError(provider_failure)
 
+    @staticmethod
+    def _asr_request_failure_code(exc: Exception) -> str:
+        # Only called at the transcribe boundary, after the client's retries.
+        # Do not classify generic OSError (disk/permissions), API rejection,
+        # configuration, cancellation or translation failures as a missing voice track.
+        if isinstance(exc, (TimeoutError, requests.Timeout)):
+            return "asr_request_timeout"
+        if isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError)):
+            return ""
+        if isinstance(exc, (ConnectionError, requests.ConnectionError, ConnectionClosed)):
+            return "asr_connection_failed"
+        return ""
+
     def _record_audit_gap(self, exc: Exception, *, stage: str, label: str,
                           source: str = "", start=None, end=None,
                           note_id: str = "", **metadata) -> dict:
-        """Only an explicit provider refusal may become a partial result."""
-        if not is_content_blocked(exc):
+        """Persist an explicitly supported, diagnosed stage failure."""
+        contract_error = exc if isinstance(exc, FusionAuditContractError) else (
+            exc.__cause__ if isinstance(exc, AuditProviderCallError) else None
+        )
+        diagnostic_refs = getattr(contract_error, "diagnostic_refs", [])
+        contract_failed = (stage == "fusion_audit"
+                           and isinstance(contract_error, FusionAuditContractError)
+                           and bool(diagnostic_refs))
+        asr_code = self._asr_request_failure_code(exc) if stage == "asr_transcription" else ""
+        if not contract_failed and not asr_code and not is_content_blocked(exc):
             raise exc
+        error_code = asr_code or ("fusion_contract_invalid" if contract_failed else "audit_content_blocked")
+        reason = ("综合研判输出未通过证据或格式校验，有限重试已结束；保留已完成阶段结果，需人工复核"
+                  if contract_failed else "模型供应商内容安全检查拦截，需人工复核；不代表已判定违规")
+        if asr_code:
+            reason = ("语音转写请求超时" if asr_code == "asr_request_timeout" else "语音转写连接失败") + (
+                "，请求重试已结束；语音未审，需人工复核，不代表无语音或无风险"
+            )
         def seconds(value):
             if isinstance(value, bool) or value is None or value == "":
                 return None
@@ -2355,24 +2543,23 @@ class AuditPipeline:
             start, end = None, None
         gap = {
             "stage": stage, "label": label, "source": source,
-            "status": "unreviewed", "error_code": "audit_content_blocked",
-            "reason": "模型供应商内容安全检查拦截，需人工复核；不代表已判定违规",
+            "status": "unreviewed", "error_code": error_code,
+            "reason": reason,
             "manual_review_required": True, "start": start, "end": end,
             **metadata,
         }
+        if contract_failed:
+            gap["diagnostic_refs"] = diagnostic_refs
         # Initialized before any per-post worker threads start.
         if not hasattr(self, "_audit_gaps"):
             self._audit_gaps = []
         self._audit_gaps.append(gap)
         note_id = note_id or getattr(self, "_audit_note_id", "")
         folder = settings.outputs_dir / self.job_id / "audit_gaps"
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{note_id or 'content'}-{time_ns()}.json").write_text(
-            json.dumps({"note_id": note_id, "action": "skip_unit", **gap}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        job_store.log(self.job_id, f"笔记 {note_id}：{label}被供应商拦截，已记录待人工复核；继续其余部分",
-                      level="warning", error_code="audit_content_blocked", retryable=False, action="skip_unit")
+        self._write_execution_json(folder / f"{note_id or 'content'}-{time_ns()}.json",
+                                   {"note_id": note_id, "action": "skip_unit", **gap})
+        job_store.log(self.job_id, f"笔记 {note_id}：{label}未完成，{reason}；继续其余部分",
+                      level="warning", error_code=error_code, retryable=False, action="skip_unit")
         return gap
 
     def _partial_fusion_result(self, subject: AuditSubject, evidence_index: dict) -> dict:
@@ -2413,6 +2600,7 @@ class AuditPipeline:
             if not job:
                 return
             verified = self._verified_m3_snapshot()
+            self._configure_upload_source(verified, job.get("crawl_mode"))
             if job.get('crawl_mode') == 'detail' and verified is None:
                 raise ValueError('single-post analysis requires a verified frozen Run')
             if (verified or job).get('crawl_mode') == 'detail' and not getattr(self, '_ordinary_recovery_enabled', False):
@@ -2427,7 +2615,7 @@ class AuditPipeline:
             job_store = self._fenced_job_store()
             if verified is not None:
                 job = {**job, **verified, "current_audit_config_revision_id": verified["_verified_audit_config_revision_id"]}
-                analyze_limit = verified["analyze_limit"]
+                analyze_limit = len(self._upload_manifest["assets"]) if getattr(self, "_upload_manifest", None) else verified["analyze_limit"]
                 analysis_batch_size = verified["analysis_batch_size"]
                 self.authoritative_m3 = True
             platform = str(job.get("platform") or "xhs")
@@ -2435,7 +2623,18 @@ class AuditPipeline:
             collect_media = bool(job.get("collect_media", True))
             self._geographic_collect_media = collect_media
             source_root = self._resume_source_root(job)
-            refs = self.ingestion.pending_for_task(self.job_id, limit=max(0, analyze_limit))
+            if getattr(self, "_upload_manifest", None):
+                memberships, _ = self.ingestion.validated_selection_for_task(self.job_id)
+                if not memberships:
+                    output = self._normalize_upload_output()
+                    self._ingest_loaded_output(platform="local", contents=output.contents,
+                                               comments=[], keyword="")
+                self._validated_upload_refs()
+                self.ingestion.reset_analyzing_for_task(self.job_id)
+                refs = [ref for ref in self._validated_upload_refs()
+                        if ref["analyze_status"] in {"queued", "failed"}]
+            else:
+                refs = self.ingestion.pending_for_task(self.job_id, limit=max(0, analyze_limit))
             existing_items = job.get("items") or []
             results = list(existing_items)
             analyzed_ids = {str(item.get("note_id") or "") for item in results if item.get("note_id")}
@@ -2465,9 +2664,16 @@ class AuditPipeline:
                     retryable=False,
                     action="skip_image_and_video_analysis",
                 )
-            if self._analysis_media_scope() == "image_text":
+            if self._analysis_media_scope() == "image_text" and not getattr(self, "_upload_manifest", None):
                 job_store.log(self.job_id, "继续分析范围：仅分析图文内容，视频内容将跳过")
             job_store.log(self.job_id, f"继续分析开始：待处理 {len(refs)} 条")
+            def analysis_can_continue():
+                if settings.app_auth_mode == "required":
+                    self._assert_collection_execution()
+                current = job_store.control(self.job_id)
+                return not any(current.get(key) for key in (
+                    "stop_all_requested", "analysis_stop_requested", "analysis_paused"))
+
             batch_size = max(1, analysis_batch_size)
             for batch_start in range(0, len(refs), batch_size):
                 if settings.app_auth_mode == "required":
@@ -2498,42 +2704,45 @@ class AuditPipeline:
                             continue
                         analyzed_ids.add(subject.note_id)
                         job_store.log(self.job_id, f"继续分析：{subject.note_id}")
+                        claim = self.ingestion.claim_content_for_analysis(
+                            self.job_id,
+                            platform,
+                            subject_key,
+                            analyze_limit=max(0, analyze_limit),
+                            retry_check=analysis_can_continue,
+                        )
+                        if claim is False:
+                            continue
                         try:
-                            claim = self.ingestion.claim_content_for_analysis(
-                                self.job_id,
-                                platform,
-                                subject_key,
-                                analyze_limit=max(0, analyze_limit),
-                            )
-                            if claim is False:
-                                continue
                             self._begin_subject_audit()
                             result = self._analyze_subject(subject)
                             self._assert_authoritative_provider_healthy()
-                            result_path = self._write_result_json(subject.note_id, result)
-                            persisted = self._persist_audit_result(
-                                platform=platform,
-                                content_key=subject_key,
-                                result=result,
-                                result_path=result_path,
-                                content_id=ref.get("content_id"),
-                            )
-                            self.ingestion.mark_content_status(
-                                platform,
-                                subject_key,
-                                "completed",
-                                str(result_path),
-                                task_id=self.job_id,
-                                audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
-                            )
-                            results.append(persisted or result)
-                            job_store.update(self.job_id, items=results)
                         except CollectionRouteError:
+                            raise
+                        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
                             raise
                         except Exception as exc:
                             self._record_subject_failure(platform, subject_key, subject, exc)
                             analyzed_ids.add(subject.note_id)
                             continue
+                        result_path = self._write_result_json(subject.note_id, result)
+                        persisted = self._persist_audit_result(
+                            platform=platform,
+                            content_key=subject_key,
+                            result=result,
+                            result_path=result_path,
+                            content_id=ref.get("content_id"),
+                        )
+                        self.ingestion.mark_content_status(
+                            platform,
+                            subject_key,
+                            "completed",
+                            str(result_path),
+                            task_id=self.job_id,
+                            audit_result_id=int((persisted or {}).get("audit_result_id") or (persisted or {}).get("id") or 0) or None,
+                        )
+                        results.append(persisted or result)
+                        job_store.update(self.job_id, items=results)
             final_control = job_store.control(self.job_id)
             if final_control.get("stop_all_requested"):
                 job_store.update(self.job_id, status="stopped", analysis_status="stopped", items=results)
@@ -2581,6 +2790,8 @@ class AuditPipeline:
             raise
         except CollectionRouteError as exc:
             self._record_route_block(exc)
+            raise
+        except (InvestigationCreationError, RecoveryWaitExhausted, AnalysisPersistenceError, InterruptedError):
             raise
         except Exception as exc:
             job_store.update(self.job_id, status="failed", analysis_status="failed", error=str(exc))
@@ -2872,6 +3083,8 @@ class AuditPipeline:
         return "all"
 
     def _should_analyze_subject(self, subject: AuditSubject) -> bool:
+        if getattr(self, "_upload_manifest", None) and subject.platform == "local":
+            return True
         if self._analysis_media_scope() != "image_text":
             return True
         if getattr(self, "_geographic_entry", False) and getattr(self, "_geographic_collect_media", True):
@@ -3013,6 +3226,127 @@ class AuditPipeline:
             job_store.log(self.job_id, f"账号 {name} 登录态已失效，退出本任务轮换")
         exc.account_risk_recorded = True
 
+    def _run_creator_with_recovery(self, *, save_root, recovery_runner, recovery_contract,
+                                   committed_ids, checkpoint, target, commit_page,
+                                   content_callback, refresh_committed, stop_checker):
+        """Read frozen pages and reuse detail recovery; commit only outside READs."""
+        contract, runner = recovery_contract, recovery_runner
+        creator_id = contract['creator_id']
+        pages, creators = {}, []
+        for work_id, descriptor, output in runner.completed_reads('creator'):
+            cursor = descriptor.get('cursor')
+            if (not isinstance(cursor, str) or descriptor != dict(
+                    creator_id=creator_id, cursor=cursor, configuration=contract)
+                    or work_id != 'creator:page:' + hashlib.sha256(cursor.encode()).hexdigest()):
+                raise CrawlerCollectionIncompleteError('主页列表快照与冻结目标不一致')
+            pages[cursor] = MediaCrawlerAdapter.validate_creator_page(output.creator_page, creator_id, cursor)
+            if cursor == '':
+                creators = output.creators
+
+        # Reconstruct the committed prefix from verified READ artifacts. Neither
+        # a restart nor a new account resets the page/no-progress bounds.
+        cursor, visited, seen_ids, no_progress = '', set(), set(), 0
+        resume_cursor = checkpoint.get('cursor', '')
+
+        def account_page(page):
+            nonlocal no_progress
+            if page['cursor'] in visited or len(visited) >= contract['page_limit']:
+                raise CrawlerCollectionIncompleteError('主页分页循环或已达到分页预算')
+            visited.add(page['cursor'])
+            new_ids = set(page['ids']) - seen_ids
+            no_progress = 0 if new_ids else no_progress + 1
+            seen_ids.update(page['ids'])
+            if not page['exhausted'] and (page['next_cursor'] in visited
+                    or no_progress >= contract['no_progress_page_limit']):
+                raise CrawlerCollectionIncompleteError('主页分页未取得新作品，已保留断点')
+
+        while cursor != resume_cursor:
+            page = pages.get(cursor)
+            if page is None or page['exhausted']:
+                raise CrawlerCollectionIncompleteError('主页断点缺少对应的已确认列表页')
+            account_page(page)
+            cursor = page['next_cursor']
+        refresh_committed()
+        command = []
+        while not checkpoint.get('exhausted'):
+            # A completed quota can still owe this confirmed page's checkpoint.
+            # Replay that page for delivery reconciliation, but never fetch more.
+            if len(committed_ids) >= target and cursor not in pages:
+                break
+            runner.check()
+            if stop_checker and stop_checker():
+                raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+            if len(visited) >= contract['page_limit']:
+                raise CrawlerCollectionIncompleteError('主页已达到分页预算，已保留断点')
+            descriptor = dict(creator_id=creator_id, cursor=cursor, configuration=contract)
+
+            def read(claimed, route, directory):
+                return self.crawler.run_creator(platform='dy', creator_id=contract['creator_url'],
+                    max_notes=contract['max_total_notes'], max_comments=0, max_concurrency=1,
+                    max_items_per_minute=contract['max_items_per_minute'], get_sub_comment=False,
+                    collect_comments=False, collect_media=False, save_root=directory,
+                    resume_cursor=cursor, stream_items=False, content_callback=None,
+                    stop_checker=stop_checker, account_id=claimed.account['id'],
+                    auth_state=claimed.auth_state, route_context=route)
+
+            output = runner.read('creator:page:' + hashlib.sha256(cursor.encode()).hexdigest(),
+                                 'creator', descriptor, read)
+            if output.platform != 'dy' or output.contents or output.comments:
+                raise CrawlerCollectionIncompleteError('主页列表读取包含非列表内容')
+            page = MediaCrawlerAdapter.validate_creator_page(output.creator_page, creator_id, cursor)
+            if cursor == '':
+                creators = output.creators
+            account_page(page)
+            command = output.command
+            for key in page['ids']:
+                refresh_committed()
+                if key in committed_ids:
+                    continue
+                if len(committed_ids) >= target:
+                    break
+                runner.check()
+                if stop_checker and stop_checker():
+                    raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+                detail = self._read_detail_with_recovery('dy', key,
+                    recovery_runner=runner, work_id='creator:detail:' + key,
+                    descriptor=dict(creator_id=creator_id, content_key=key, configuration=contract),
+                    job_crawl_dir=save_root, source_keyword='', max_comments=contract['detail_comments'],
+                    max_concurrency=contract['crawler_concurrency'],
+                    max_items_per_minute=contract['max_items_per_minute'],
+                    get_sub_comment=contract['get_sub_comment'], collect_comments=contract['collect_comments'],
+                    collect_media=contract['collect_media'], save_root=save_root,
+                    progress_callback=None, stop_checker=stop_checker, started_callback=None)
+                # Detail identities and media readiness are already checked by
+                # the shared helper. Delivery has its own idempotent DB boundary.
+                if len(detail.contents) != 1 or content_identity(detail.contents[0], 'dy') != key:
+                    raise CrawlerCollectionIncompleteError('主页作品详情与已确认列表不一致')
+                runner.check()
+                if stop_checker and stop_checker():
+                    raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+                try:
+                    content_callback(detail.contents, detail.comments)
+                    refresh_committed()
+                except Exception as error:
+                    runner.check()
+                    raise RecoveryDeferred('creator_delivery_reconciliation_required') from error
+                if key not in committed_ids:
+                    raise RecoveryDeferred('creator_delivery_reconciliation_required')
+                command = detail.command
+            if not set(page['ids']).issubset(committed_ids):
+                break  # Quota ended inside this page; do not skip its remainder.
+            runner.check()
+            if stop_checker and stop_checker():
+                raise CollectionRouteError('SUPPLEMENT_DEFERRED')
+            try:
+                commit_page(page['next_cursor'], page['exhausted'])
+            except Exception as error:
+                runner.check()
+                raise RecoveryDeferred('creator_delivery_reconciliation_required') from error
+            if page['exhausted']:
+                break
+            cursor = page['next_cursor']
+        return CrawlOutput('dy', [], [], save_root, creators=creators, command=command)
+
     def _read_detail_with_recovery(self, platform, content_key, *, recovery_runner,
                                    work_id, descriptor, job_crawl_dir, validate_output=None, **kwargs):
         """Read and prepare within the existing route; validation False skips preparation.
@@ -3023,8 +3357,13 @@ class AuditPipeline:
         if recovery_runner is None:
             raise RecoveryDeferred('single_post_recovery_not_enabled')
         keyword = kwargs['source_keyword']
+        attempt_count = 0
 
         def read(claimed, route, directory):
+            nonlocal attempt_count
+            attempt_count += 1
+            if kwargs.get('status_callback'):
+                kwargs['status_callback'](f"单帖采集：开始本轮第 {attempt_count} 次详情采集尝试")
             output = self.crawler.run_detail(platform, content_key, **{**kwargs,
                 'save_root': directory, 'account_id': claimed.account['id'],
                 'auth_state': claimed.auth_state, 'route_context': route,
@@ -3089,6 +3428,14 @@ class AuditPipeline:
             return not self._single_post_video_error(output.contents[0])
         descriptor = dict(platform='dy', crawl_mode='detail', content_key=content_key,
                           configuration=recovery_contract)
+
+        def log_status(message):
+            # Observability must not change a READ outcome or spend recovery budget.
+            try:
+                job_store.log(self.job_id, message, stage='crawl')
+            except Exception:
+                pass
+
         output = self._read_detail_with_recovery('dy', content_key,
             recovery_runner=recovery_runner, work_id='single-post:detail:' + content_key,
             descriptor=descriptor, job_crawl_dir=save_root, validate_output=prepare_supported_video,
@@ -3096,7 +3443,7 @@ class AuditPipeline:
             max_items_per_minute=request.max_items_per_minute, get_sub_comment=request.get_sub_comment,
             collect_comments=request.collect_comments, collect_media=request.collect_media,
             save_root=save_root, progress_callback=None, stop_checker=stop_checker,
-            started_callback=started_callback)
+            started_callback=started_callback, status_callback=log_status)
         # Includes reused authoritative receipts; never trust an unbound intermediate file.
         self._validate_single_post_output(output, content_key, request.collect_comments)
         video_error = self._single_post_video_error(output.contents[0])
@@ -3106,6 +3453,8 @@ class AuditPipeline:
         TriageMediaReadiness.validate_item_binding(output.contents[0], self.job_id, 'dy', content_key)
         if stop_checker and stop_checker():
             raise RecoveryDeferred('collection_stop_requested')
+        comment_summary = f"本次取得 {len(output.comments)} 条评论" if request.collect_comments else "本次未启用评论采集"
+        log_status(f"单帖采集及证据校验完成：1 条作品，{comment_summary}；等待后续审核")
         if progress_callback:
             progress_callback(1, 1)
         return output
@@ -3640,11 +3989,10 @@ class AuditPipeline:
     def _write_execution_json(self, path: Path, payload: dict) -> None:
         from backend.investigation_creation.execution_health import publish_json
         health = getattr(self, "_execution_health", None)
-        if health is not None:
-            publish_json(path, payload, health=health)
-        else:
-            with self._geographic_commit_guard():
-                publish_json(path, payload)
+        with self._geographic_commit_guard() if health is None else nullcontext():
+            with audit_storage_write():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                publish_json(path, payload, health=health)
 
     def _resolve_source_root(self, source_output_id: str | None) -> Path:
         if not source_output_id:
@@ -3674,6 +4022,43 @@ class AuditPipeline:
         if stderr_tail.strip():
             return f"{base}请检查 MediaCrawler 日志：{stderr_path}"
         return base
+
+    def _configure_upload_source(self, verified, requested_mode):
+        self._upload_manifest = None
+        if requested_mode == "upload" or (verified or {}).get("crawl_mode") == "upload":
+            if (not verified or verified.get("platform") != "local"
+                    or verified.get("crawl_mode") != "upload" or verified.get("run_crawler") is not False):
+                raise ValueError("upload execution requires a verified frozen Run")
+            manifest = verified.get("upload_manifest")
+            if not isinstance(manifest, dict) or not manifest.get("assets"):
+                raise ValueError("upload execution requires a frozen asset manifest")
+            self._upload_manifest = manifest
+
+    def _validated_upload_refs(self):
+        from backend.investigation_creation.upload_source import validate_selected_upload
+        memberships, refs = self.ingestion.validated_selection_for_task(self.job_id)
+        validate_selected_upload(self._upload_manifest, memberships, refs)
+        by_id = {ref["content_key"]: ref for ref in refs}
+        return [by_id[asset["id"]] for asset in self._upload_manifest["assets"]]
+
+    def _ready_upload_asset(self, asset_id):
+        from backend.uploaded_media.staging import stage_asset, UploadMediaNotReady
+        asset = next((a for a in self._upload_manifest["assets"] if a["id"] == asset_id), None)
+        if asset is None:
+            raise UploadMediaNotReady("附件不属于冻结清单")
+        path = stage_asset(settings.outputs_dir / self.job_id, asset,
+            store=getattr(self, "_upload_asset_store", None), owner=getattr(self, "_upload_owner", ""),
+            session_id=self._upload_manifest["session_id"], stop=self._capacity_stop_requested)
+        return path, asset
+
+    def _normalize_upload_output(self):
+        contents = []
+        for order, asset in enumerate(self._upload_manifest["assets"]):
+            item = dict(note_id=asset["id"], title=asset["filename"],
+                        upload_attachment=dict(asset), upload_order=order)
+            contents.append(item)
+        return CrawlOutput(platform="local", contents=contents, comments=[],
+                           output_dir=settings.outputs_dir / self.job_id)
 
     def _resume_source_root(self, job: dict) -> Path:
         current_root = settings.outputs_dir / self.job_id
@@ -3720,7 +4105,7 @@ class AuditPipeline:
             if stop_checker and stop_checker():
                 raise _TriagePreparationStopped("triage media preparation stopped")
 
-        def download(url, target):
+        def download(url, target, **budget):
             fence()
             job = job_store.get(self.job_id) or {}
             return download_url_with_error(url, target, platform=output.platform,
@@ -3728,11 +4113,16 @@ class AuditPipeline:
                 collection_route_provenance=item.get("collection_route_provenance"),
                 owner_id=str(job.get("owner_user_id") or "local-user"), execution_id=self.job_id,
                 route_context=route, required_route=True,
-                direct_egress_pin=getattr(self, "_direct_egress_pin", None))
+                direct_egress_pin=getattr(self, "_direct_egress_pin", None), **budget)
 
         ffmpeg = self.audio._resolve_ffmpeg() if policy["video_urls"] and collect_media and policy["analysis_scope"] != "image_text" else ""
         TriageMediaReadiness(root).prepare(binding, **policy, route=route,
             download=download, ffmpeg=ffmpeg, fence=fence)
+        config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
+        if output.platform == "dy" and collect_media and config:
+            from .comment_media_delivery import prepare
+            prepare(root, binding, output.comments, config, owner_id=str((job_store.get(self.job_id) or {}).get("owner_user_id") or "local-user"),
+                download=download, fence=fence, task_root=root.parent, health=getattr(self, "_execution_health", None), route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
         item["triage_media_binding"] = binding
         output.contents = [item]
         # The adapter already wrote a complete raw snapshot. Upgrade it only after
@@ -3767,6 +4157,9 @@ class AuditPipeline:
         policy = self._geographic_media_policy(item, platform, collect_media)
         root = Path(media_root) / "crawler"
         ready = TriageMediaReadiness(root).load(binding, **policy, fence=self._assert_geographic_lease)
+        from .comment_media_delivery import load_binding
+        if platform == "dy" and collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
+            ready["comment_media"] = load_binding(root, binding, fence=self._assert_geographic_lease)
         return ready, dict(root=str(root), binding=binding, policy=policy)
 
     def _geographic_media_policy(self, item, platform, collect_media):
@@ -3788,15 +4181,22 @@ class AuditPipeline:
         if getattr(self, '_geographic_recovery_enabled', False) and route is None:
             return GeographicMediaReadiness(root).load(binding, **policy, fence=check_ready_fence)
         job = job_store.get(self.job_id) or {}
-        def download(url, target):
+        def download(url, target, **budget):
             check_ready_fence()
             return download_url_with_error(url, target, platform=binding["platform"],
                 referer=self._content_url(item, binding["platform"]),
                 collection_route_provenance=item.get("collection_route_provenance"),
                 owner_id=str(job.get("owner_user_id") or "local-user"), execution_id=self.job_id,
-                route_context=route, required_route=True)
-        return GeographicMediaReadiness(root).prepare(binding, **policy, route=route,
+                route_context=route, required_route=True, **budget)
+        ready = GeographicMediaReadiness(root).prepare(binding, **policy, route=route,
             download=download, ffmpeg=self.audio._resolve_ffmpeg(), fence=check_ready_fence)
+        config = (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
+        if binding["platform"] == "dy" and self._geographic_collect_media and config:
+            from .comment_media_delivery import prepare
+            ready["comment_media"] = prepare(root, binding, content["raw_source"].get("comments", []), config,
+                owner_id=str(job.get("owner_user_id") or "local-user"), download=download, fence=check_ready_fence, task_root=Path(root).parent.parent, health=getattr(self, "_execution_health", None),
+                route_available=route is not None and not (getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID")))
+        return ready
 
     def _geographic_ready_media(self, platform, note_id, media_root, collect_media):
         from .geographic_media import GeographicMediaNotReady, GeographicMediaReadiness
@@ -3805,9 +4205,13 @@ class AuditPipeline:
         ref = next((r for r in refs if r["platform"] == platform and r["content_key"] == note_id), None)
         if ref is None or not ref.get("geographic_binding"):
             raise GeographicMediaNotReady("approved geographic delivery is missing")
-        return GeographicMediaReadiness(media_root / "crawler" / "geographic").load(
+        ready = GeographicMediaReadiness(media_root / "crawler" / "geographic").load(
             ref["geographic_binding"], **self._geographic_media_policy(ref["item"], platform, collect_media),
             fence=self._assert_geographic_lease)
+        from .comment_media_delivery import load_binding
+        if platform == "dy" and collect_media and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config"):
+            ready["comment_media"] = load_binding(media_root / "crawler" / "geographic", ref["geographic_binding"], fence=self._assert_geographic_lease)
+        return ready
 
     def _build_subjects(
         self,
@@ -3829,10 +4233,14 @@ class AuditPipeline:
         for item in contents:
             note_id = self._content_id(item, platform)
             media_readiness = None
+            ready = {}
             if getattr(self, "_triage_local_media", False) and "triage_media_binding" not in item:
                 from .geographic_media import GeographicMediaNotReady
                 raise GeographicMediaNotReady("selected triage content has no prepared media binding")
-            if "triage_media_binding" in item:
+            if getattr(self, "_upload_manifest", None) and platform == "local":
+                # Readiness is checked inside the per-subject failure boundary.
+                local_video_paths, local_image_paths, image_urls, video_urls = [], [], [], []
+            elif "triage_media_binding" in item:
                 ready, media_readiness = self._triage_ready_media(item, platform, media_root, include_media)
                 local_video_paths, local_image_paths = ready["videos"], ready["images"]
                 image_urls, video_urls = [], []
@@ -3869,6 +4277,17 @@ class AuditPipeline:
                 local_image_paths = []
                 image_urls = []
                 video_urls = []
+            if (include_media and platform == "dy" and not ready.get("comment_media")
+                    and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")
+                    and "triage_media_binding" not in item and not getattr(self, "_geographic_entry", False)):
+                from .comment_media_delivery import load_binding, ordinary_binding
+                ready["comment_media"] = load_binding(Path(media_root) / "crawler",
+                    ordinary_binding(self.job_id, platform, item), fence=self._assert_geographic_lease)
+            if (include_media and platform == "dy"
+                    and (getattr(self, "prompt_profile_snapshot", {}) or {}).get("comment_media_config")):
+                from .comment_media_delivery import complete_manifest_scope
+                ready["comment_media"] = complete_manifest_scope(
+                    ready.get("comment_media"), comments_by_note.get(note_id, []), note_id)
             subjects.append(
                 AuditSubject(
                     platform=platform,
@@ -3884,6 +4303,7 @@ class AuditPipeline:
                     local_video_paths=local_video_paths,
                     collection_route_provenance=item.get("collection_route_provenance"),
                     media_readiness=media_readiness,
+                    comment_media_manifest=ready.get("comment_media"),
                 )
             )
         return subjects
@@ -3916,6 +4336,8 @@ class AuditPipeline:
         return keys
 
     def _author_info(self, item: dict, platform: str, creators_by_key: dict[str, dict] | None = None) -> dict:
+        if platform == "local" and getattr(self, "_upload_manifest", None):
+            return {}
         creator = {}
         for key in self._author_keys(item):
             creator = (creators_by_key or {}).get(key) or {}
@@ -4058,6 +4480,12 @@ class AuditPipeline:
             subject.image_urls, subject.video_urls = [], []
         from backend.task_admission.resources import analysis_capacity
         with analysis_capacity(self._capacity_stop_requested) if settings.app_auth_mode == "required" else nullcontext():
+            if getattr(self, "_upload_manifest", None):
+                self._current_audit_stage = "upload_media_readiness"
+                path, asset = self._ready_upload_asset(subject.note_id)
+                subject.local_image_paths = [str(path)] if asset["media_type"] == "image" else []
+                subject.local_video_paths = [str(path)] if asset["media_type"] == "video" else []
+                subject.image_urls, subject.video_urls = [], []
             if subject.media_readiness is not None:
                 from .geographic_media import TriageMediaReadiness
                 handoff = subject.media_readiness
@@ -4136,6 +4564,8 @@ class AuditPipeline:
                     )
                 ) if self._is_ruleset_v2() else None,
             )
+        except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+            raise
         except Exception as exc:
             self._record_audit_gap(exc, stage="fusion_audit", label="整帖汇总审核", source="post")
             audit = self._partial_fusion_result(subject, evidence_index)
@@ -4319,7 +4749,7 @@ class AuditPipeline:
         comment_stats = self._comment_audit_stats(audited_comments)
         summary = audit.get("summary", "")
         if audit_gaps:
-            summary = (f"部分完成：{len(audit_gaps)} 个审核环节被供应商拦截、需人工复核；"
+            summary = (f"部分完成：{len(audit_gaps)} 个审核环节未完成、需人工复核；"
                        "结论仅覆盖已审核内容。" + summary)
         if comment_stats["failed"]:
             summary = (f"部分完成：评论 {comment_stats['completed']}/{comment_stats['total']} 条已审核，"
@@ -4378,7 +4808,10 @@ class AuditPipeline:
                     gap["stage"] in {"video_segment_audit", "ocr_extraction"} for gap in audit_gaps
                 ):
                     completed_modalities.append("vision")
-                vision_models.append(str(settings.qwen_contact_sheet_model or ""))
+                vision_models.extend(
+                    str(item.get("review_model") or settings.qwen_contact_sheet_model or "")
+                    for item in video_results
+                )
                 if any(
                     str((item.get("transcript") or {}).get("completion_status") or "")
                     in {"completed", "no_speech"}
@@ -4410,7 +4843,8 @@ class AuditPipeline:
             )
         if subject.local_video_paths or subject.video_urls:
             required_models["QWEN_CONTACT_SHEET_MODEL"] = (
-                settings.qwen_contact_sheet_model
+                UPLOAD_VIDEO_REVIEW_MODEL if subject.platform == "local"
+                else settings.qwen_contact_sheet_model
             )
         if not required_models:
             return
@@ -4516,7 +4950,8 @@ class AuditPipeline:
                 allowed_risk_levels = {"low", "medium", "high"}
                 if allow_none_risk_level:
                     allowed_risk_levels.add("none")
-                if container["risk_level"] not in allowed_risk_levels:
+                if (not isinstance(container["risk_level"], str)
+                        or container["risk_level"] not in allowed_risk_levels):
                     raise AuditProviderCallError(
                         "visual Provider response has invalid risk_level"
                     )
@@ -4578,12 +5013,10 @@ class AuditPipeline:
                     )
                 normalized["risk_library_id"] = library_id
                 normalized["risk_library_label"] = library_label
-            if "segment_level" in value and value["segment_level"] not in {
-                "none",
-                "low",
-                "medium",
-                "high",
-            }:
+            if "segment_level" in value and (
+                not isinstance(value["segment_level"], str)
+                or value["segment_level"] not in {"none", "low", "medium", "high"}
+            ):
                 raise AuditProviderCallError(
                     "visual Provider response has invalid segment_level"
                 )
@@ -4896,6 +5329,7 @@ class AuditPipeline:
                 "risk_score": "risk_score",
                 "risk_level": "evidence_risk_level",
                 "risk_basis": "reason",
+                "exemption_basis": "exemption_basis",
             }
             mutated_fields = sorted(
                 key
@@ -5012,8 +5446,10 @@ class AuditPipeline:
         selected_ids = {item["evidence_id"] for item in legal_evidence}
         for evidence_id, original in comment_decisions.items():
             if evidence_id not in selected_ids:
-                if original["rule_id"] not in allowed_rule_ids:
-                    raise FusionAuditContractError("completed comment has no valid fusion rule")
+                comment_rules = (self._stage_rule_ids("comment_audit")
+                                 if "/finding:" in evidence_id else allowed_rule_ids)
+                if original["rule_id"] not in comment_rules:
+                    raise FusionAuditContractError("completed comment has no valid frozen rule")
                 legal_evidence.append({key: original.get(key, "") for key in (
                     "evidence_id", "rule_id", "evidence_risk_level", "reason",
                 )})
@@ -5116,7 +5552,7 @@ class AuditPipeline:
             if self._is_ruleset_v2():
                 rule_id = self._normalize_stage_rule_id(
                     enriched.get("rule_id"),
-                    "fusion_audit",
+                    "comment_audit" if "/finding:" in evidence_id else "fusion_audit",
                 )
                 if rule_id:
                     enriched["rule_id"] = rule_id
@@ -5139,7 +5575,7 @@ class AuditPipeline:
                 continue
             signature = (
                 primary_modality,
-                str(enriched.get("source") or ""),
+                evidence_id if "/finding:" in evidence_id else str(enriched.get("source") or ""),
                 self._compact_signature(enriched.get("text") or enriched.get("ocr_text") or enriched.get("visual_context") or ""),
             )
             if signature in seen:
@@ -5254,6 +5690,7 @@ class AuditPipeline:
         retries = min(1, max(0, settings.fusion_timeout_retries))
         attempts = retries + 1
         request_prompt = prompt
+        diagnostic_refs = []
         inference_options = self._text_inference_options("fusion_audit")
         timeout = inference_options["request_timeout"]
         for attempt in range(1, attempts + 1):
@@ -5308,7 +5745,6 @@ class AuditPipeline:
             except FusionAuditContractError as exc:
                 elapsed = perf_counter() - started_at
                 diagnostic_dir = settings.outputs_dir / self.job_id / "assets" / note_id / "fusion_failures"
-                diagnostic_dir.mkdir(parents=True, exist_ok=True)
                 try:
                     valid_ids = sorted(self._fusion_visible_ids(prompt))
                 except (ValueError, IndexError, TypeError):
@@ -5323,9 +5759,19 @@ class AuditPipeline:
                     "raw_provider_response": raw_response,
                     "parsed_response": audit,
                 }
-                # Exclusive names retain earlier failures when a post is replayed.
-                with (diagnostic_dir / f"attempt-{attempt}-{time_ns()}.json").open("x", encoding="utf-8") as handle:
-                    json.dump(diagnostic, handle, ensure_ascii=False, indent=2)
+                # Exclusive creation retains earlier evidence even if timestamps collide.
+                diagnostic_path = diagnostic_dir / f"attempt-{attempt}-{time_ns()}.json"
+                with audit_storage_write():
+                    diagnostic_dir.mkdir(parents=True, exist_ok=True)
+                    with diagnostic_path.open("x", encoding="utf-8") as handle:
+                        diagnostic_path.chmod(0o600)
+                        json.dump(diagnostic, handle, ensure_ascii=False, indent=2)
+                diagnostic_refs.append({
+                    "note_id": note_id, "attempt": attempt, "error_code": "fusion_contract_invalid",
+                    "path": str(diagnostic_path.relative_to(settings.outputs_dir / self.job_id)),
+                    "sha256": hashlib.sha256(diagnostic_path.read_bytes()).hexdigest(),
+                })
+                exc.diagnostic_refs = list(diagnostic_refs)
                 job_store.log(
                     self.job_id,
                     f"笔记 {note_id}：融合模型调用 {attempt}/{attempts} contract-invalid，"
@@ -5358,6 +5804,9 @@ class AuditPipeline:
                             "image:/ocr:/asr: 等非评论证据必须保留 evidence_id、"
                             "evidence_risk_level（low/medium/high）和 reason，并在 rule_matches 中"
                             "使用允许的 rule_id 建立闭环；保留上次已经正确的非评论字段。"
+                            "标题和正文同样遵循此规则；无风险背景不得填入 evidence_items。"
+                            "审核缺口不是风险证据；没有已确认违规时两个证据数组留空，"
+                            "仅在 summary 说明缺口，程序会据实际记录标记部分完成和人工复核。"
                         ),
                         "previous_output": previous_output,
                     }, ensure_ascii=False)
@@ -5606,7 +6055,8 @@ class AuditPipeline:
                 item["comment_id"] = comment_id
             if comment:
                 item["nickname"] = str(comment.get("nickname") or item.get("nickname") or "")
-                item["text"] = str(comment.get("content") or item.get("text") or "")
+                if item.get("evidence_kind") != "media":
+                    item["text"] = str(comment.get("content") or item.get("text") or "")
             item.setdefault("source_label", "评论")
         elif source.startswith("image"):
             image = self._match_image_unit(evidence_index, source)
@@ -5679,20 +6129,32 @@ class AuditPipeline:
         values = audit.get("rule_matches") if isinstance(audit.get("rule_matches"), list) else []
         out: list[dict] = []
         allowed_rule_ids = self._stage_rule_ids("fusion_audit")
+        comment_rules = self._stage_rule_ids("comment_audit")
+        comment_findings = {
+            str(item.get("evidence_id") or item.get("id") or ""): item.get("rule_id")
+            for item in audit.get("evidence_items", []) if isinstance(item, dict)
+            and str(item.get("evidence_id") or item.get("id") or "").startswith("comment:")
+            and "/finding:" in str(item.get("evidence_id") or item.get("id") or "")
+            and item.get("rule_id") in comment_rules
+        }
         for item in values:
             if not isinstance(item, dict):
                 continue
             rule_id = str(item.get("rule_id") or item.get("id") or "").strip()
             if not rule_id:
                 continue
+            evidence_ids = item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else []
             if self._is_ruleset_v2() and rule_id not in allowed_rule_ids:
-                continue
+                # Only program-restored comment findings may use comment-only
+                # rules; this does not widen the fusion model's rule allowlist.
+                evidence_ids = [value for value in evidence_ids if comment_findings.get(str(value)) == rule_id]
+                if not evidence_ids:
+                    continue
             if self._normalize_matched_exemption_ids(
                 rule_id,
                 item.get("matched_exemption_ids"),
             ):
                 continue
-            evidence_ids = item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else []
             out.append({
                 "rule_id": rule_id,
                 "rule_name": str(item.get("rule_name") or item.get("rule") or ""),
@@ -5712,7 +6174,10 @@ class AuditPipeline:
                     continue
                 rule_id = str(item.get("rule_id") or "").strip()
                 evidence_id = str(item.get("evidence_id") or item.get("id") or "").strip()
-                if rule_id not in allowed_rule_ids or not evidence_id:
+                comment_finding = (evidence_id.startswith("comment:") and "/finding:" in evidence_id
+                                   and (item.get("primary_modality") or item.get("modality")) == "comment")
+                rules = self._stage_rule_ids("comment_audit") if comment_finding else allowed_rule_ids
+                if rule_id not in rules or not evidence_id:
                     continue
                 matches.append({
                     "rule_id": rule_id,
@@ -6409,6 +6874,9 @@ class AuditPipeline:
             if self._is_ruleset_v2():
                 unit["rule_id"] = comment.get("rule_id", "")
             comment_units.append(unit)
+            if comment.get("media_contract_version"):
+                evidence_catalog.extend(self._comment_evidence_items([comment]))
+                continue
             if unit["audit_status"] == "completed" and (
                 int(unit.get("risk_score") or 0) > 0
                 if self._is_ruleset_v2()
@@ -6621,7 +7089,6 @@ class AuditPipeline:
 
     def _write_evidence_index(self, note_id: str, evidence_index: dict) -> Path:
         target = settings.outputs_dir / self.job_id / "assets" / note_id / "evidence_index.json"
-        target.parent.mkdir(parents=True, exist_ok=True)
         self._write_execution_json(target, evidence_index)
         return target
 
@@ -7019,19 +7486,32 @@ class AuditPipeline:
         # Do not clear an earlier media/provider failure when isolating comments.
         self._assert_authoritative_provider_healthy()
         audited_by_id: dict[str, dict] = {}
+        media_profile = getattr(self, "prompt_profile_snapshot", {}) or {}
+        media_manifest = getattr(subject, "comment_media_manifest", None)
+        media_enabled = bool(subject.platform == "dy" and media_profile.get("comment_media_config") and media_manifest is not None)
+        media_comment_ids = {r.get("comment_id") for r in (media_manifest or {}).get("resources", [])}
+        text_paths = {}
         comments_for_model = []
         for comment in prepared:
             comment_id = str(comment.get("comment_id") or "")
+            if media_enabled and comment_id in media_comment_ids:
+                from .comment_media_execution import text_receipt_path, read_text_receipt
+                path = text_receipt_path(settings.outputs_dir / self.job_id, subject, comment, media_summary, media_profile, self._text_inference_options("comment_audit"))
+                text_paths[comment_id] = path
+                saved_text = read_text_receipt(path)
+                if saved_text:
+                    audited_by_id[comment_id] = saved_text
+                    continue
             if str(comment.get("source_text") or "").strip():
                 comments_for_model.append(comment)
                 continue
             audited_by_id[comment_id] = self._empty_comment_audit_result()
 
-        empty_count = len(prepared) - len(comments_for_model)
+        empty_count = sum(not str(c.get("source_text") or "").strip() for c in prepared)
         if empty_count:
             job_store.log(
                 self.job_id,
-                f"笔记 {subject.note_id}：{empty_count} 条空评论已本地完成审核，不调用模型",
+                f"笔记 {subject.note_id}：{empty_count} 条无正文评论已完成文字部分处理，不调用文字模型；含附件的继续媒体审核",
             )
 
         batch_size = max(1, settings.comment_audit_batch_size)
@@ -7060,13 +7540,14 @@ class AuditPipeline:
             # Persist each batch before another batch or fusion can fail. These
             # receipts are evidence, not an automatic cross-configuration cache.
             folder = settings.outputs_dir / self.job_id / "comment_audit_batches"
-            folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{subject.note_id}-{batch_index}-{time_ns()}.json"
             payload = {"note_id": subject.note_id, "batch": batch_index,
                        "results": result}
-            with path.open("x", encoding="utf-8") as handle:
-                path.chmod(0o600)
-                json.dump(payload, handle, ensure_ascii=False)
+            with audit_storage_write():
+                folder.mkdir(parents=True, exist_ok=True)
+                with path.open("x", encoding="utf-8") as handle:
+                    path.chmod(0o600)
+                    json.dump(payload, handle, ensure_ascii=False)
             return result
 
         batch_workers = max(1, min(4, settings.comment_audit_concurrency, len(batches)))
@@ -7082,6 +7563,37 @@ class AuditPipeline:
         # boundary; authentication/configuration errors still propagate.
         self._begin_subject_audit()
 
+        prepared_ids = {str(c.get("comment_id") or "") for c in prepared}
+        media_total = sum(1 for resource in (media_manifest or {}).get("resources", [])
+                          if resource.get("comment_id") in prepared_ids) if media_enabled else 0
+        media_progress = {"started": 0, "completed": 0, "failed": 0}
+        def report_media_progress(event, resource, details):
+            identity = f"评论 {resource['comment_id']}，附件 {resource['resource_id'][:12]}"
+            if event == "started":
+                media_progress["started"] += 1
+                message = f"开始审核评论附件 {media_progress['started']}/{media_total}（{identity}）"
+                level = "info"
+            elif event == "request":
+                message = (f"评论附件 {media_progress['started']}/{media_total}（{identity}）："
+                           f"视觉模型调用 {details['attempt']}/{details['maximum']}")
+                level = "info"
+            else:
+                result = details["result"]
+                completed = result.get("audit_status") == "completed"
+                media_progress["completed" if completed else "failed"] += 1
+                reason = str(result.get("reason") or "media_incomplete").split(":", 1)[0]
+                labels = {"decode_failed": "图片解码失败", "invalid_response": "模型输出校验失败",
+                          "deadline": "审核时间预算用尽", "retry_exhausted": "临时请求失败且重试用尽",
+                          "content_blocked": "供应商内容检查拦截", "configuration_gap": "审核配置不匹配"}
+                outcome = "完成" if completed else f"未完成（{labels.get(reason, '附件未能完成审核')}）"
+                message = (f"评论附件 {media_progress['started']}/{media_total}（{identity}）{outcome}，"
+                           f"耗时={details['elapsed']:.1f}s；成功={media_progress['completed']}，"
+                           f"失败={media_progress['failed']}")
+                level = "info" if completed else "warning"
+            job_store.log(self.job_id, f"笔记 {subject.note_id}：{message}", stage="media", level=level)
+        if media_total:
+            job_store.log(self.job_id, f"笔记 {subject.note_id}：文字批审结束，开始评论附件审核，共 {media_total} 个；附件完成后进入综合研判",
+                          stage="media", level="info")
         output = []
         for comment in prepared:
             comment_id = str(comment.get("comment_id") or "")
@@ -7089,7 +7601,17 @@ class AuditPipeline:
                 "audit_status": "failed",
                 "audit_error": "comment result missing after retries",
             }
-            merged = {**comment, **audit}
+            if media_enabled and comment_id in media_comment_ids:
+                from .comment_media_execution import save_text_receipt, execute_comment_media
+                if audit.get("audit_status") == "completed":
+                    save_text_receipt(text_paths[comment_id], audit, self._assert_geographic_lease,
+                                      getattr(self, "_execution_health", None))
+                merged = execute_comment_media(comment, audit, subject=subject,
+                    root=settings.outputs_dir / self.job_id, profile=media_profile,
+                    media_summary=media_summary, check_active=self._assert_geographic_lease,
+                    health=getattr(self, "_execution_health", None), on_progress=report_media_progress)
+            else:
+                merged = {**comment, **audit}
             merged.pop("translation_required", None)
             output.append(merged)
         output.sort(
@@ -7099,6 +7621,20 @@ class AuditPipeline:
             ),
             reverse=True,
         )
+        if media_enabled:
+            failures = {}
+            for comment in output:
+                for media in comment.get("media_audits", []):
+                    if media.get("audit_status") != "completed":
+                        reason = str(media.get("reason") or "media_incomplete").split(":", 1)[0][:60]
+                        failures[reason] = failures.get(reason, 0) + 1
+            if failures:
+                if not hasattr(self, "_audit_gaps"):
+                    self._audit_gaps = []
+                self._audit_gaps.append({"stage": "comment_media", "reason": "评论媒体未完整审核",
+                    "status": "unreviewed", "error_code": "comment_media_incomplete",
+                    "manual_review_required": True,
+                    "failed_resources": sum(failures.values()), "reason_counts": dict(sorted(failures.items()))})
         stats = self._comment_audit_stats(output)
         job_store.log(
             self.job_id,
@@ -7297,6 +7833,8 @@ class AuditPipeline:
                         action="mark_batch_unreviewed",
                     )
                     continue
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     current = {}
                     error = str(exc)
@@ -7460,7 +7998,6 @@ class AuditPipeline:
 
     def _write_comment_id_failure(self, subject, comments, raw, attempt, batch_label):
         folder = settings.outputs_dir / self.job_id / "comment_audit_failures"
-        folder.mkdir(parents=True, exist_ok=True)
         record = {"note_id": subject.note_id, "batch": batch_label, "attempt": attempt,
                   "mapping": {f"C{i:02d}": c["comment_id"] for i, c in enumerate(comments, 1)},
                   "rule_code_mapping": (
@@ -7469,8 +8006,7 @@ class AuditPipeline:
                       else {}
                   ),
                   "response": raw}
-        (folder / f"{subject.note_id}-{time_ns()}.json").write_text(
-            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_execution_json(folder / f"{subject.note_id}-{time_ns()}.json", record)
 
     @staticmethod
     def _empty_comment_audit_result() -> dict:
@@ -7880,7 +8416,21 @@ class AuditPipeline:
             rule_id = str(item.get("rule_id") or "")
             if int(item.get("risk_score") or 0) > 0 and rule_id:
                 rule_counts[rule_id] = rule_counts.get(rule_id, 0) + 1
+        from backend.domain.comment_audit import confirmed_comment_findings
+        media_comments = [c for c in comments if c.get("media_contract_version")]
+        media_stats = {}
+        if media_comments:
+            media_stats = {
+                "incomplete_with_confirmed_risk": sum(c.get("audit_status") != "completed" and bool(confirmed_comment_findings(c)) for c in media_comments),
+                "sampled_comments": sum(bool((c.get("coverage_summary") or {}).get("sampled_media")) for c in media_comments),
+                "coverage_description": "GIF按最多9帧抽样；仅代表审核范围内判断",
+            }
+            for c in media_comments:
+                if c.get("audit_status") == "completed":
+                    for rule in {f["rule_id"] for f in confirmed_comment_findings(c)} - {c.get("rule_id")}:
+                        rule_counts[rule] = rule_counts.get(rule, 0) + 1
         return {
+            **media_stats,
             "total": len(comments),
             "completed": len(completed),
             "failed": len(comments) - len(completed),
@@ -7925,6 +8475,19 @@ class AuditPipeline:
         review_threshold = int(self._active_thresholds().get("review", 40))
         out = []
         for comment in comments:
+            if comment.get("media_contract_version"):
+                from backend.domain.comment_audit import confirmed_comment_findings
+                for finding in confirmed_comment_findings(comment):
+                    if finding.get("rule_id") not in self._stage_rule_ids("comment_audit"):
+                        continue
+                    out.append({**finding, "id": finding["evidence_id"],
+                        "primary_modality": "comment", "modality": "comment",
+                        "source": f"comment:{comment['comment_id']}",
+                        "source_label": "评论图片" if finding.get("evidence_kind") == "media" else "评论",
+                        "nickname": comment.get("nickname", ""),
+                        "text": finding.get("visual_quote") or finding.get("text") or finding.get("reason", ""),
+                        "evidence_risk_level": finding["risk_level"]})
+                continue
             if comment.get("audit_status") != "completed":
                 continue
             score = int(comment.get("risk_score") or 0)
@@ -8496,6 +9059,9 @@ class AuditPipeline:
                     "risk_score",
                     "evidence_risk_level",
                     "comment_id",
+                    "resource_id",
+                    "frame_ids",
+                    "evidence_kind",
                     "text",
                     "ocr_text_zh",
                     "translation_zh",
@@ -8521,31 +9087,34 @@ class AuditPipeline:
         } for item in evidence_index.get("segment_reviews") or []
             if item.get("audit_status") != "unreviewed")
         catalog_ids = {entry.get("evidence_id") for entry in catalog}
-        completed_comments = [
-            item for item in comments if item.get("audit_status") == "completed"
-            and (
-                not self._is_ruleset_v2()
-                or (
-                    int(item.get("risk_score") or 0) > 0
-                    and f"comment:{item.get('comment_id')}" in catalog_ids
-                )
-            )
-        ]
-        top_comments = sorted(
-            completed_comments,
-            key=lambda item: int(item.get("risk_score") or 0),
-            reverse=True,
-        )[: max(0, settings.comment_fusion_top_k)]
+        completed_comments = []
+        for item in comments:
+            if item.get("media_contract_version"):
+                candidates = [entry for entry in catalog
+                              if entry.get("comment_id") == item.get("comment_id")
+                              and "/finding:" in str(entry.get("evidence_id", ""))]
+                if candidates:
+                    best = max(candidates, key=lambda entry: int(entry.get("risk_score") or 0))
+                    completed_comments.append({**item, "risk_score": best.get("risk_score", 0),
+                        "risk_level": best.get("evidence_risk_level"), "rule_id": best.get("rule_id"),
+                        "risk_basis": best.get("reason", ""),
+                        "_representative_evidence_id": best["evidence_id"]})
+            elif item.get("audit_status") == "completed" and (
+                not self._is_ruleset_v2() or (int(item.get("risk_score") or 0) > 0
+                    and f"comment:{item.get('comment_id')}" in catalog_ids)):
+                completed_comments.append(item)
+        top_comments = sorted(completed_comments, key=lambda item: int(item.get("risk_score") or 0),
+                              reverse=True)[:max(0, settings.comment_fusion_top_k)]
         if self._is_ruleset_v2():
             top_comments = self._representative_risk_comments(completed_comments, settings.comment_fusion_top_k)
-            representative_ids = {f"comment:{item.get('comment_id')}" for item in top_comments}
-            comment_catalog = {item["evidence_id"]: item for item in compact_catalog
-                               if item.get("evidence_id") in representative_ids}
-            # Only representative risk comments enter either copy of the prompt.
-            # The complete evidence index on disk is not shortened.
-            compact_catalog = [comment_catalog[f"comment:{item.get('comment_id')}"] for item in top_comments] + [
-                item for item in compact_catalog if not str(item.get("evidence_id", "")).startswith("comment:")
-            ]
+            selected_catalog = []
+            for comment in top_comments:
+                parent = str(comment.get("comment_id"))
+                selected_catalog.extend(entry for entry in compact_catalog
+                    if entry.get("evidence_id") == f"comment:{parent}"
+                    or (entry.get("comment_id") == parent and "/finding:" in str(entry.get("evidence_id", ""))))
+            compact_catalog = selected_catalog + [entry for entry in compact_catalog
+                if not str(entry.get("evidence_id", "")).startswith("comment:")]
         scoring_rules = [
             {
                 "rule_id": rule.get("id") or rule.get("rule_id"),
@@ -8568,7 +9137,7 @@ class AuditPipeline:
             "comment_stats": self._comment_audit_stats(comments),
             "top_comments": [
                 {
-                    "evidence_id": f"comment:{item.get('comment_id')}",
+                    "evidence_id": item.get("_representative_evidence_id") or f"comment:{item.get('comment_id')}",
                     "comment_id": item.get("comment_id"),
                     "score": item.get("risk_score"),
                     "risk_library_id": item.get("risk_library_id", ""),
@@ -8591,7 +9160,12 @@ class AuditPipeline:
         }
         if getattr(self, "_audit_gaps", []):
             payload["audit_gaps"] = self._audit_gaps
-            payload["coverage_instruction"] = "未审核部分不能视为无风险；只归纳已完成结果，不补造缺失阶段的判断。"
+            payload["coverage_instruction"] = (
+                "未审核部分不能视为无风险；只归纳已完成结果，不补造缺失阶段的判断。"
+                "audit_gaps 是审核覆盖缺口，不是违规证据，也不能据此提高风险等级。"
+                "没有已确认风险时 evidence_items 和 rule_matches 留空，不得把正常标题或正文填成风险证据；"
+                "对已完成部分给出判断，并在 summary 说明未审核范围。程序根据实际失败记录标记部分完成、待人工复核。"
+            )
         fusion_template = str(
             (getattr(self, "prompt_profile_snapshot", {}) or {}).get(
                 "fusion_prompt_template"
@@ -9131,11 +9705,17 @@ class AuditPipeline:
         """Atomic private files; a diagnostics failure must not hide audit errors."""
         folder = settings.outputs_dir / self.job_id / "assets" / subject.note_id / folder_name
         path = folder / f"attempt-{diagnostic['attempt']}-{diagnostic['trace_id']}.json"
+        return self._save_audit_trace(
+            path, diagnostic, paths, write_errors, label=f"笔记 {subject.note_id}：图片"
+        )
+
+    def _save_audit_trace(self, path, diagnostic, paths, write_errors, *, label) -> str | None:
+        """Share private atomic diagnostic writes without hiding audit failures."""
         temporary = None
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=folder, delete=False
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
             ) as stream:
                 temporary = Path(stream.name)
                 json.dump(diagnostic, stream, ensure_ascii=False, indent=2, default=str)
@@ -9147,11 +9727,15 @@ class AuditPipeline:
             return str(path)
         except Exception as exc:
             write_errors.append({"path": str(path), "error_type": type(exc).__name__})
-            job_store.log(
-                self.job_id,
-                f"笔记 {subject.note_id}：图片诊断写入失败，path={path}，error_type={type(exc).__name__}",
-                level="warning",
-            )
+            try:
+                job_store.log(
+                    self.job_id,
+                    f"{label}诊断写入失败，path={path}，error_type={type(exc).__name__}",
+                    level="warning",
+                )
+            except Exception:
+                # Diagnostic logging is best effort, just like the file write.
+                pass
             return None
         finally:
             if temporary is not None and temporary.exists():
@@ -9260,6 +9844,8 @@ class AuditPipeline:
                 })
             except CollectionRouteError:
                 raise
+            except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                raise
             except Exception as exc:
                 if authoritative_m3:
                     if isinstance(
@@ -9334,6 +9920,8 @@ class AuditPipeline:
                 })
             except CollectionRouteError:
                 raise
+            except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                raise
             except Exception as exc:
                 if authoritative_m3:
                     if isinstance(
@@ -9380,6 +9968,8 @@ class AuditPipeline:
                 idx = int(candidate.get("index") or 0)
                 try:
                     _, result = future.result()
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     if is_content_blocked(exc):
                         self._record_audit_gap(exc, stage="ocr_extraction", label=f"图片 {idx + 1} OCR 识别",
@@ -9429,6 +10019,12 @@ class AuditPipeline:
 
     def _analyze_videos(self, subject: AuditSubject, video_dir: Path) -> list[dict]:
         results = []
+        # Platform videos may already be downloaded; only uploads use this profile.
+        video_limits = (
+            {"max_frames": 64, "ocr_max_frames": 32, "sheet_frames": 16,
+             "review_model": UPLOAD_VIDEO_REVIEW_MODEL, "review_image_max_side": 1440}
+            if subject.platform == "local" else {}
+        )
         local_videos = [Path(path) for path in subject.local_video_paths if Path(path).exists()]
         for idx, local in enumerate(local_videos[:1]):
             job_store.log(self.job_id, f"笔记 {subject.note_id}：使用本地视频 {local}")
@@ -9440,6 +10036,7 @@ class AuditPipeline:
                 source="local",
                 title=subject.title,
                 desc=subject.desc,
+                **video_limits,
             ))
 
         if results:
@@ -9479,6 +10076,7 @@ class AuditPipeline:
                 source="download",
                 title=subject.title,
                 desc=subject.desc,
+                **video_limits,
             ))
         return results
 
@@ -9491,7 +10089,16 @@ class AuditPipeline:
         source: str,
         title: str = "",
         desc: str = "",
+        *,
+        max_frames: int | None = None,
+        ocr_max_frames: int | None = None,
+        sheet_frames: int | None = None,
+        review_model: str | None = None,
+        review_image_max_side: int | None = None,
     ) -> dict:
+        review_model = review_model or settings.qwen_contact_sheet_model
+        max_frames = settings.video_review_max_frames if max_frames is None else max_frames
+        ocr_max_frames = settings.video_ocr_max_frames if ocr_max_frames is None else ocr_max_frames
         authoritative_m3 = bool(getattr(self, "authoritative_m3", False))
         started_at = perf_counter()
         video_label = f"视频 {index + 1}"
@@ -9506,7 +10113,7 @@ class AuditPipeline:
             "metrics": {
                 "enabled": settings.ocr_enabled,
                 "mode": "timeline_frame",
-                "max_frames": settings.video_ocr_max_frames,
+                "max_frames": ocr_max_frames,
                 "ocr_calls": 0,
                 "translation_calls": 0,
                 "errors": 0,
@@ -9523,23 +10130,36 @@ class AuditPipeline:
                 job_store.log(self.job_id, f"{video_label}：音频抽取完成，开始 ASR 转写")
                 if authoritative_m3:
                     self._validate_authoritative_asr_configuration()
-                transcript = self.audio.transcribe(audio_path)
-                if authoritative_m3:
-                    transcript = self._validated_authoritative_transcript(transcript)
-                transcript = self._translate_transcript_if_needed(
-                    transcript,
-                    video_label,
-                )
+                try:
+                    transcript = self.audio.transcribe(audio_path)
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
+                except Exception as exc:
+                    if not authoritative_m3 or not self._asr_request_failure_code(exc):
+                        raise
+                    gap = self._record_audit_gap(
+                        exc, stage="asr_transcription", label=f"{video_label}语音转写",
+                        source=f"video:{index + 1}", failure_type=type(exc).__name__,
+                    )
+                    transcript = {"text": "", "segments": [], "completion_status": "unreviewed",
+                                  "error_code": gap["error_code"]}
+                else:
+                    if authoritative_m3:
+                        transcript = self._validated_authoritative_transcript(transcript)
+                    transcript = self._translate_transcript_if_needed(
+                        transcript,
+                        video_label,
+                    )
+                    job_store.log(
+                        self.job_id,
+                        f"{video_label}：ASR 转写完成，engine={transcript.get('asr_engine', transcript.get('provider', 'unknown'))}，"
+                        f"device={transcript.get('device', 'unknown')}，"
+                        f"文本长度={len(transcript.get('text', ''))}",
+                    )
                 transcript = self._persist_asr_raw(
                     transcript,
                     video_dir / f"audio_{index:02d}" / "asr_raw.json",
                     settings.outputs_dir / self.job_id,
-                )
-                job_store.log(
-                    self.job_id,
-                    f"{video_label}：ASR 转写完成，engine={transcript.get('asr_engine', transcript.get('provider', 'unknown'))}，"
-                    f"device={transcript.get('device', 'unknown')}，"
-                    f"文本长度={len(transcript.get('text', ''))}",
                 )
             else:
                 extract_status = str(
@@ -9567,6 +10187,8 @@ class AuditPipeline:
                     detail = getattr(self.audio, "last_extract_error", "") or "audio extraction failed"
                     errors.append(f"audio extraction failed: {detail}")
                     job_store.log(self.job_id, f"{video_label}：音频抽取失败：{detail}，跳过转写")
+        except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+            raise
         except Exception as exc:
             if is_content_blocked(exc) and audio_phase == "asr":
                 self._record_audit_gap(exc, stage="asr_transcription", label=f"{video_label}语音转写",
@@ -9606,17 +10228,19 @@ class AuditPipeline:
         try:
             job_store.log(
                 self.job_id,
-                f"{video_label}：开始抽取 timeline frames，最多 {settings.video_review_max_frames} 帧，"
+                f"{video_label}：开始抽取 timeline frames，最多 {max_frames} 帧，"
                 f"scene={settings.video_scene_threshold}，fps-floor={settings.video_fps_floor_seconds}s",
             )
             frame_infos = self.frames.extract_timeline_frames(
                 video_path=video_path,
                 output_dir=video_dir / f"frames_{index:02d}",
-                max_frames=settings.video_review_max_frames,
+                max_frames=max_frames,
             )
             job_store.log(self.job_id, f"{video_label}：timeline frames 抽取完成，共 {len(frame_infos)} 帧")
             ocr_started = perf_counter()
-            frame_ocr_results = self._scan_timeline_ocr_batch(index, video_label, frame_infos)
+            frame_ocr_results = self._scan_timeline_ocr_batch(
+                index, video_label, frame_infos, max_frames=ocr_max_frames,
+            )
             for frame_idx, frame in enumerate(frame_infos, start=1):
                 frame_ts = float(frame.get("timestamp") or 0.0)
                 frame_ocr = frame_ocr_results.get(frame_idx) or {}
@@ -9653,16 +10277,11 @@ class AuditPipeline:
             )
 
             _, _, duration = self.frames.video_meta(video_path)
-            sheet_size = max(1, settings.video_review_sheet_frames)
-            chunks = [timeline_frames[:sheet_size]]
-            if len(timeline_frames) > sheet_size:
-                chunks.append(timeline_frames[sheet_size : settings.video_review_max_frames])
-            chunks = [chunk for chunk in chunks if chunk]
-            boundary_ts = (
-                float(timeline_frames[sheet_size - 1].get("timestamp") or 0.0)
-                if len(timeline_frames) > sheet_size
-                else duration
-            )
+            sheet_size = max(1, settings.video_review_sheet_frames if sheet_frames is None else sheet_frames)
+            chunks = [
+                timeline_frames[start:start + sheet_size]
+                for start in range(0, len(timeline_frames), sheet_size)
+            ]
             duration = max(duration, max((float(frame.get("timestamp") or 0.0) for frame in timeline_frames), default=0.0))
             review_jobs: list[dict] = []
             review_sheets_created: list[dict] = []
@@ -9672,11 +10291,16 @@ class AuditPipeline:
                 segment_id = f"video:{index + 1}/segment:{segment_idx}"
                 sheet_path = video_dir / f"review_sheets_{index:02d}" / f"segment_{segment_idx:02d}.jpg"
                 self.frames.create_contact_sheet(chunk, sheet_path, columns=4, rows=4)
-                main_start = 0.0 if segment_idx == 1 else boundary_ts
-                main_end = boundary_ts if segment_idx == 1 and len(chunks) > 1 else duration
+                has_next_segment = segment_idx < len(chunks)
+                main_start = (
+                    float(chunks[segment_idx - 2][-1].get("timestamp") or 0.0)
+                    if segment_idx > 1 else 0.0
+                )
+                main_end = float(chunk[-1].get("timestamp") or 0.0) if has_next_segment else duration
+                boundary_ts = main_end if has_next_segment else main_start
                 overlap = max(0.0, settings.video_review_asr_overlap_seconds)
                 asr_start = max(0.0, main_start - (overlap if segment_idx > 1 else 0.0))
-                asr_end = min(duration, main_end + (overlap if segment_idx == 1 and len(chunks) > 1 else 0.0))
+                asr_end = min(duration, main_end + (overlap if has_next_segment else 0.0))
                 ocr_chunks = self._build_ocr_context_chunks(chunk, segment_id)
                 asr_chunks = self._build_asr_context_chunks(transcript, asr_start, asr_end, segment_id)
                 sheet = {
@@ -9690,6 +10314,7 @@ class AuditPipeline:
                     "boundary_timestamp": boundary_ts if len(chunks) > 1 else None,
                     "ocr_chunks": ocr_chunks,
                     "asr_chunks": asr_chunks,
+                    "asr_completion_status": transcript.get("completion_status", ""),
                     "library_ids": [policy.get("id") for policy in library_policies if policy.get("id")],
                 }
                 review_sheets_created.append(sheet)
@@ -9709,6 +10334,8 @@ class AuditPipeline:
                         "prompt": prompt,
                         "frames": chunk,
                         "library_policy": library_policy,
+                        "review_model": review_model,
+                        "review_image_max_side": review_image_max_side,
                     })
 
             workers = max(1, min(settings.video_review_concurrency, len(review_jobs) or 1))
@@ -9729,6 +10356,8 @@ class AuditPipeline:
                 vlm_started = perf_counter()
                 try:
                     analysis = self._audit_review_sheet(job, authoritative_m3=authoritative_m3)
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     gap = self._record_audit_gap(
                         exc, stage="video_segment_audit", label=f"{video_label}第 {segment_idx} 段联合审核（画面/OCR/ASR）",
@@ -9806,6 +10435,8 @@ class AuditPipeline:
                     ],
                 })
 
+        except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+            raise
         except Exception as exc:
             if authoritative_m3:
                 if isinstance(exc, AuditProviderCallError):
@@ -9827,6 +10458,10 @@ class AuditPipeline:
             "transcript": transcript,
             "ocr_track": ocr_track,
             "ocr_metrics": ocr_track.get("metrics") or {},
+            "review_model": review_model,
+            "review_image_max_side": (
+                settings.vl_image_max_side if review_image_max_side is None else review_image_max_side
+            ),
             "timeline_frames": timeline_frames,
             "review_sheets": moment_sheets,
             "segment_reviews": moments,
@@ -9854,10 +10489,13 @@ class AuditPipeline:
             result["errors"] = errors
         return result
 
-    def _scan_timeline_ocr_batch(self, video_index: int, video_label: str, frame_infos: list[dict]) -> dict[int, dict]:
+    def _scan_timeline_ocr_batch(
+        self, video_index: int, video_label: str, frame_infos: list[dict], *, max_frames: int | None = None,
+    ) -> dict[int, dict]:
         if not frame_infos:
             return {}
-        ocr_frames = self._select_timeline_ocr_frames(frame_infos, settings.video_ocr_max_frames)
+        max_frames = settings.video_ocr_max_frames if max_frames is None else max_frames
+        ocr_frames = self._select_timeline_ocr_frames(frame_infos, max_frames)
         if len(ocr_frames) < len(frame_infos):
             job_store.log(
                 self.job_id,
@@ -9880,6 +10518,8 @@ class AuditPipeline:
                     state_id=f"video_{video_index + 1}_frame_{frame_idx:04d}",
                     log=lambda message: job_store.log(self.job_id, f"{video_label}：{message}"),
                 )
+            except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                raise
             except Exception as exc:
                 if not is_content_blocked(exc):
                     raise
@@ -9906,6 +10546,8 @@ class AuditPipeline:
                 idx = future_map[future]
                 try:
                     frame_idx, result = future.result()
+                except (AnalysisPersistenceError, InvestigationCreationError, RecoveryWaitExhausted, InterruptedError):
+                    raise
                 except Exception as exc:
                     results[idx] = {
                         "text": "",
@@ -10147,6 +10789,13 @@ class AuditPipeline:
             "ocr_chunks": segment.get("ocr_chunks") or [],
             "asr_chunks": segment.get("asr_chunks") or [],
         }
+        if segment.get("asr_completion_status") == "unreviewed":
+            payload["asr_completion_status"] = "unreviewed"
+            payload["coverage_instruction"] = (
+                "语音未审，不代表没有语音或语音无风险。只审核可用画面、OCR 与帖子上下文，"
+                "不得根据画面猜测语音，不得生成 ASR 风险证据；asr_risks 必须为空。"
+                "在 segment_summary 说明语音未审，结论仅覆盖已审核内容。"
+            )
         if self._is_ruleset_v2():
             return self._render_v2_json_prompt(
                 self.prompt_set.frame_prompt,
@@ -10201,6 +10850,11 @@ class AuditPipeline:
     def _audit_review_sheet(self, job: dict, *, authoritative_m3: bool) -> dict:
         """Select short rule codes, restore stable IDs, and correct at most once."""
         sheet = job["sheet"]
+        review_model = job.get("review_model") or settings.qwen_contact_sheet_model
+        image_options = (
+            {"image_max_side": job["review_image_max_side"]}
+            if job.get("review_image_max_side") is not None else {}
+        )
         is_v2 = self._is_ruleset_v2()
         mapping = self._video_rule_code_mapping() if is_v2 else {}
         base_prompt = job["prompt"]
@@ -10224,28 +10878,35 @@ class AuditPipeline:
             "ocr_chunk_ids": [item["ocr_chunk_id"] for item in sheet.get("ocr_chunks") or []],
             "asr_chunk_ids": [item["asr_chunk_id"] for item in sheet.get("asr_chunks") or []],
         }
+        diagnostic_paths: list[str] = []
+        write_errors: list[dict] = []
         for attempt in range(1, attempts + 1):
+            trace_id = str(time_ns())
+            raw = None
+            phase = "provider_call"
             trace = {
                 "protocol": "video-rule-codes-v1", "attempt": attempt,
                 "segment_id": sheet.get("segment_id"), "rule_code_mapping": mapping,
                 "request_prompt": prompt, "sheet": sheet, "frames": job["frames"],
-                "model": settings.qwen_contact_sheet_model, "max_tokens": settings.fusion_max_tokens,
+                "model": review_model, "max_tokens": settings.fusion_max_tokens,
+                "image_max_side": image_options.get("image_max_side", settings.vl_image_max_side),
                 "allowed_ids": allowed, "status": "requesting",
             }
-            trace_path = None
-            if is_v2:
-                directory = settings.outputs_dir / self.job_id / "video_review_requests"
-                directory.mkdir(parents=True, exist_ok=True)
-                trace_path = directory / f"{time_ns()}-{attempt}.json"
-                trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
-            raw = self.qwen.analyze_image(
-                job["sheet_path"], prompt,
-                max_tokens=settings.fusion_max_tokens,
-                model=settings.qwen_contact_sheet_model,
-            )
-            capture = getattr(self.qwen, "last_raw_response", None)
-            trace.update(parsed_response=raw, raw_provider_response=capture() if callable(capture) else None)
+            trace_path = settings.outputs_dir / self.job_id / "video_review_requests" / f"{trace_id}-{attempt}.json"
+            label = f"视频分段 {sheet.get('segment_id')}："
+            self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
             try:
+                raw = self.qwen.analyze_image(
+                    job["sheet_path"], prompt,
+                    max_tokens=settings.fusion_max_tokens,
+                    model=review_model,
+                    **image_options,
+                )
+                trace.update(parsed_response=raw, raw_provider_response=self._image_raw_response(),
+                             status="response_received")
+                # Persist before validation or normalization can fail.
+                self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
+                phase = "contract_validation"
                 validated = (
                     self._validated_authoritative_visual_response(
                         raw,
@@ -10259,30 +10920,71 @@ class AuditPipeline:
                     if authoritative_m3
                     else raw
                 )
+                phase = "rule_code_decoding"
                 decoded = self._decode_video_rule_codes(validated, mapping) if is_v2 else validated
+                phase = "normalization"
                 analysis = self._normalize_segment_review(
                     decoded, sheet, job["frames"], library_policy=job.get("library_policy") or {},
                 )
-            except (FusionAuditContractError, AuditProviderCallError) as exc:
-                if not is_v2:
-                    raise
-                # Persist outside temporary video directories, including image.
-                directory = settings.outputs_dir / self.job_id / "video_review_failures" / f"{time_ns()}-{attempt}"
-                directory.mkdir(parents=True, exist_ok=False)
-                image_path = Path(job["sheet_path"])
-                shutil.copy2(image_path, directory / ("sheet" + image_path.suffix))
+            except Exception as exc:
+                chain = []
+                cause = exc
+                while cause is not None and id(cause) not in {id(error) for error in chain}:
+                    chain.append(cause)
+                    cause = cause.__cause__ or cause.__context__
+                contract_error = (
+                    phase != "provider_call"
+                    and isinstance(exc, (FusionAuditContractError, AuditProviderCallError))
+                    and not is_content_blocked(exc)
+                )
+                retry = bool(is_v2 and contract_error and attempt < attempts)
                 returned = [
                     str(item.get("rule_id") or item.get("id") or "")
                     for field in ("visual_risks", "ocr_risks", "asr_risks")
                     for values in [raw.get(field)] if isinstance(values, list)
                     for item in values if isinstance(item, dict)
                 ] if isinstance(raw, dict) else []
-                trace.update(status="contract_invalid", error=str(exc), returned_rule_codes=returned)
-                serialized = json.dumps(trace, ensure_ascii=False, indent=2)
-                (directory / "failure.json").write_text(serialized, encoding="utf-8")
-                trace_path.write_text(serialized, encoding="utf-8")
-                job_store.log(self.job_id, f"视频分段 {sheet.get('segment_id')}：结构校验失败 {attempt}/{attempts}，error={exc}，已保存失败输入与响应")
-                if attempt == attempts:
+                trace.update(
+                    status="contract_invalid" if contract_error else "failed",
+                    phase=phase, error=str(exc) if contract_error else type(exc).__name__,
+                    error_type=type(exc).__name__, cause_types=[type(error).__name__ for error in chain],
+                    # Never include exception messages, source text or locals here:
+                    # transport failures may embed request credentials.
+                    exception_chain=[{
+                        "error_type": type(error).__name__,
+                        "stack_frames": [{"file": frame.filename, "line": frame.lineno,
+                                          "function": frame.name}
+                                         for frame in traceback.extract_tb(error.__traceback__)],
+                    } for error in chain],
+                    will_retry=retry, returned_rule_codes=returned,
+                    parsed_response=raw, raw_provider_response=self._image_raw_response(),
+                )
+                self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
+                directory = settings.outputs_dir / self.job_id / "video_review_failures" / f"{trace_id}-{attempt}"
+                saved = self._save_audit_trace(
+                    directory / "failure.json", trace, diagnostic_paths, write_errors, label=label
+                )
+                # Preserve the existing failure-sheet artifact; copying cannot
+                # replace the original model/validation exception.
+                if saved:
+                    image_path = Path(job["sheet_path"])
+                    copy_path = directory / ("sheet" + image_path.suffix)
+                    try:
+                        with image_path.open("rb") as source, os.fdopen(
+                            os.open(copy_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                        ) as target:
+                            shutil.copyfileobj(source, target)
+                    except Exception as copy_error:
+                        write_errors.append({"path": str(copy_path), "error_type": type(copy_error).__name__})
+                exc.diagnostic_paths = list(diagnostic_paths)
+                exc.diagnostic_write_errors = list(write_errors)
+                try:
+                    job_store.log(self.job_id,
+                                  f"{label}审核失败 {attempt}/{attempts}，phase={phase}，"
+                                  f"error_type={type(exc).__name__}，已保存诊断={bool(saved)}")
+                except Exception:
+                    pass
+                if not retry:
                     raise
                 correction = "请按具体错误纠正输出结构或规则、证据引用。"
                 if "risk_level" in str(exc):
@@ -10296,9 +10998,8 @@ class AuditPipeline:
                     "error": str(exc), "returned_rule_codes": returned, "allowed_ids": allowed,
                 }, ensure_ascii=False)
                 continue
-            if trace_path is not None:
-                trace.update(status="validated", normalized_analysis=analysis)
-                trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
+            trace.update(status="validated", normalized_analysis=analysis)
+            self._save_audit_trace(trace_path, trace, diagnostic_paths, write_errors, label=label)
             return analysis
         raise AssertionError("video review attempts exhausted without a result")
 
@@ -11266,7 +11967,6 @@ class AuditPipeline:
             raw_payload["mms_raw"] = mms.pop("raw")
         if not raw_payload:
             return transcript
-        target.parent.mkdir(parents=True, exist_ok=True)
         self._write_execution_json(target, raw_payload)
         transcript["asr_raw_path"] = str(target)
         transcript["asr_raw_rel"] = self._to_job_rel(str(target), job_root)

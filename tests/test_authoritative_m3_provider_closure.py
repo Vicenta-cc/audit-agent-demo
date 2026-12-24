@@ -552,11 +552,10 @@ def _fusion_result(*, decision: str = "pass", risk_level: str = "none") -> dict:
 @pytest.mark.parametrize(
     "transcript",
     [
-        TimeoutError("explicit ASR timeout"),
         {"text": "", "segments": [], "error": "explicit ASR error"},
         {"text": [], "segments": "invalid", "provider": "test-asr"},
     ],
-    ids=["timeout", "explicit-error", "invalid-structure"],
+    ids=["explicit-error", "invalid-structure"],
 )
 @pytest.mark.parametrize("mode", ["search", "creator"])
 def test_authoritative_video_asr_failure_never_completes_audit_result(
@@ -583,6 +582,33 @@ def test_authoritative_video_asr_failure_never_completes_audit_result(
     assert result_page["total"] == 0
     assert stats["completed_analysis_count"] == 0
     assert stats["failed_analysis_count"] == 1
+
+
+@pytest.mark.parametrize("mode", ["search", "creator"])
+def test_authoritative_asr_timeout_keeps_a_partial_result(tmp_path, monkeypatch, mode):
+    video = tmp_path / "timeout.mp4"
+    audio_path = tmp_path / "timeout.wav"
+    video.write_bytes(b"test-only video")
+    audio_path.write_bytes(b"test-only audio")
+    monkeypatch.setattr(pipeline_module.settings, "use_remote_asr", False)
+    monkeypatch.setattr(pipeline_module.settings, "asr_engine", "dolphin")
+    monkeypatch.setattr(pipeline_module.settings, "dolphin_model", "test-model")
+    qwen = ExplicitQwenTestDouble()
+    job, stats, result_page = _run_authoritative_pipeline(
+        tmp_path, monkeypatch, subject=_subject(video=video), mode=mode, qwen=qwen,
+        audio=ExplicitAudioTestDouble(audio_path, TimeoutError("ASR exhausted")),
+        fusion_result=_fusion_result(),
+    )
+    assert job["status"] == "completed"
+    assert stats["failed_analysis_count"] == 0
+    assert stats["completed_analysis_count"] == 1
+    assert result_page["total"] == 1 and qwen.visual_calls == 1
+    result = result_page["items"][0]
+    assert result["risk_level"] == "unknown" and result["risk_score"] is None
+    assert result["decision"] == "review" and result["audit_completion_status"] == "partial"
+    assert result["video_results"][0]["transcript"]["completion_status"] == "unreviewed"
+    assert "vision" in result["model_provenance"]["completed_modalities"]
+    assert "asr" not in result["model_provenance"]["completed_modalities"]
 
 
 def test_authoritative_video_audio_extraction_exception_fails_closed(
@@ -840,7 +866,9 @@ def test_invalid_visual_response_fails_worker_run_without_report_or_session(
     jobs = JobStore(db_path)
     ingestion = IngestionStore(db_path)
     audit_results = AuditResultStore(db_path)
-    run_store = InvestigationCreationStore(db_path)
+    # Match deployment: the claim DB is separate from the audited data DB.
+    # Keep the real commit fence; sharing a DB would contend with our own writer.
+    run_store = InvestigationCreationStore(tmp_path / "investigation_creation.sqlite3")
     service = InvestigationCreationService(
         run_store, configuration_resolver=ExplicitConfigurationResolver()
     )
@@ -985,7 +1013,8 @@ def test_v2_worker_pipeline_preserves_raw_response_compatibility(
     jobs = JobStore(db_path)
     ingestion = IngestionStore(db_path)
     audit_results = AuditResultStore(db_path)
-    run_store = InvestigationCreationStore(db_path)
+    # Use the deployed split-DB layout without bypassing claim/commit checks.
+    run_store = InvestigationCreationStore(tmp_path / "investigation_creation.sqlite3")
     service = InvestigationCreationService(
         run_store, configuration_resolver=ExplicitConfigurationResolver(mode)
     )
@@ -1212,9 +1241,11 @@ def test_non_authoritative_pipeline_preserves_raw_response_compatibility(
     ("decision", "risk_level"),
     [("pass", "none"), ("reject", "high")],
 )
+@pytest.mark.parametrize("platform", ["xhs", "local"])
 def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    platform: str,
     audio_kind: str,
     expected_status: str,
     expected_modality: str,
@@ -1234,6 +1265,16 @@ def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
         else ExplicitAudioTestDouble(None, extract_status="no_audio_track")
     )
     qwen = ExplicitQwenTestDouble()
+    original_analyze = qwen.analyze_image
+    actual_models = []
+    def analyze_video(*args, **kwargs):
+        actual_models.append(kwargs["model"])
+        if kwargs["model"] == pipeline_module.UPLOAD_VIDEO_REVIEW_MODEL:
+            kwargs["model"] = "test-only-video-model"
+        return original_analyze(*args, **kwargs)
+    qwen.analyze_image = analyze_video
+    subject = _subject(video=video)
+    subject.platform = platform
     monkeypatch.setattr(pipeline_module.settings, "use_remote_asr", False)
     monkeypatch.setattr(pipeline_module.settings, "asr_engine", "dolphin")
     monkeypatch.setattr(pipeline_module.settings, "dolphin_model", "test-model")
@@ -1241,7 +1282,7 @@ def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
     job, stats, result_page = _run_authoritative_pipeline(
         tmp_path,
         monkeypatch,
-        subject=_subject(video=video),
+        subject=subject,
         audio=audio,
         qwen=qwen,
         fusion_result=_fusion_result(decision=decision, risk_level=risk_level),
@@ -1257,9 +1298,9 @@ def test_authoritative_video_success_requires_visual_and_fusion_after_empty_asr(
     assert result["video_results"][0]["transcript"]["completion_status"] == expected_status
     assert "vision" in result["model_provenance"]["completed_modalities"]
     assert expected_modality in result["model_provenance"]["completed_modalities"]
-    assert result["model_provenance"]["vision_models"] == [
-        "test-only-video-model"
-    ]
+    expected_model = "qwen3.8-max" if platform == "local" else "test-only-video-model"
+    assert actual_models == [expected_model]
+    assert result["model_provenance"]["vision_models"] == [expected_model]
 
 
 def test_only_deterministic_ffmpeg_markers_prove_no_audio_track() -> None:

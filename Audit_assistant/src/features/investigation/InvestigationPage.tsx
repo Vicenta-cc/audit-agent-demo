@@ -1,3 +1,4 @@
+import { useUploadComposer } from "./useUploadComposer";
 import { applyWorkspaceRun } from "./workspaceRunMessages";
 import { InvestigationAccountTools } from "./InvestigationAccountTools";
 import { useState, useEffect, useRef, useCallback } from "react";
@@ -601,6 +602,18 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   const [workspaceCreationError, setWorkspaceCreationError] = useState("");
   const creatingWorkspace = useRef(false);
   const composerDrafts = useRef(new Map<string, string>());
+  const uploads = useUploadComposer(applicationUser?.id);
+  const sendAdmissionRef = useRef<string | null>(null);
+  const sendAttempts = useRef(new Map<string, { payload: string; clientMessageId: string }>());
+  const composerMounted = useRef(true);
+  const composerGeneration = useRef(0);
+  useEffect(() => {
+    composerMounted.current = true;
+    composerGeneration.current++;
+    setSendingMessageSessionId("");
+    sendAttempts.current.clear();
+    return () => { composerMounted.current = false; composerGeneration.current++; sendAdmissionRef.current = null; };
+  }, [applicationUser?.id]);
   const subViewScrollRef = useRef<HTMLDivElement>(null);
   const loadingPublishedReportsRef = useRef(new Set<string>());
   const failedPublishedReportsRef = useRef(new Set<string>());
@@ -1293,6 +1306,10 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
       return;
     }
     composerDrafts.current.delete(id);
+    uploads.clear(workspaceId);
+    sendAttempts.current.delete(id);
+    setSendingMessageSessionId(current => current === id ? "" : current);
+    if (sendAdmissionRef.current?.startsWith(`${id}/`)) sendAdmissionRef.current = null;
     deletedSessionIdsRef.current.add(id);
     const pending = session.reportBinding?.pendingTurn?.turnId || session.creationBinding?.pendingTurnId;
     if (pending) pendingTurnControllersRef.current.get(pending)?.abort();
@@ -1529,7 +1546,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
                 ...item,
                 draft: {
                   ...item.draft,
-                  platforms: [candidate.id],
+                  platforms: candidate.id === "local" ? [] : [candidate.id],
                   keywords: preview.resolved_search_terms,
                   matchedRuleSet: preview.temporary_ruleset ? `本次使用临时规则：${preview.temporary_ruleset.content.name}` : preview.ruleset_revision?.name || "尚未绑定审核规则",
                   analysisPlanName: preview.temporary_ruleset ? `本次使用临时规则：${preview.temporary_ruleset.content.name}` : preview.ruleset_revision?.name || "尚未选择审核规则"
@@ -1771,15 +1788,30 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
     const binding = session.creationBinding;
     const boundDraft = binding?.draft;
     if (!binding || !boundDraft) return;
+    const refreshChangedConfirmation = async () => {
+      const state = await getInvestigationWorkspaceState(binding.workspaceSessionId);
+      if (deletedSessionIdsRef.current.has(session.id)) return;
+      const restored = restoreInvestigationWorkspace(state);
+      setSessions(current => current.map(item => item.id === session.id ? {
+        ...restored,
+        creationBinding: restored.creationBinding ? {
+          ...restored.creationBinding,
+          error: "配置版本已变化，已刷新附件清单和配置，请核对后重新确认。"
+        } : restored.creationBinding
+      } : item));
+    };
     setConfirmingCreationSessionId(session.id);
     try {
-      // Always confirm the latest persisted Draft/Preview. A search-term save can
-      // complete just before React commits the refreshed parent props, and using
-      // the rendered revision here would otherwise cause a false 409 conflict.
+      // Confirmation authorizes only the revision visible when the user clicked.
       const [draft, preview] = await Promise.all([
         getInvestigationDraft(boundDraft.id),
         getConfirmationPreview(boundDraft.id)
       ]);
+      if (draft.id !== boundDraft.id || draft.current_revision !== boundDraft.current_revision
+        || preview.draft_id !== boundDraft.id || preview.draft_revision !== boundDraft.current_revision) {
+        await refreshChangedConfirmation();
+        return;
+      }
       if (!preview.can_confirm || preview.blockers.length > 0) {
         setSessions((current) => current.map((item) => (
           item.id === session.id && item.creationBinding
@@ -1808,7 +1840,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
         draft.current_revision
       );
       const run = await confirmAndQueueInvestigation(draft.id, {
-        expectedRevision: draft.current_revision,
+        expectedRevision: boundDraft.current_revision,
         taskSettingsRevision: preview.task_settings_revision ?? 0,
         idempotencyKey
       });
@@ -1824,28 +1856,7 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
       );
     } catch (error) {
       if (error instanceof ApiError && error.status === 409 && !isTaskAdmissionRejection(error.code)) {
-        const [currentDraft, currentPreview] = await Promise.all([
-          getInvestigationDraft(boundDraft.id),
-          getConfirmationPreview(boundDraft.id)
-        ]);
-        setSessions((current) => current.map((item) => (
-          item.id === session.id && item.creationBinding
-            ? {
-                ...item,
-                creationBinding: {
-                  ...item.creationBinding,
-                  draft: currentDraft,
-                  confirmationPreview: currentPreview,
-                  confirmationKey: buildConfirmationIdempotencyKey(
-                    item.creationBinding.workspaceSessionId,
-                    currentDraft.id,
-                    currentDraft.current_revision
-                  ),
-                  error: "确认时配置版本已变化，已载入最新 Draft/Preview，请重新核对。"
-                }
-              }
-            : item
-        )));
+        await refreshChangedConfirmation();
       } else {
         const message = error instanceof Error ? error.message : "确认调查失败";
         setSessions((current) => current.map((item) => (
@@ -2309,8 +2320,9 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
   const sendBlockedReason = getSendBlockedReason();
 
   // User sends text in input box
-  const handleSendMessage = (text: string): boolean => {
-    if (!text.trim() || getSendBlockedReason()) return false;
+  const handleSendMessage = (text: string): boolean | Promise<boolean> => {
+    const pending = uploads.get(activeSession.creationBinding?.workspaceSessionId || activeSession.id);
+    if ((!text.trim() && !pending.length) || pending.some(item => item.status !== "ready") || getSendBlockedReason() || sendAdmissionRef.current) return false;
     const nowTime = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 
     if (activeSession.reportBinding && !activeSession.creationBinding?.resourceContinuityEnabled) {
@@ -2340,19 +2352,28 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
     if (activeSession.creationBinding) {
       const session = activeSession;
       const creationBinding = activeSession.creationBinding;
-      const clientMessageId = createClientMessageId(session.id);
+      const attachments = pending.flatMap(item => item.attachment ? [item.attachment] : []);
+      const payload = JSON.stringify([text, attachments.map(item => item.id)]);
+      const previousAttempt = sendAttempts.current.get(session.id);
+      const clientMessageId = previousAttempt?.payload === payload ? previousAttempt.clientMessageId : createClientMessageId(session.id);
+      sendAttempts.current.set(session.id, { payload, clientMessageId });
+      const admissionToken = `${session.id}/${clientMessageId}`;
+      sendAdmissionRef.current = admissionToken;
+      const generation = composerGeneration.current;
+      const current = () => composerMounted.current && composerGeneration.current === generation && !deletedSessionIdsRef.current.has(session.id);
       setSendingMessageSessionId(session.id);
       setSessions((current) => current.map((item) => (
         item.id === session.id
           ? {
               ...item,
               messages: [
-                ...item.messages,
+                ...item.messages.filter(message => message.id !== `msg-question-${clientMessageId}` && message.id !== `msg-creation-send-error-${clientMessageId}`),
                 {
                   id: `msg-question-${clientMessageId}`,
                   sender: "user",
                   timestamp: nowTime,
-                  content: text
+                  content: text,
+                  attachments
                 }
               ],
               creationBinding: item.creationBinding
@@ -2361,10 +2382,14 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
             }
           : item
       )));
-      void sendInvestigationCreationTurn(
+      return sendInvestigationCreationTurn(
         creationBinding.workspaceSessionId,
-        { clientMessageId, content: text }
+        { clientMessageId, content: text, attachmentIds: attachments.map(item => item.id) }
       ).then((accepted) => {
+        if (!current()) return false;
+        uploads.remove(pending.map(item => item.key));
+        composerDrafts.current.delete(session.id);
+        sendAttempts.current.delete(session.id);
         setSessions((current) => current.map((item) => (
           item.id === session.id && item.creationBinding
             ? {
@@ -2382,15 +2407,17 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
               }
             : item
         )));
-        return continueCreationTurn(session.id, accepted.turn_id);
+        void continueCreationTurn(session.id, accepted.turn_id);
+        return true;
       }).catch((error) => {
+        if (!current()) return false;
         const message = error instanceof Error ? error.message : "调查方案请求失败";
         setSessions((current) => current.map((item) => (
           item.id === session.id && item.creationBinding
             ? {
                 ...item,
                 messages: [
-                  ...item.messages,
+                  ...item.messages.filter(message => message.id !== `msg-question-${clientMessageId}` && message.id !== `msg-creation-send-error-${clientMessageId}`),
                   {
                     id: `msg-creation-send-error-${clientMessageId}`,
                     sender: "assistant",
@@ -2404,8 +2431,8 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
             : item
         )));
         setSendingMessageSessionId("");
-      });
-      return true;
+        return false;
+      }).finally(() => { if (sendAdmissionRef.current === admissionToken) sendAdmissionRef.current = null; });
     }
 
     // Check if in blank state
@@ -2713,8 +2740,12 @@ export function InvestigationPage({ initialSubView = null }: InvestigationPagePr
         </div>
       ) : (
         <InvestigationCenterArea
-          key={activeSession.id}
+          key={`${applicationUser?.id || "anonymous"}:${activeSession.id}`}
           initialInputText={composerDrafts.current.get(activeSession.id)}
+          pendingUploads={uploads.items.filter(item => item.sessionId === (activeSession.creationBinding?.workspaceSessionId || activeSession.id))}
+          onAddFiles={activeSession.creationBinding && (!activeSession.reportBinding || activeSession.creationBinding.resourceContinuityEnabled) ? files => uploads.add(activeSession.creationBinding!.workspaceSessionId, files) : undefined}
+          onRetryUpload={uploads.retry}
+          onRemoveUpload={key => uploads.remove([key])}
           onInputTextChange={(text) => {
             composerDrafts.current.set(activeSession.id, text);
           }}

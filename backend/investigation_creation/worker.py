@@ -206,7 +206,7 @@ class InvestigationWorker:
         return self._classify_job_result(run, job_id)
 
     def _recover_execution(self, run: InvestigationRun) -> InvestigationRun:
-        recovery = self._collection_recovery_enabled(run)
+        recovery = self._collection_recovery_enabled(run) or self._upload_recovery_enabled(run)
         command = self.store.take_local_resume(run.id, run.claim_token, include_started=True) if recovery else self.store.take_local_resume(run.id, run.claim_token)
         if command:
             if command["state"] == "cancelled":
@@ -239,6 +239,16 @@ class InvestigationWorker:
         status = str(job_state.get("status") or "")
         if recovery and status not in {"completed", "failed", "stopped", "interrupted",
                                        "crawl_paused", "analysis_stopped", "analysis_paused"}:
+            control = job_state.get("control") or {}
+            if self._upload_recovery_enabled(run) and any(control.get(key) for key in
+                    ("analysis_paused", "analysis_stop_requested", "stop_all_requested")):
+                with self._lease(run) as lease:
+                    lease.assert_owned()
+                    stopped = control.get("stop_all_requested") or control.get("analysis_stop_requested")
+                    self.execution_adapter.job_store.update(run.job_id,
+                        status="analysis_stopped" if stopped else "analysis_paused",
+                        analysis_status="stopped" if stopped else "paused")
+                return self._classify_job_result(run, deterministic_job_id)
             return self._continue_collection(run, configuration)
         if status == "queued":
             if run.pipeline_started_at:
@@ -259,7 +269,9 @@ class InvestigationWorker:
                 'launch_budget_exhausted', 'request_budget_exhausted',
                 'recovery_summary_reconciliation_required',
                 'geographic_summary_reconciliation_required',
-                'recovery_summary_publication_unknown'}:
+                'recovery_summary_publication_unknown'} or (
+                exc.reason == 'creator_delivery_reconciliation_required'
+                and self._collection_recovery_enabled(run, crawl_mode='creator')):
             with self._lease(run) as lease:
                 lease.assert_owned()
                 jobs = self.execution_adapter.job_store
@@ -274,14 +286,22 @@ class InvestigationWorker:
         return self.store.mark_interrupted(run.id, run.claim_token,
             error_code='collection_recovery_' + exc.reason, error_message=exc.reason)
 
-    def _collection_recovery_enabled(self, run):
+    @staticmethod
+    def _upload_recovery_enabled(run):
+        execution = (getattr(run, "confirmed_configuration", None) or {}).get("execution") or {}
+        return execution.get("platform") == "local" and execution.get("crawl_mode") == "upload" and bool(execution.get("upload_manifest"))
+
+    def _collection_recovery_enabled(self, run, *, crawl_mode=None):
         if not self.store.admission.enabled:
             return False
         row = self.store.admission.for_task(run.id)
         if not row or row["kind"] != "investigation":
             return False
         payload = json.loads(row["payload_json"])
-        return collection_recovery_protocol(payload) is not None
+        protocol = collection_recovery_protocol(payload)
+        if crawl_mode is not None:
+            return protocol == 1 and payload.get('crawl_mode') == crawl_mode
+        return protocol is not None
 
     def _run_pipeline_with_recovery(self, run, job_id, configuration, lease):
         recovery = self._collection_recovery_enabled(run)
@@ -302,6 +322,9 @@ class InvestigationWorker:
                 self.execution_adapter.run_pipeline(job_id, configuration)
                 return
             except RecoveryDeferred as exc:
+                if (exc.reason == 'creator_delivery_reconciliation_required'
+                        and self._collection_recovery_enabled(run, crawl_mode='creator')):
+                    raise
                 runner = getattr(exc, "recovery_runner", None)
                 if runner is None or configuration.get('_resume_action') == 'finish_collection':
                     raise
@@ -316,11 +339,12 @@ class InvestigationWorker:
         if failure is not None:
             return failure
         snapshot = parse_confirmed_configuration_snapshot(run.confirmed_configuration)
-        configuration = {**configuration, "_resume_action": "resume_crawl",
+        configuration = {**configuration, "_resume_action": ("resume_analysis" if self._upload_recovery_enabled(run) else "resume_crawl"),
             "_confirmed_analyze_limit": int(snapshot.execution.analyze_limit),
             "_authoritative_m3_contract": True}
         try:
             with self._lease(run) as lease:
+                lease.assert_owned()
                 self._run_pipeline_with_recovery(run, run.job_id, configuration, lease)
                 lease.assert_owned()
                 run = self.store.mark_pipeline_returned(run.id, run.claim_token)
@@ -357,7 +381,7 @@ class InvestigationWorker:
             error_code="audit_job_stopped", error_message="恢复排队后收到暂停或停止指令。")
 
     def _execute_local_resume(self, run, command):
-        recovery = self._collection_recovery_enabled(run)
+        recovery = self._collection_recovery_enabled(run) or self._upload_recovery_enabled(run)
         if recovery and command["state"] == "started":
             current = self.execution_adapter.get_job_state(run.job_id) or {}
             if current.get("status") in {"completed", "failed"}:
@@ -642,7 +666,7 @@ class InvestigationWorker:
                         run.job_id,
                         on_generation_started=bind_generation,
                         **({'verified_configuration': self.execution_adapter.verify_run_job(run)}
-                           if parse_confirmed_configuration_snapshot(run.confirmed_configuration).execution.crawl_mode == 'detail' else {}),
+                           if parse_confirmed_configuration_snapshot(run.confirmed_configuration).execution.crawl_mode in {'detail', 'upload'} else {}),
                     )
                     lease.assert_owned()
             return self._complete_published_report(run, report_version_id)
@@ -932,6 +956,11 @@ class InvestigationWorker:
                     )
         try:
             selection = self.execution_adapter.validate_selected_content_payloads(run.job_id)
+            if snapshot.execution.crawl_mode == 'upload':
+                from .upload_source import validate_selected_upload
+                configuration = self.execution_adapter.verify_run_job(run)
+                validate_selected_upload(configuration['upload_manifest'], *selection,
+                                         results=state.get('audit_results'))
             if snapshot.execution.crawl_mode == 'detail':
                 from backend.reporting.integration_source import validate_single_post_result
                 configuration = self.execution_adapter.verify_run_job(run)

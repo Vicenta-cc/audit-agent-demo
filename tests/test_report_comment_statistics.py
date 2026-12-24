@@ -60,7 +60,7 @@ def test_malformed_comment_records_are_not_silently_reported_as_zero(value):
 
 
 def test_page_counts_all_frozen_comments_independent_of_account_cards_and_evidence():
-    snapshot = SimpleNamespace(posts=[SimpleNamespace(payload={'comments': [comment('r1', risk='high'), comment('r2', risk='low'), comment('n')], 'platform': 'dy'})])
+    snapshot = SimpleNamespace(statistics={}, posts=[SimpleNamespace(payload={'comments': [comment('r1', risk='high'), comment('r2', risk='low'), comment('n')], 'platform': 'dy'})])
     # Deliberately include a conflicting old aggregate: the frozen rows win.
     document = {'posts': [], 'standalone_risk_posts': [], 'audit_findings': [], 'investigation_findings': [], 'ordered_sections': [], 'report_metadata': {}, 'statistics': {}, 'source_coverage': {'comments': {'completed': 999}},
                 'evidence': [{'evidence_ref': 'e1', 'evidence_type': 'comment', 'support_type': 'direct'},
@@ -82,9 +82,12 @@ def test_published_page_and_read_report_share_coverage_without_changing_frozen_c
     page = store.get_presentation_projection(published.report_version_id)
     with store._connect() as conn:
         frozen_hash = conn.execute('SELECT snapshot_hash FROM report_source_snapshots WHERE report_version_id=?', (published.report_version_id,)).fetchone()[0]
+    from backend.hermes_runtime.report_snapshot import published_report_snapshot
+    snapshot_path, snapshot_digest = published_report_snapshot(store.db_path, ledger_path=tmp_path/'tools.sqlite3', session_id='stats',
+        identities=(published.report_version_id, version['content_hash'], frozen_hash))
     digest = sha256(store.db_path.read_bytes()).hexdigest()
-    service = configure_real_report_runtime(store.db_path, report_version_id=published.report_version_id,
-        expected_database_sha256=digest, expected_content_hash=version['content_hash'], expected_snapshot_hash=frozen_hash,
+    service = configure_real_report_runtime(snapshot_path, report_version_id=published.report_version_id,
+        expected_database_sha256=snapshot_digest, expected_content_hash=version['content_hash'], expected_snapshot_hash=frozen_hash,
         ledger_path=tmp_path/'tools.sqlite3')
     service.bind_session('stats')
     reply = json.loads(service.dispatch('read_report', {}, session_id='stats'))

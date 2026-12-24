@@ -450,6 +450,13 @@ class InvestigationConfigurationResolver:
             "policy_id": "",
             "audit_config_revision": revision_payload,
         }
+        if crawl_mode == "upload":
+            resolved.update(
+                upload_manifest=collection.upload_manifest.model_dump(mode="json"),
+                collect_comments=False,
+                collect_media=True,
+                auto_analyze=True,
+            )
         if crawl_mode == "detail":
             resolved["post_url"] = collection.post_url
         return ResolvedExecutionConfiguration.model_validate(resolved).model_dump(
@@ -548,6 +555,8 @@ class AuditPipelineExecutionAdapter:
                     "analysis_batch_size",
                 )
             }
+            if configuration["crawl_mode"] == "upload":
+                frozen_task_config["upload_manifest"] = configuration["upload_manifest"]
             if configuration["crawl_mode"] == "detail":
                 frozen_task_config["post_url"] = configuration["post_url"]
             frozen_task_config["auto_analyze"] = bool(
@@ -567,6 +576,7 @@ class AuditPipelineExecutionAdapter:
                     auto_analyze=frozen_task_config["auto_analyze"],
                     requested_config=requested_config,
                     effective_config=frozen_task_config,
+                    **({"upload_manifest": configuration["upload_manifest"]} if configuration.get("upload_manifest") is not None else {}),
                     **{key: configuration[key] for key in ("collect_comments", "collect_media") if key in configuration},
                     **{
                         key: configuration.get(key)
@@ -755,6 +765,44 @@ class AuditPipelineExecutionAdapter:
                         if any(a.get('work_id') != work_id or a.get('phase') != 'detail'
                                for a in state['attempts'].values()):
                             raise ValueError('single-post recovery attempt differs from frozen target')
+                    elif verified.get('crawl_mode') == 'creator':
+                        from backend.audit_agent.ordinary_collection_recovery import _requested_contract, _work_units
+                        concurrency = contract['crawler_concurrency']
+                        expected = _requested_contract(SimpleNamespace(**verified),
+                            verified.get('start_page', 1), verified['max_total_notes'], concurrency)
+                        admitted = _requested_contract(SimpleNamespace(**payload),
+                            payload.get('start_page', 1), payload.get('max_total_notes'), concurrency)
+                        if (admitted != expected
+                                or any(contract.get(key) != value for key, value in expected.items())
+                                or any(type(contract.get(key)) is not int or contract[key] < 1
+                                       for key in ('page_limit', 'no_progress_page_limit'))
+                                or state['plan']['work_units'] != _work_units(contract)
+                                or contract['startup_retries'] != state['plan']['short_retry_limit']):
+                            raise ValueError('creator recovery contract differs from frozen Job')
+                        for key, work in state['works'].items():
+                            if key == 'ordinary-contract':
+                                continue
+                            descriptor = work['descriptor']
+                            if not isinstance(descriptor, dict) or not isinstance(descriptor.get('input'), dict):
+                                raise ValueError('invalid creator recovery work descriptor')
+                            phase, value = descriptor['phase'], descriptor['input']
+                            field = 'cursor' if phase == 'creator' else 'content_key'
+                            target = value.get(field)
+                            if (phase not in {'creator', 'detail'} or not isinstance(target, str)
+                                    or (phase == 'detail' and not target)
+                                    or descriptor != dict(phase=phase, input={
+                                        'creator_id': expected['creator_id'], field: target,
+                                        'configuration': contract})):
+                                raise ValueError('creator recovery work differs from frozen target')
+                            expected_key = ('creator:page:' + hashlib.sha256(target.encode()).hexdigest()
+                                if phase == 'creator' else 'creator:detail:' + target)
+                            if key != expected_key:
+                                raise ValueError('creator recovery work identity differs')
+                        if any(a.get('work_id') not in state['works']
+                               or a.get('phase') not in {'creator', 'detail'}
+                               or state['works'][a['work_id']]['descriptor'].get('phase') != a['phase']
+                               for a in state['attempts'].values()):
+                            raise ValueError('creator recovery attempt differs from frozen work')
                     elif (contract['terms'] != list(dict.fromkeys(word.strip() for word in verified['keyword'].split(',') if word.strip()))
                             or contract['per_keyword'] != max(1, int(verified.get('max_notes') or 1))):
                         raise ValueError('ordinary recovery contract differs from frozen Job')
@@ -803,6 +851,10 @@ class AuditPipelineExecutionAdapter:
             # The pipeline invokes this at consumption, and receives a detached copy
             # of the exact Job/revision records validated against the frozen Run.
             pipeline._m3_snapshot_validator = lambda: self.verify_run_job(run)
+            if run.confirmed_configuration.get("execution", {}).get("crawl_mode") == "upload":
+                from backend.uploaded_media import UploadedMediaStore
+                pipeline._upload_asset_store = UploadedMediaStore(store.db_path, store.db_path.parent / "attachments")
+                pipeline._upload_owner = run.owner_principal
             pipeline._collection_recovery_summary_reader = lambda: self.collection_recovery_summary(run)
             if run.confirmed_configuration.get("schema_version") == "investigation-run-config-v5":
                 from .errors import LeaseLostError
@@ -857,7 +909,15 @@ class AuditPipelineExecutionAdapter:
             verified = self.verify_run_job(run)
             self.ingestion_store.bind_task_scope(job_id, verified["platform"],
                 verified["post_url"].rsplit("/", 1)[-1])
-        return self.ingestion_store.validated_selection_for_task(job_id)
+        selection = self.ingestion_store.validated_selection_for_task(job_id)
+        if (job.get("crawl_mode") == "upload" or (run is not None
+                and run.confirmed_configuration.get("execution", {}).get("crawl_mode") == "upload")):
+            if run is None:
+                raise ValueError("uploaded evidence requires its frozen Run")
+            from .upload_source import validate_selected_upload
+            verified = self.verify_run_job(run)
+            validate_selected_upload(verified["upload_manifest"], *selection)
+        return selection
 
     @staticmethod
     def job_id_for_run(run_id: str) -> str:
@@ -900,6 +960,16 @@ class AuditPipelineExecutionAdapter:
     ) -> None:
         from backend.audit_agent.limits import MAX_SUPPORTED_INVESTIGATION_POSTS
 
+        if (configuration.get("crawl_mode") == "upload" or configuration.get("platform") == "local"
+                or configuration.get("upload_manifest") is not None):
+            ResolvedExecutionConfiguration.model_validate({key: value for key, value in configuration.items()
+                if key in ResolvedExecutionConfiguration.model_fields})
+            try:
+                self._provider_validator(configuration)
+            except Exception as exc:
+                raise AuthoritativeAuditProviderUnavailableError("审核服务当前不可用") from exc
+            return
+
         max_notes_limit = MAX_SUPPORTED_INVESTIGATION_POSTS
         if not 1 <= int(configuration.get("max_notes") or 0) <= max_notes_limit:
             raise ValueError("M3 execution exceeds this backend's per-keyword limit")
@@ -931,6 +1001,9 @@ class AuditPipelineExecutionAdapter:
             row = execution[0].for_task(execution[1])
             payload = json.loads(row["payload_json"]) if row else {}
             protocol = collection_recovery_protocol(payload)
+            if ((payload.get('crawl_mode') == 'creator' or configuration.get('crawl_mode') == 'creator')
+                    and 'collection_recovery_protocol' in payload and protocol is None):
+                raise ValueError('invalid creator recovery admission')
             recovery = bool(row and row["job_id"] == job_id and row["kind"] == "investigation"
                 and protocol is not None)
             if recovery:
@@ -938,6 +1011,17 @@ class AuditPipelineExecutionAdapter:
                         payload.get('crawl_mode') != configuration.get('crawl_mode')
                         or payload.get('post_url') != configuration.get('post_url')):
                     raise ValueError('single-post admission differs from frozen configuration')
+                if payload.get('crawl_mode') == 'creator' or configuration.get('crawl_mode') == 'creator':
+                    from backend.audit_agent.ordinary_collection_recovery import _requested_contract
+                    if payload.get('crawl_mode') != configuration.get('crawl_mode'):
+                        raise ValueError('creator admission differs from frozen configuration')
+                    concurrency = configuration.get('max_concurrency', 1)
+                    expected = _requested_contract(SimpleNamespace(**configuration),
+                        configuration.get('start_page', 1), configuration.get('max_total_notes'), concurrency)
+                    admitted = _requested_contract(SimpleNamespace(**payload),
+                        payload.get('start_page', 1), payload.get('max_total_notes'), concurrency)
+                    if admitted != expected:
+                        raise ValueError('creator admission differs from frozen configuration')
                 assert_collection_task(job_id, execution)
         account_id = str(configuration.get("crawler_account_id") or "").strip()
         if job_id:
@@ -973,8 +1057,10 @@ class InvestigationRunProjector:
         audit_result_store: AuditResultStore | None = None,
         report_store: ReportStore | None = None,
         crawler_account_store: CrawlerAccountStore | None = None,
+        admission_store=None,
     ) -> None:
         self.job_store = job_store or JobStore()
+        self.admission_store = admission_store
         self.ingestion_store = ingestion_store or IngestionStore()
         self.crawler_account_store = crawler_account_store or CrawlerAccountStore(
             self.job_store.db_path
@@ -1030,9 +1116,13 @@ class InvestigationRunProjector:
                     or job.get("crawler_account_id")
                     or ""
                 ).strip()
+                from backend.task_admission.presentation import creator_delivery_resume
+                admission = (self.admission_store.for_task(run.id)
+                    if self.admission_store is not None and self.admission_store.enabled else None)
                 if (
                     actions.get("resume_crawl")
                     and preferred_account_id
+                    and not creator_delivery_resume(job, admission)
                     and not (self.crawler_account_store.available_accounts(str(job.get("platform") or ""))
                         or self.crawler_account_store.stale_route_candidates(str(job.get("platform") or "")))
                 ):
@@ -1324,8 +1414,8 @@ class R31ReportAdapter:
     def _verified_source_options(self, task_id, configuration):
         if configuration is None:
             return {}
-        if configuration.get("crawl_mode") != "detail":
-            raise ValueError("task-scoped report source requires a single-post configuration")
+        if configuration.get("crawl_mode") not in {"detail", "upload"}:
+            raise ValueError("task-scoped report source requires a supported frozen configuration")
         from backend.reporting.integration_source import CanonicalReportSource
         return {"source": CanonicalReportSource(self.store.db_path, settings.outputs_dir,
             task_id=task_id, verified_execution=configuration)}

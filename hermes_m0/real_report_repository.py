@@ -193,6 +193,9 @@ class FrozenReportComment:
     platform: str = ""
     raw_available: bool = False
     identity_consistent: bool = True
+    confirmed_findings: tuple = ()
+    coverage_summary: dict | None = None
+    audit_scope: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -379,7 +382,10 @@ class PublishedReportRepository(InvestigationRepository):
             "comment_audit_coverage": coverage,
             "independently_reviewed_comments": coverage["completed"],
             "comment_own_risk": coverage["risk"],
-            "direct_comment_evidence_count": direct_comments,
+            "direct_comment_evidence_count": None if coverage.get("applicability") == "not_applicable" else direct_comments,
+            **({"accounts_applicability": "not_applicable", "comments_applicability": "not_applicable",
+                "account_scope": "uploaded_materials", "account_scope_description": "上传素材的账号和评论信息不适用。"}
+               if coverage.get("applicability") == "not_applicable" else {}),
         }
 
     def post_content(self, post_id: str) -> dict[str, Any]:
@@ -492,7 +498,7 @@ class PublishedReportRepository(InvestigationRepository):
         return tuple(
             item
             for item in self._report_comments_by_post.get(post_id, ())
-            if item.audit_status == "completed"
+            if (item.audit_status == "completed" or item.confirmed_findings)
             and item.risk_level in {"low", "medium", "high"}
         )
 
@@ -733,6 +739,7 @@ def _load_report_graph(
         "relations": relation_hash,
     }
     frozen_statistics = _json_object(manifest["statistics_json"], "Snapshot statistics")
+    uploaded = (frozen_statistics.get("source_task_identity") or {}).get("media_source") == "upload"
     if frozen_statistics.get("source_db_digest_kind"):
         snapshot_body["source_db_digest_kind"] = frozen_statistics["source_db_digest_kind"]
     if "source_task_identity" in frozen_statistics:
@@ -749,6 +756,8 @@ def _load_report_graph(
         snapshot_body["collection_recovery_hash"] = _stable_hash(recovery)
     if frozen_statistics.get("geographic_coverage"):
         snapshot_body["geographic_coverage_hash"] = _stable_hash(frozen_statistics["geographic_coverage"])
+    if (frozen_statistics.get("source_task_identity") or {}).get("media_source") == "upload":
+        snapshot_body["source_coverage_hash"] = _stable_hash(frozen_statistics["source_coverage"])
     snapshot_hash = _stable_hash(snapshot_body)
     if snapshot_hash != str(manifest["snapshot_hash"]):
         raise PublishedReportLoadError("Snapshot hash does not match frozen payloads")
@@ -810,6 +819,12 @@ def _load_report_graph(
             str(section.get("body") or "") for section in sections
             if section.get("section_id") in {"content-comment-scale", "coverage-boundaries"}
         )
+    if (frozen_statistics.get("source_task_identity") or {}).get("media_source") == "upload":
+        materials = (frozen_statistics.get("source_coverage") or {}).get("uploaded_materials") or []
+        report_overview += "\n\n上传素材覆盖（冻结记录）：\n" + json.dumps([
+            {key: item[key] for key in ("attachment_id", "filename", "media_type", "order", "status", "reason", "error_code") if key in item}
+            for item in materials
+        ], ensure_ascii=False)
     report_account_entries, report_account_projection_hash = _load_report_accounts(
         connection,
         report_version_id=report_version_id,
@@ -836,7 +851,7 @@ def _load_report_graph(
         for comment in _project_frozen_comments(
             post_ref, payload, platform=str(payload.get("platform") or "")
         ):
-            if all_pass and comment.audit_status == "completed" and comment.risk_level in {"low", "medium", "high"}:
+            if all_pass and (comment.audit_status == "completed" or comment.confirmed_findings) and comment.risk_level in {"low", "medium", "high"}:
                 raise PublishedReportLoadError("all-pass snapshot contains risk comments")
             report_comments.append(comment)
         posts.append(
@@ -860,7 +875,7 @@ def _load_report_graph(
                 ),
                 body=_post_preview_text(projected_content),
                 author=AuthorDisplay(
-                    display_name=str(payload.get("author") or "未知作者"),
+                    display_name="不适用（上传素材）" if uploaded else str(payload.get("author") or "未知作者"),
                     avatar_url="",
                     platform=str(payload.get("platform") or ""),
                     account_id="",
@@ -1029,7 +1044,7 @@ def _load_report_graph(
         evidence=tuple(evidence),
     )
     return {
-        "comment_audit_coverage": snapshot_comment_coverage(post_payloads.values()),
+        "comment_audit_coverage": snapshot_comment_coverage(post_payloads.values(), applicable=not uploaded),
         "task_configuration": task_configuration,
         "template_kind": template_kind,
         "account_source": (body_json.get("report_document") or {}).get("account_source", ""),
@@ -1615,11 +1630,12 @@ def _project_post_content(payload: Mapping[str, Any]) -> dict[str, Any]:
                 "speech_transcript": {"label": label, "text": text},
             }
         )
-    return {
+    from .pass_support import project_frozen_media_content
+    return project_frozen_media_content(payload, {
         "author_caption": str(payload.get("caption") or ""),
         "source_url": str(payload.get("url") or ""),
         "videos": videos,
-    }
+    })
 
 
 def _project_frozen_comments(
@@ -1710,8 +1726,14 @@ def _project_frozen_comments(
                 if compact_value and raw_value and compact_value != raw_value:
                     identity_consistent = False
                     break
+        from backend.domain.comment_audit import confirmed_comment_findings
+        media_comment = dict(compact or {})
+        media_comment.update(raw or {})
         output.append(
             FrozenReportComment(
+                confirmed_findings=tuple(confirmed_comment_findings(media_comment)),
+                coverage_summary=media_comment.get('coverage_summary'),
+                audit_scope=media_comment.get('audit_scope'),
                 id=comment_id,
                 parent_post_id=post_ref,
                 text=str(value("content") or ""),

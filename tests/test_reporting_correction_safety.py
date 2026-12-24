@@ -98,7 +98,7 @@ def test_digest_kind_tampering_is_rejected_by_snapshot_loader(tmp_path, kind, mo
     # SQLite's immutable-row trigger already prevents ordinary UPDATE. Feed a
     # corrupted manifest at the storage boundary to test the independent hash
     # validation used when loading a restored or externally altered database.
-    monkeypatch.setattr(store, "get_source_snapshot", lambda version_id: manifest)
+    monkeypatch.setattr(store, "get_source_snapshot", lambda version_id, *, connection=None: manifest)
     with pytest.raises(ReportGenerationError, match="Snapshot hash does not match"):
         store.load_immutable_snapshot(generated.report_version_id)
 

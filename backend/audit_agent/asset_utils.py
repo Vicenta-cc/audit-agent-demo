@@ -8,6 +8,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from urllib.parse import urlparse, urljoin
 from contextlib import nullcontext
+from time import monotonic, time
+from email.utils import parsedate_to_datetime
 
 import requests
 
@@ -38,11 +40,30 @@ def _trial_media_limits(snapshot):
         raise CollectionRouteError("PROXY_CONFIG_INVALID") from None
 
 
+class _DownloadBudgetExceeded(ValueError):
+    pass
+
+
 @dataclass
 class DownloadResult:
     path: Path | None
     error: str = ""
     status_code: int | None = None
+    retry_after_seconds: float | None = None
+
+
+def _retry_after(value):
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            seconds = parsedate_to_datetime(str(value)).timestamp() - time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    import math
+    return min(2.0, max(0.0, seconds)) if math.isfinite(seconds) else None
 
 
 def split_csv_urls(value: str | None) -> list[str]:
@@ -95,9 +116,36 @@ def download_url_with_error(
     direct_egress_pin=None,
     verify: bool | str = True,
     required_route: bool = False,
+    max_bytes: int | None = None,
+    deadline: float | None = None,
+    check_active=None,
+    on_bytes=None,
 ) -> DownloadResult:
     from .config import settings
     from . import crawler_route
+    received = 0
+    control_failure = None
+    callback_failure = None
+
+    def check_budget(size=0):
+        nonlocal received, control_failure
+        if check_active is not None:
+            try:
+                check_active()
+            except Exception as exc:
+                control_failure = exc
+                raise
+        if deadline is not None and monotonic() >= deadline:
+            raise _DownloadBudgetExceeded("media deadline exceeded")
+        received += size
+        if on_bytes is not None and size:
+            on_bytes(size)
+        if max_bytes is not None and received > max_bytes:
+            raise _DownloadBudgetExceeded("media byte budget exceeded")
+
+    def bounded_timeout():
+        check_budget()
+        return min(timeout, max(0.001, deadline - monotonic())) if deadline is not None else timeout
     trial_id = str(getattr(settings, "crawler_proxy_trial_id", "") or os.environ.get("MEDIACRAWLER_PROXY_TRIAL_ID", "")).strip()
     strict = (bool(trial_id) or bool(getattr(settings, "crawler_proxy_enabled", False)) or required_route or
               getattr(route_context, "snapshot", None) is not None or collection_route_provenance is not None)
@@ -134,6 +182,15 @@ def download_url_with_error(
                                                  delete=False) as stream:
                     temporary_path = Path(stream.name)
                     def accept_chunk(chunk):
+                        nonlocal callback_failure
+                        try:
+                            check_budget(len(chunk))
+                        except Exception as exc:
+                            # The route transport sanitizes unknown callback errors.
+                            # Retain our own budget/control exception without
+                            # reclassifying an actual route authorization failure.
+                            callback_failure = exc
+                            raise
                         if limits is not None:
                             limits.reserve_media_bytes(media_token, len(chunk))
                         stream.write(chunk)
@@ -142,17 +199,25 @@ def download_url_with_error(
                         parsed = urlparse(current_url)
                         if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
                             raise crawler_route.CollectionRouteError("PROXY_CONFIG_INVALID")
-                        hop_timeout = min(timeout, limits.media_timeout(media_token)) if limits is not None else timeout
+                        hop_timeout = min(bounded_timeout(), limits.media_timeout(media_token)) if limits is not None else bounded_timeout()
                         try:
                             status, response_headers = crawler_route.download_asset_hop(
                                 bundle, current_url, media_headers(platform, referer), hop_timeout, verify, accept_chunk,
                                 media_limits=limits, media_token=media_token)
-                        except crawler_route.CollectionRouteError:
+                        except crawler_route.CollectionRouteError as exc:
+                            if callback_failure is not None:
+                                raise callback_failure
                             if limits is not None:
                                 try:
                                     limits.media_timeout(media_token)
                                 except RuntimeError:
                                     raise crawler_route.CollectionRouteError("PROBE_BUDGET_EXHAUSTED") from None
+                            if (deadline is not None and monotonic() >= deadline
+                                    and exc.code == "PROXY_UNAVAILABLE"):
+                                # The route's HTTP timeout also enforces this
+                                # attachment deadline. Recheck cancellation before
+                                # recording the local budget failure.
+                                check_budget()
                             raise
                         if status in {301, 302, 303, 307, 308}:
                             location = response_headers.get("location")
@@ -161,11 +226,12 @@ def download_url_with_error(
                             current_url = urljoin(current_url, location)
                             continue
                         if status >= 400:
-                            return DownloadResult(None, f"HTTP {status}", status)
+                            return DownloadResult(None, f"HTTP {status}", status, _retry_after(response_headers.get("retry-after") or response_headers.get("Retry-After")))
                         if limits is not None:
                             limits.media_timeout(media_token)
                             limits.finish_media(media_token)
                             media_token = None
+                        check_budget()
                         stream.flush()
                         temporary_path.replace(output_path)
                         temporary_path = None
@@ -178,7 +244,7 @@ def download_url_with_error(
                     parsed = urlparse(current_url)
                     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
                         raise crawler_route.CollectionRouteError("PROXY_CONFIG_INVALID")
-                    response = session.get(current_url, timeout=timeout,
+                    response = session.get(current_url, timeout=bounded_timeout(),
                                            headers=media_headers(platform, referer),
                                            allow_redirects=False, verify=verify, stream=True)
                     try:
@@ -194,7 +260,9 @@ def download_url_with_error(
                                                          delete=False) as stream:
                             temporary_path = Path(stream.name)
                             for chunk in response.iter_content(chunk_size=65536):
+                                check_budget(len(chunk))
                                 stream.write(chunk)
+                        check_budget()
                         temporary_path.replace(output_path)
                         temporary_path = None
                         return DownloadResult(output_path, status_code=response.status_code)
@@ -202,16 +270,21 @@ def download_url_with_error(
                         response.close()
     except crawler_route.CollectionRouteError:
         raise
+    except _DownloadBudgetExceeded as exc:
+        return DownloadResult(None, str(exc))
     except RuntimeError as exc:
         if str(exc) == "PROBE_BUDGET_EXHAUSTED":
             raise crawler_route.CollectionRouteError("PROBE_BUDGET_EXHAUSTED") from None
         raise
     except requests.HTTPError as exc:
         status_code = exc.response.status_code if exc.response is not None else None
-        return DownloadResult(path=None, error=f"HTTP {status_code}", status_code=status_code)
+        return DownloadResult(path=None, error=f"HTTP {status_code}", status_code=status_code,
+                              retry_after_seconds=_retry_after(exc.response.headers.get("Retry-After")) if exc.response is not None else None)
     except requests.RequestException:
         return DownloadResult(path=None, error="media request failed")
     except OSError:
+        if control_failure is not None:
+            raise control_failure
         return DownloadResult(path=None, error="media file write failed")
     finally:
         try:

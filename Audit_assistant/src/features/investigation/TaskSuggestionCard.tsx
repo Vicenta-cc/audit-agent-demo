@@ -1,3 +1,4 @@
+import { UploadFileSummary } from "./UploadFileSummary";
 import { RelevanceScopeEditor } from "./RelevanceScopeEditor";
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Bot, Check, Edit3, ExternalLink } from "lucide-react";
@@ -7,6 +8,7 @@ import { GeneratedRulesMessage } from "./GeneratedRulesMessage";
 import type { ConfirmationPreview } from "../../types/investigationCreation";
 import {
   buildRelevanceScopeView,
+  buildUploadManifestView,
   formatConfirmationBlockerMessage,
   formatCreationErrorMessage
 } from "./confirmationView";
@@ -73,13 +75,14 @@ export function TaskSuggestionCard({
   const [isKeywordsOverflowing, setIsKeywordsOverflowing] = useState(false);
   const keywordsRef = useRef<HTMLParagraphElement>(null);
   const mode = preview?.mode || draft.mode || "search";
+  const upload = mode === "upload" ? buildUploadManifestView(preview?.upload_manifest || draft.uploadManifest) : null;
   const postUrl = preview?.post_url || draft.postUrl;
   const postTarget = postUrl && /^https:\/\/www\.douyin\.com\/video\/\d+$/.test(postUrl)
     ? <a href={postUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{postUrl}</a>
     : postUrl || "目标作品未加载";
   const keywordsText = draft.keywords.join("、");
   const blockerLink = buildSuggestionBlockerLink(preview);
-  const relevanceScope = buildRelevanceScopeView(preview);
+  const relevanceScope = upload ? null : buildRelevanceScopeView(preview);
   const hasGeographicState = preview?.relevance_scope_state?.status === "resolved"
     || preview?.relevance_scope_state?.status === "pending";
   const hasPreviewBlocker = relevanceScope?.pending || preview?.blockers.some((blocker) => (
@@ -165,12 +168,13 @@ export function TaskSuggestionCard({
             </button>
           </div>
         </section>
-      ) : showSuggestionCard ? <section className={`task-suggestion-card${isReadOnly ? " is-read-only" : ""}`} aria-label="任务建议卡片">
+      ) : showSuggestionCard ? <section className={`task-suggestion-card${upload ? " is-upload" : ""}${isReadOnly ? " is-read-only" : ""}`} aria-label="任务建议卡片">
         <div className="task-suggestion-header">
           <h3>{draft.taskName}</h3>
           <span className={`task-suggestion-status${isReadOnly ? " is-ready" : ""}`}>
             {isReadOnly
               ? "已生成配置"
+              : mode === "upload" ? "待核对文件"
               : mode === "detail"
                 ? "待核对作品"
                 : mode === "creator"
@@ -180,7 +184,14 @@ export function TaskSuggestionCard({
         </div>
 
         <div className="task-suggestion-sections">
-          <section className="task-suggestion-section">
+          {upload ? <>
+            <div className="task-suggestion-section"><UploadFileSummary upload={upload} /></div>
+            <section className="task-suggestion-section task-upload-objective">
+              <h4 className="task-upload-section-title">调查目标</h4>
+              <p>{preview?.objective || draft.subject}</p>
+              <p className="task-upload-scope-note">账号、评论和地域筛选不适用。</p>
+            </section>
+          </> : <section className="task-suggestion-section">
             <div className="task-suggestion-label-row">
               <span className="task-suggestion-label">
                 {mode === "detail" ? "目标作品 URL" : mode === "creator" ? "博主主页 URL" : "本次实际搜索词"}
@@ -221,9 +232,9 @@ export function TaskSuggestionCard({
                 </button>
               ) : null}
             </div>
-          </section>
+          </section>}
 
-          {!relevanceScope?.pending ? <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} /> : null}
+          {!upload && !relevanceScope?.pending ? <RelevanceScopeEditor preview={preview} onSave={onSaveRelevanceScope} disabled={relevanceScopeDisabled} /> : null}
 
           <section className="task-suggestion-section task-suggestion-plan-section">
             <div className="task-suggestion-label">推荐审核规则</div>
@@ -254,7 +265,7 @@ export function TaskSuggestionCard({
             </div>
           </section>
 
-          <section className="task-suggestion-section">
+          {!upload ? <section className="task-suggestion-section">
             <div className="task-suggestion-label">采集平台</div>
             <div className="task-suggestion-field-body task-suggestion-platforms" aria-label="采集平台单选">
               {displayPlatformOptions.map((platform) => {
@@ -275,7 +286,7 @@ export function TaskSuggestionCard({
                 );
               })}
             </div>
-          </section>
+          </section> : null}
         </div>
 
         {preview?.blockers.length ? (
@@ -302,10 +313,11 @@ export function TaskSuggestionCard({
         ) : null}
 
         <div className="task-suggestion-actions">
+          {upload ? <span className="task-upload-footer-note">{isReadOnly ? "此为历史草案快照" : "确认前可在对话中调整文件"}</span> : null}
           <button
             type="button"
             className="mt-button mt-button-primary"
-            disabled={isReadOnly || draft.platforms.length === 0 || Boolean(hasPreviewBlocker)}
+            disabled={isReadOnly || (!upload && draft.platforms.length === 0) || Boolean(hasPreviewBlocker)}
             onClick={onGenerateConfig}
           >
             生成任务配置

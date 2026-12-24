@@ -12,6 +12,7 @@ from pathlib import Path
 from time import perf_counter
 
 from .config import settings
+from .analysis_errors import audit_storage_write
 from .asr_chunks import transcribe_in_chunks
 from .remote_inference import RemoteInferenceClient
 from .xfyun_asr import XfyunASRClient
@@ -638,19 +639,24 @@ class DemoFrameExtractor:
 
     def extract_timeline_frames(self, video_path: Path, output_dir: Path, max_frames: int) -> list[dict]:
         _load_frame_deps()
-        output_dir.mkdir(parents=True, exist_ok=True)
+        with audit_storage_write():
+            output_dir.mkdir(parents=True, exist_ok=True)
         fps, total_frames, duration = self._video_meta(video_path)
         if total_frames <= 0:
             return []
 
+        extraction = dict(extractor="ffmpeg_scene_or_floor", ffmpeg_returncode=None,
+                          fallback_reason=None, stderr_summary=None)
         candidates = self._extract_ffmpeg_candidates(
             video_path=video_path,
             output_dir=output_dir / "candidates",
             fps=fps,
             scene_threshold=settings.video_scene_threshold,
             fps_floor_seconds=settings.video_fps_floor_seconds,
+            diagnostic=extraction,
         )
         if not candidates:
+            extraction["extractor"] = "opencv_scene_or_floor"
             candidates = self._extract_cv2_candidates(
                 video_path=video_path,
                 output_dir=output_dir / "candidates",
@@ -675,7 +681,8 @@ class DemoFrameExtractor:
             target = output_dir / f"{frame_id}.png"
             source = Path(str(item["path"]))
             if source.resolve() != target.resolve():
-                shutil.copy2(source, target)
+                with audit_storage_write():
+                    shutil.copy2(source, target)
             frames.append({
                 "index": idx,
                 "frame_id": frame_id,
@@ -687,23 +694,25 @@ class DemoFrameExtractor:
                 "kind": "timeline_frame",
             })
 
-        (output_dir / "timeline_index.json").write_text(
-            json.dumps(
-                {
-                    "fps": fps,
-                    "duration": duration,
-                    "scene_threshold": settings.video_scene_threshold,
-                    "fps_floor_seconds": settings.video_fps_floor_seconds,
-                    "candidate_count": len(candidates),
-                    "deduped_count": len(deduped),
-                    "selected_count": len(frames),
-                    "frames": frames,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        with audit_storage_write():
+            (output_dir / "timeline_index.json").write_text(
+                json.dumps(
+                    {
+                        "fps": fps,
+                        "duration": duration,
+                        "scene_threshold": settings.video_scene_threshold,
+                        "fps_floor_seconds": settings.video_fps_floor_seconds,
+                        "candidate_count": len(candidates),
+                        "deduped_count": len(deduped),
+                        "selected_count": len(frames),
+                        "extraction": extraction,
+                        "frames": frames,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         return frames
 
     def video_meta(self, video_path: Path) -> tuple[float, int, float]:
@@ -771,9 +780,12 @@ class DemoFrameExtractor:
         fps: float,
         scene_threshold: float,
         fps_floor_seconds: float,
+        diagnostic: dict | None = None,
     ) -> list[dict]:
+        diagnostic = diagnostic if diagnostic is not None else {}
         ffmpeg_path = self._resolve_ffmpeg()
         if not ffmpeg_path:
+            diagnostic["fallback_reason"] = "ffmpeg_unavailable"
             return []
         output_dir.mkdir(parents=True, exist_ok=True)
         pattern = output_dir / "candidate_%05d.png"
@@ -791,7 +803,7 @@ class DemoFrameExtractor:
                     str(video_path),
                     "-vf",
                     expr,
-                    "-vsync",
+                    "-fps_mode",
                     "vfr",
                     "-y",
                     str(pattern),
@@ -802,8 +814,21 @@ class DemoFrameExtractor:
                 errors="replace",
             )
         except FileNotFoundError:
+            diagnostic["fallback_reason"] = "ffmpeg_unavailable"
             return []
+        diagnostic["ffmpeg_returncode"] = completed.returncode
         if completed.returncode != 0:
+            diagnostic["fallback_reason"] = "ffmpeg_nonzero_exit"
+            # Keep only known error categories; stderr can contain private media metadata.
+            stderr = (completed.stderr or "").lower()
+            diagnostic["stderr_summary"] = next((label for phrase, label in (
+                ("unrecognized option", "unsupported_option"),
+                ("option not found", "unsupported_option"),
+                ("permission denied", "permission_denied"),
+                ("no space left on device", "no_space"),
+                ("invalid data found", "invalid_media"),
+                ("unknown encoder", "encoder_unavailable"),
+            ) if phrase in stderr), "unclassified_ffmpeg_error")
             return []
 
         timestamps = [
@@ -811,6 +836,8 @@ class DemoFrameExtractor:
             for match in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", completed.stderr or "")
         ]
         files = sorted(output_dir.glob("candidate_*.png"))
+        if not files:
+            diagnostic["fallback_reason"] = "ffmpeg_no_candidates"
         candidates: list[dict] = []
         for idx, path in enumerate(files):
             timestamp = timestamps[idx] if idx < len(timestamps) else idx * max(0.1, fps_floor_seconds)
@@ -830,12 +857,15 @@ class DemoFrameExtractor:
         *,
         columns: int = 3,
         rows: int = 3,
+        strict: bool = False,
     ) -> Path:
         try:
             from PIL import Image, ImageDraw, ImageFont
         except Exception as exc:
             raise RuntimeError(f"Pillow unavailable for contact sheet: {exc}") from exc
 
+        if strict and (columns < 1 or rows < 1 or not frames or len(frames) > columns * rows):
+            raise ValueError("Invalid strict contact sheet capacity")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         cell_w, cell_h = 360, 260
         label_h = 34
@@ -850,7 +880,7 @@ class DemoFrameExtractor:
             y = row * (cell_h + label_h)
             draw.rectangle((x, y, x + cell_w - 1, y + cell_h + label_h - 1), outline=(203, 213, 225), width=1)
             if idx >= len(frames):
-                draw.text((x + 12, y + cell_h + 8), "empty", fill=(148, 163, 184), font=font)
+                draw.text((x + 12, y + cell_h + 8), ("not sampled" if strict else "empty"), fill=(148, 163, 184), font=font)
                 continue
             frame = frames[idx]
             try:
@@ -861,9 +891,12 @@ class DemoFrameExtractor:
                     oy = y + (cell_h - image.height) // 2
                     sheet.paste(image, (ox, oy))
             except Exception:
+                if strict:
+                    raise
                 draw.text((x + 12, y + 20), "image unavailable", fill=(239, 68, 68), font=font)
             frame_id = str(frame.get("frame_id") or f"f{idx + 1:04d}")
-            timestamp = self._format_seconds(float(frame.get("timestamp") or 0.0))
+            timestamp = (str(frame["time_label"]) if strict and "time_label" in frame
+                         else self._format_seconds(float(frame.get("timestamp") or 0.0)))
             draw.rectangle((x, y + cell_h, x + cell_w, y + cell_h + label_h), fill=(15, 23, 42))
             draw.text((x + 12, y + cell_h + 8), f"{frame_id}  {timestamp}", fill=(255, 255, 255), font=font)
 

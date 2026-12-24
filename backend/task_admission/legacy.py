@@ -198,6 +198,27 @@ def dispatch_one(worker, task_id=None):
                             )
                         run = worker.store.get_run_for_worker(row["task_id"])
                         binding = worker.store.get_report_binding(run.id)
+                        # Failed publication projects the Job as stopped. Before
+                        # freezing evidence, restore only a proven, drained audit.
+                        # An existing snapshot resumes independently of live raw files.
+                        if job.get("status") == "stopped":
+                            frozen_source = (worker.report_adapter.store.get_source_snapshot(binding.report_version_id)
+                                if binding and binding.report_version_id else None)
+                            if frozen_source is not None and frozen_source["task_id"] != job["id"]:
+                                raise AdmissionError("报告快照不属于当前任务。", code="FROZEN_TASK_CHANGED")
+                            if frozen_source is None:
+                                state = adapter.get_job_state(job["id"]) or {}
+                                stats = state.get("task_stats") or {}
+                                if int(stats.get("completed_analysis_count") or 0) < 1:
+                                    raise AdmissionError("没有可生成报告的已完成审核。", code="completed_audit_result_missing")
+                                failed_posts = int(stats.get("failed_analysis_count") or 0)
+                                failure = worker._completion_gate_failure(
+                                    run, state=state, allow_failed_posts=failed_posts > 0)
+                                if failure is not None:
+                                    raise AdmissionError(failure[1], code=failure[0])
+                                adapter.verify_run_job(run)
+                                adapter.job_store.update(job["id"], status="completed",
+                                    analysis_status="partial" if failed_posts else "completed")
 
                         def bind(generation_id, version_id, run=run, binding=binding):
                             worker.store.bind_report_generation_started(
@@ -212,7 +233,7 @@ def dispatch_one(worker, task_id=None):
                         report_id = worker.report_adapter.resume(
                             job["id"], on_generation_started=bind,
                             **({'verified_configuration': adapter.verify_run_job(run)}
-                               if snapshot.execution.crawl_mode == 'detail' else {}),
+                               if snapshot.execution.crawl_mode in {'detail', 'upload'} else {}),
                         )
                         worker._complete_published_report(run, report_id)
                     else:

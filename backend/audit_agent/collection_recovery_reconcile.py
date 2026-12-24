@@ -21,6 +21,13 @@ def _artifact(runner, attempt_id, attempt):
     persisted = attempt.get('read_result')
     receipt = (validate_terminal_receipt(json.dumps(persisted['receipt']), identity)
                if persisted is not None else read_terminal_receipt(directory / 'terminal.json', identity))
+    if receipt['kind'] == 'startup_rejected':
+        # Raw child evidence alone cannot replace the original parent's latch.
+        # Only an already accepted immutable ledger result survives a restart.
+        proof = receipt['startup_rejection']
+        if (persisted is None or proof['route']['operation_id'] != attempt['route_id']
+                or proof['execution']['run_id'] != runner.recovery.run_id):
+            raise RecoveryDeferred('startup_rejection_unconfirmed')
     if receipt['effect'] != 'read' or receipt['kind'] in {'unknown', 'unknown_result', 'sqlite_busy'}:
         raise RecoveryDeferred('read_result_unknown')
     path = directory / 'result.json'

@@ -112,6 +112,47 @@ def test_guidance_is_available_through_native_deferred_describe(tmp_path):
         assert RECALL_GENERATION_PROMPT not in described[name]
 
 
+@pytest.mark.parametrize("multi_round", [False, True, False])
+def test_registered_confirmation_guidance_matches_round_capability(tmp_path, monkeypatch, multi_round):
+    from backend.audit_agent.config import settings
+
+    monkeypatch.setattr(settings, "investigation_multi_round_enabled", multi_round)
+    binding = HermesRuntimeBinding()
+    with binding.product_mode_execution(tmp_path / "hermes", product_mode="creation"):
+        definitions = binding.tool_definitions(
+            enabled_toolsets=["investigation"], product_mode="creation",
+        )
+        registered = {item["function"]["name"]: item["function"] for item in definitions}
+    description = registered["confirm_and_queue_investigation"]["description"]
+    assert "only after the user explicitly asks to confirm and start" in description
+    assert "expected_task_settings_revision" in description
+    assert "obtain confirmation again" in description
+    assert ("copy_investigation_draft" in registered) == multi_round
+    if multi_round:
+        assert "a new Draft as a separate Run in this Session" in description
+        assert "preserve earlier frozen configurations and published reports" in description
+        assert "do not confirm another Run" not in description
+        assert "direct the user to a new Session" not in description
+    else:
+        assert "do not confirm another Run" in description
+        assert "direct the user to a new Session" in description
+
+
+def test_system_and_configuration_guidance_include_all_four_sources():
+    schema = next(s for s in creation_tool_schemas() if s["name"] == "configure_investigation_draft")
+    assert "There are four draft modes" in CREATION_SYSTEM_PROMPT
+    assert "There are three draft modes" not in CREATION_SYSTEM_PROMPT
+    assert "upload (user-uploaded local images or videos)" in CREATION_SYSTEM_PROMPT
+    assert "来源四选一" in schema["description"]
+    assert "三者只选一个" not in schema["description"]
+    for source in ("lexicon_ref", "creator_url", "post_url", "attachment_ids"):
+        assert source in schema["parameters"]["properties"]
+        assert source in schema["description"]
+        assert source in CREATION_SYSTEM_PROMPT
+    assert "upload may omit it because Application sets local automatically" in CREATION_SYSTEM_PROMPT
+    assert "上传可省略平台，由后台设为local" in schema["description"]
+
+
 def test_global_prompt_keeps_authority_but_not_authoring_payloads():
     product = CREATION_SYSTEM_PROMPT + RESOURCE_PROMPT
     assert len(product) < 21000
@@ -254,8 +295,10 @@ READABILITY_CHANGED_RANGES["RESOURCE_PROMPT"] += [
 # a4997d3 (4 failures / 6 passes). Preserve the immutable fixture and account
 # for each changed line with an asserted replacement behavior, not a blanket waiver.
 CONFIGURATION_CONTRACT_CHANGED_LINES = {
+    210: ('2026-12-08: source changes edit only unconfirmed drafts; confirmed tasks remain immutable.', 'user asks to change an unconfirmed Draft, update it at its current revision, including source changes,'),
+    211: ('2026-12-08: preserve no-second-draft and no-fabricated-resource guards while making confirmed-task round handling explicit.', 'instead of creating a second Draft. Confirmed tasks stay frozen; changes require a new round when\nthe session permits it. Never fabricate missing domain resources. If no suitable published 审核规则已发布版本'),
     54: ('2026-12-02: recall lexicon applies only to search, not creator/detail.', 'matching published 审核规则已发布版本 directly as the Judgement resource and, for a search investigation, independently select a'),
-    77: ('2026-12-02: single-video detail adds a third mode; creator homepage validation remains unchanged.', 'There are three draft modes: search (keywords/topics/lexicons/geography), creator (a creator homepage),'),
+    77: ('2026-12-08: include the supported upload mode alongside the three platform modes; creator homepage validation remains unchanged.', 'There are four draft modes: search (keywords/topics/lexicons/geography), creator (a creator homepage),'),
     38: ('Unified configuration entry point replaces legacy create name; read-only final replies still need no canonical JSON.', 'configure_investigation_draft. A final assistant answer does not need canonical decision JSON.'),
     78: ('Creator URL validation retained; tool accepts creator_url directly.', 'URL, never a post URL, post ID, or arbitrary webpage. Pass creator_url to configure_investigation_draft to select creator mode.'),
     79: ('Backend now assembles creator mode configuration from creator_url.', 'Creator mode\nmust not carry search terms, source 黑话库, or recall plans, and must resolve to crawl_mode=creator.'),

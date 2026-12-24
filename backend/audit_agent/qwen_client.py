@@ -121,6 +121,8 @@ class QwenClient:
         image_max_side: int | None = None,
         image_quality: int | None = None,
         enable_thinking: bool | None = False,
+        request_timeout: float | None = None,
+        max_attempts: int = 2,
     ) -> dict:
         if str(image_path).startswith(("http://", "https://")) and getattr(settings, "crawler_proxy_enabled", False):
             from .crawler_route import CollectionRouteError
@@ -159,6 +161,8 @@ class QwenClient:
                     max_tokens=max_tokens,
                     model=model,
                     enable_thinking=enable_thinking,
+                    **({"request_timeout": request_timeout} if request_timeout is not None else {}),
+                    **({"max_attempts": max_attempts} if max_attempts != 2 else {}),
                 )
                 self._response_capture.value = result
                 return result
@@ -193,7 +197,12 @@ class QwenClient:
         }
         if enable_thinking is not None:
             payload["enable_thinking"] = enable_thinking
-        text = self._post_chat(payload)
+        request_options = {}
+        if request_timeout is not None:
+            request_options["request_timeout"] = request_timeout
+        if max_attempts != 2:
+            request_options["max_attempts"] = max_attempts
+        text = self._post_chat(payload, **request_options)
         return self._parse_chat_json(text)
 
     def audit_text(
@@ -240,7 +249,7 @@ class QwenClient:
         text = self._post_chat(payload, request_timeout=request_timeout)
         return self._parse_chat_json(text)
 
-    def _post_chat(self, payload: dict, *, request_timeout: int | float | None = None) -> str:
+    def _post_chat(self, payload: dict, *, request_timeout: int | float | None = None, max_attempts: int = 2) -> str:
         try:
             response = self._with_timeout_retry(lambda: requests.post(
                 self.chat_url,
@@ -250,7 +259,7 @@ class QwenClient:
                 },
                 json=payload,
                 timeout=request_timeout or settings.request_timeout,
-            ))
+            ), max_attempts=max_attempts)
         except QwenTimeoutError:
             raise
         except Exception as exc:
@@ -302,13 +311,15 @@ class QwenClient:
         if health is not None:
             health.checkpoint()
 
-    def _with_timeout_retry(self, request: Callable[[], T]) -> T:
-        for attempt in (1, 2):
+    def _with_timeout_retry(self, request: Callable[[], T], *, max_attempts: int = 2) -> T:
+        if max_attempts not in (1, 2):
+            raise ValueError("max_attempts must be 1 or 2")
+        for attempt in range(1, max_attempts + 1):
             self._check_execution_health()
             try:
                 result = request()
             except requests.Timeout as exc:
-                if attempt == 2:
+                if attempt == max_attempts:
                     self.provider_failure = "Provider request timed out after one retry"
                     logger.error("Qwen request timed out on attempt 2/2; retry exhausted")
                     raise QwenTimeoutError(self.provider_failure) from exc
@@ -318,7 +329,7 @@ class QwenClient:
             else:
                 if (isinstance(result, requests.Response)
                         and result.status_code in {429, 500, 502, 503, 504}
-                        and attempt == 1):
+                        and attempt < max_attempts):
                     # Same total attempt budget as timeouts; never retry safety
                     # refusals or authentication errors. Bound Retry-After.
                     try:
@@ -344,6 +355,10 @@ class QwenClient:
 
     def _parse_chat_json(self, text: str) -> dict:
         result = self._parse_json_object(text, fallback={"raw_response": str(text)})
+        if not isinstance(result, dict):
+            # Keep malformed output for the existing caller contract checks;
+            # never synthesize a successful audit from a non-object response.
+            result = {"raw_response": str(text)}
         metadata = getattr(text, "metadata", None)
         if isinstance(metadata, dict) and metadata:
             result["_llm_meta"] = metadata

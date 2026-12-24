@@ -163,3 +163,174 @@ def test_nonliteral_retry_setting_never_executes(setup):
     # Invalid settings must not start a collection READ.
     assert s.recovery.snapshot() is None
     assert not list((s.root/'ordinary_recovery/reads').glob('*/output.json'))
+
+
+@pytest.fixture
+def creator(setup, monkeypatch):
+    s = setup
+    s.request = SimpleNamespace(platform='dy', crawl_mode='creator',
+        creator_url='https://www.douyin.com/user/MS4wLjABcreator',
+        creator_id='https://www.douyin.com/user/MS4wLjABcreator',
+        max_notes=1, max_total_notes=3, analyze_limit=3, max_comments=10,
+        collect_comments=True, collect_media=True, get_sub_comment=False,
+        max_concurrency=2, max_items_per_minute=5)
+    s.payload = dict(vars(s.request), collection_recovery_protocol=1)
+    with s.admission.connect() as db:
+        db.execute('UPDATE task_admissions SET payload_json=?', (json.dumps(s.payload),))
+    (s.crawler_root/'config/dy_config.py').write_text(
+        'raise RuntimeError("must not import")\nDY_PAGE_LOAD_RETRIES = 2\n'
+        'DY_CREATOR_MAX_PAGES = 4\nDY_CREATOR_MAX_NO_PROGRESS_PAGES = 3\n')
+    monkeypatch.setattr(resources.settings, 'triage_mode', 'off')
+    return s
+
+
+def test_creator_freezes_page_and_detail_budget_without_scoring(creator):
+    s = creator
+    s.auth.unregister_crawler_account(s.ids[2])
+    with resources.account_lease('dy', s.ids[1], account_store=s.accounts):
+        runner, _, contract = s.call()
+    assert contract['creator_id'] == 'MS4wLjABcreator'
+    assert contract['creator_url'] == s.request.creator_url
+    assert (contract['page_limit'], contract['no_progress_page_limit']) == (4, 3)
+    assert contract['budget_plan']['work_units'] == 7
+    assert set(contract['budget_plan']['eligible_accounts']) == set(s.ids[:2])
+    assert runner.recovery.snapshot()['launch_limit'] == 42
+    assert not {'terms', 'candidate_count', 'scoring_settings', 'mode'} & contract.keys()
+
+
+def test_creator_resume_keeps_frozen_limits_and_pool(creator, monkeypatch):
+    s = creator
+    first = s.call()[2]
+    before = s.recovery.snapshot()
+    (s.crawler_root/'config/dy_config.py').write_text('raise RuntimeError("do not reread")')
+    monkeypatch.setattr(s.accounts, 'available_accounts', lambda *a: pytest.fail('rescanned pool'))
+    monkeypatch.setattr(resources.settings, 'triage_mode', 'compare')
+    assert s.call()[2] == first
+    assert s.recovery.snapshot() == before
+
+
+@pytest.mark.parametrize('field,value', [
+    ('creator_url', 'https://www.douyin.com/user/other'), ('creator_id', 'other'),
+    ('max_notes', 2), ('max_total_notes', 4), ('analyze_limit', 2),
+    ('max_comments', 11), ('collect_media', False), ('get_sub_comment', True),
+    ('max_concurrency', 3), ('max_items_per_minute', 6),
+])
+def test_creator_request_cannot_change_admitted_contract(creator, field, value):
+    s = creator
+    s.call()
+    before = s.recovery.snapshot()
+    setattr(s.request, field, value)
+    with pytest.raises((ValueError, RecoveryDeferred)):
+        s.call()
+    assert s.recovery.snapshot() == before
+
+
+def test_creator_old_unmarked_admission_stays_legacy(creator):
+    s = creator
+    s.payload.pop('collection_recovery_protocol')
+    with s.admission.connect() as db:
+        db.execute('UPDATE task_admissions SET payload_json=?', (json.dumps(s.payload),))
+    with pytest.raises(RecoveryDeferred) as caught:
+        s.call()
+    assert caught.value.reason == 'ordinary_recovery_not_enabled'
+    assert s.recovery.snapshot() is None
+
+
+@pytest.mark.parametrize('name,value', [
+    ('DY_CREATOR_MAX_PAGES', '0'), ('DY_CREATOR_MAX_NO_PROGRESS_PAGES', 'True'),
+    ('DY_CREATOR_MAX_PAGES', 'int("4")'),
+])
+def test_creator_page_limits_must_be_positive_literals(creator, name, value):
+    s = creator
+    path = s.crawler_root/'config/dy_config.py'
+    text = path.read_text()
+    text = text.replace(f'{name} = ' + ('4' if name.endswith('MAX_PAGES') else '3'), f'{name} = {value}')
+    path.write_text(text)
+    with pytest.raises(ValueError):
+        s.call()
+    assert s.recovery.snapshot() is None
+
+
+def test_creator_effective_concurrency_is_frozen_without_changing_requested_limit(creator):
+    s = creator
+    s.call = lambda: module.create_ordinary_recovery(s.pipeline, s.request, s.root,
+        1, 3, 1, s.ids[0], s.health.checkpoint, None, None)
+    contract = s.call()[2]
+    assert contract['requested_concurrency'] == 2
+    assert contract['crawler_concurrency'] == 1
+    before = s.recovery.snapshot()
+    with pytest.raises(ValueError, match='business contract changed'):
+        module.create_ordinary_recovery(s.pipeline, s.request, s.root,
+            1, 3, 2, s.ids[0], s.health.checkpoint, None, None)
+    assert s.recovery.snapshot() == before
+
+
+@pytest.mark.parametrize('fault', [None, 'target', 'page_work', 'detail_work', 'page_budget'])
+def test_creator_summary_checks_frozen_target_budget_and_work(creator, monkeypatch, fault):
+    import hashlib
+    from backend.investigation_creation.adapters import AuditPipelineExecutionAdapter
+    from backend.task_admission.execution import execution_context
+    s = creator
+    runner, _, contract = s.call()
+    page_work = 'creator:page:' + hashlib.sha256(b'').hexdigest()
+    runner.recovery.bind_work('page', work_id=page_work,
+        descriptor=dict(phase='creator', input=dict(creator_id=contract['creator_id'],
+                                                   cursor='', configuration=contract)))
+    runner.recovery.bind_work('detail', work_id='creator:detail:123',
+        descriptor=dict(phase='detail', input=dict(creator_id=contract['creator_id'],
+            content_key='123', configuration=contract)))
+    state = runner.recovery.snapshot()
+    configuration = dict(vars(s.request))
+    if fault == 'target':
+        configuration.update(creator_url='https://www.douyin.com/user/other', creator_id='other')
+    elif fault == 'page_work':
+        state['works'][page_work]['descriptor']['input']['creator_id'] = 'other'
+    elif fault == 'detail_work':
+        state['works']['creator:detail:123']['descriptor']['input']['content_key'] = '456'
+    elif fault == 'page_budget':
+        state['works']['ordinary-contract']['descriptor']['contract']['page_limit'] += 1
+    adapter = AuditPipelineExecutionAdapter.__new__(AuditPipelineExecutionAdapter)
+    adapter.creation_store = SimpleNamespace(admission=s.admission, db_path=s.admission.db_path)
+    adapter.job_store = object()
+    adapter.verify_run_job = lambda run: configuration
+    monkeypatch.setattr('backend.investigation_creation.execution_health.current_health', lambda: s.health)
+    def summary(recovery, job_store, **kwargs):
+        kwargs['validate_state'](state)
+        return {'checked': True}
+    monkeypatch.setattr('backend.audit_agent.collection_recovery_reporting.read_recovery_summary', summary)
+    run = SimpleNamespace(id='run', job_id='job', claim_token='claim', owner_principal=s.owners[0])
+    with execution_context(s.admission, 'run', 'claim'):
+        if fault:
+            with pytest.raises(RecoveryDeferred) as caught:
+                adapter.collection_recovery_summary(run)
+            assert caught.value.reason == 'recovery_summary_reconciliation_required'
+        else:
+            assert adapter.collection_recovery_summary(run) == {'checked': True}
+
+
+@pytest.mark.parametrize('fault', [None, 'target', 'protocol'])
+def test_creator_preflight_keeps_admission_and_frozen_configuration_equal(creator, monkeypatch, fault):
+    from backend.investigation_creation.adapters import AuditPipelineExecutionAdapter
+    from backend.task_admission.execution import execution_context
+    s = creator
+    adapter = AuditPipelineExecutionAdapter.__new__(AuditPipelineExecutionAdapter)
+    adapter.job_store = SimpleNamespace(get=lambda job: {})
+    adapter.crawler_account_store = s.accounts
+    providers = []
+    adapter._provider_validator = lambda configuration: providers.append(True)
+    configuration = dict(vars(s.request))
+    monkeypatch.setattr(resources.settings, 'crawler_max_concurrency', 2)
+    if fault == 'target':
+        configuration.update(creator_url='https://www.douyin.com/user/other', creator_id='other')
+    elif fault == 'protocol':
+        with s.admission.connect() as db:
+            db.execute('UPDATE task_admissions SET payload_json=?',
+                       (json.dumps(dict(s.payload, collection_recovery_protocol=2)),))
+    with execution_context(s.admission, 'run', 'claim'):
+        if fault:
+            with pytest.raises(ValueError):
+                adapter.validate_m3_configuration(configuration, job_id='job')
+            assert not providers
+        else:
+            adapter.validate_m3_configuration(configuration, job_id='job')
+            assert providers == [True]

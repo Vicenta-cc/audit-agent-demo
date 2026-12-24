@@ -48,6 +48,7 @@ class AuditSubject:
     local_video_paths: list[str] = field(default_factory=list)
     collection_route_provenance: dict | None = None
     media_readiness: dict | None = None
+    comment_media_manifest: dict | None = None
 
 
 @dataclass

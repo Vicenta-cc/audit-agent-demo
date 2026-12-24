@@ -5,7 +5,7 @@ import sqlite3
 
 from fastapi import APIRouter, Depends, Header, Query, Request, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from backend.api.contracts import (
     AuditRiskSummaryResponse,
@@ -44,10 +44,21 @@ from backend.audit_agent.creator_url import douyin_author_profile_url
 
 
 from backend.resource_management.edit_entry import EditTarget
+from backend.uploaded_media import UploadedMediaError
 
 
 class CreateWorkspaceTurnRequest(CreateInvestigationTurnRequest):
+    content: str = Field(default='', max_length=4_000)
+    attachment_ids: list[str] = Field(default_factory=list)
     resource_edit: EditTarget | None = None
+
+    @model_validator(mode='after')
+    def require_message(self):
+        if not self.content.strip() and not self.attachment_ids:
+            raise ValueError('请填写消息或添加附件。')
+        if any(not item.strip() for item in self.attachment_ids) or len(set(self.attachment_ids)) != len(self.attachment_ids):
+            raise ValueError('附件引用必须非空且不能重复。')
+        return self
 
 
 class InvestigationProfileTargetRequest(BaseModel):
@@ -332,12 +343,15 @@ def create_investigation_conversation_router(
                 content=request.content,
                 principal=principal,
                 **({'resource_edit': request.resource_edit.model_dump()} if request.resource_edit else {}),
+                **({'attachment_ids': request.attachment_ids} if request.attachment_ids else {}),
             )
             return InvestigationTurnAcceptedResponse(
                 session_id=turn.session_id,
                 turn_id=turn.id,
                 updated_at=turn.created_at,
             )
+        except UploadedMediaError as exc:
+            raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
         except Exception as exc:
             _raise_public_error(exc)
 
@@ -559,6 +573,7 @@ def _public_messages(
                 turn_id=message.turn_id,
                 role=message.role,
                 content=message.content,
+                attachments=tuple(message.metadata.get('attachments') or ()),
                 artifact=artifact,
                 sequence=message.sequence,
                 created_at=message.created_at,

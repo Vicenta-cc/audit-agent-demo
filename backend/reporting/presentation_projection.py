@@ -9,6 +9,7 @@ from typing import Any, Iterable
 from backend.domain.identity import stable_hash
 from backend.reporting.errors import ReportGenerationError
 from backend.reporting.comment_statistics import snapshot_comment_coverage
+from backend.reporting.account_overview import is_uploaded_snapshot
 
 
 PRESENTATION_SCHEMA_VERSION = "r31-report-presentation/v1"
@@ -94,12 +95,14 @@ def build_presentation_projection(
     )
 
     metadata = _mapping(document, "report_metadata")
+    uploaded = is_uploaded_snapshot(snapshot)
     accounts = _account_groups(
         account_projection,
         account_repository=account_repository,
         current_task_id=current_task_id,
+        applicable=not uploaded,
     )
-    coverage = snapshot_comment_coverage(post.payload for post in snapshot.posts)
+    coverage = snapshot_comment_coverage((post.payload for post in snapshot.posts), applicable=not uploaded)
     comment_statistics = (coverage["completed"], coverage["risk"])
     sections = [
         _section_projection(
@@ -140,6 +143,9 @@ def build_presentation_projection(
     if "collection_completeness" in statistics:
         summary = {**summary, "paragraphs": [*(summary.get("paragraphs") or []),
                     *statistics["collection_completeness"]["paragraphs"]]}
+    if uploaded:
+        statistics["accounts_applicability"] = "not_applicable"
+        statistics["comments_applicability"] = "not_applicable"
     statistics["comment_audit_coverage"] = coverage
     statistics["stored_comments"] = coverage["total"]
     statistics["incomplete_comments"] = (
@@ -666,7 +672,17 @@ def _account_groups(
     *,
     account_repository: Any | None,
     current_task_id: str,
+    applicable: bool = True,
 ) -> dict[str, Any]:
+    if not applicable:
+        group = {"status": "not_applicable", "total_count": None, "entries": [],
+                 "unavailable_message": "上传素材的账号和评论信息不适用。"}
+        return {"status": "not_applicable", "coverage": deepcopy(
+                    (account_projection or {}).get("account_coverage_statistics") or {}),
+                "target_entries": [], "post_author_entries": [], "comment_author_entries": [],
+                "cross_investigation_commenters": dict(group), "risk_commenters": dict(group),
+                "index": {"available": False, "total_count": None,
+                          "default_page_size": 20, "maximum_page_size": 100}}
     if account_projection is None:
         return {"status": "unavailable"}
     collections = _account_collections(
@@ -1127,8 +1143,9 @@ def _public_post(
         "decision": str(audit.get("decision") or ""),
         "risk_level": str(audit.get("risk_level") or ""),
         "audit_summary": str(audit.get("summary") or ""),
-        **({"pending_manual_review": True, "audit_gap_stages": list(audit["audit_gap_stages"])}
-           if audit.get("pending_manual_review") else {}),
+        **{key: deepcopy(audit[key]) for key in (
+            "pending_manual_review", "audit_completion_status", "manual_review_required",
+            "audit_gap_stages", "audit_gap_details") if key in audit},
         "published_at": str(post.get("published_at") or ""),
         "source_url": str(post.get("source_url") or ""),
         "original_text": str(post.get("original_text") or ""),
